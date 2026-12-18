@@ -662,6 +662,7 @@ export class Phase3Extension {
         depthTex: srcDepthTex,
         prevDepthView: tu.getPrevDepthView?.(drsW, drsH) ?? null,
         motionView: motionView ?? null,
+        reactiveView: rt.rxv ?? null,
         renderWidth: drsW,
         renderHeight: drsH,
         frameIndex: r._frame,

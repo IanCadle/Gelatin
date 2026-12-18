@@ -284,6 +284,12 @@ export interface ViewerCapabilities {
   computePasses: boolean;
   aovModes: AOVModeName[];
   fallbackHistory: Array<{ backend: ViewerBackend; error: string }>;
+  nativeHost?: boolean;
+  rayQuery?: boolean;
+  rayQueryBackend?: 'vulkan' | 'dx12' | 'metal' | null;
+  nativeUpscalers?: Array<'metalfx' | 'dlss-sr'>;
+  activeUpscaler?: 'taau' | 'sgsr2' | 'metalfx' | 'dlss-sr' | null;
+  nativeHud?: boolean;
   [key: string]: unknown;
 }
 

@@ -18,11 +18,19 @@
 **Gelatin** is an open-source, zero-dependency 3D engine built for both developers and AI agents. Describe a scene in a few lines of TypeScript or JavaScript — Gelatin renders with **WebGPU**, automatically falls back to **WebGL 2** and a headless **CPU software renderer**, and pairs procedural geometry, unified GPU/CPU field shaders, spatial constraints, and optional `#![no_std]` WASM SIMD128 kernels into a compact, tree-shakeable ESM package.
 
 - **Website:** [gelatin.dev](https://gelatin.dev)
-- **AI agents & LLMs:** read [`llms.txt`](./llms.txt) first — concise, complete, and enough to build full scenes.
+- **AI agents & LLMs:** read [`llms.txt`](./llms.txt) first — concise, complete, and enough to build full scenes (also bundled as an agent skill at [`.agents/skills/gelatin/SKILL.md`](./.agents/skills/gelatin/SKILL.md)).
 - **Copy-paste recipes:** [`llms-cookbook.txt`](./llms-cookbook.txt)
 - **Migration & release notes:** [`CHANGELOG.md`](./CHANGELOG.md)
 
-Every code block in this README, `llms.txt`, and `llms-cookbook.txt` is automatically executed and type-checked by the test suite.
+Every code block in this README, `llms.txt`, `llms-cookbook.txt`, and `.agents/skills/gelatin/SKILL.md` is automatically executed and type-checked by the test suite.
+
+## Try It with Your Agent
+
+Paste this into Claude Code, Codex, Cursor, or Antigravity:
+
+```text
+Install @gelatin/engine, read node_modules/@gelatin/engine/llms.txt and llms-cookbook.txt, build a procedural 3D scene with defineMaterial and spatial constraints, verify it headlessly with Gelatin's software renderer (beauty + pickId), and open it in a browser.
+```
 
 ## Install
 

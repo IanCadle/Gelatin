@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 
 export const ROOT = new URL('../../', import.meta.url);
-export const DOCS = ['llms.txt', 'llms-cookbook.txt', 'README.md', 'AGENTS.md'];
+export const DOCS = ['llms.txt', 'llms-cookbook.txt', 'README.md', 'AGENTS.md', '.agents/skills/gelatin/SKILL.md'];
 export const PACKAGE = JSON.parse(fs.readFileSync(new URL('package.json', ROOT), 'utf8'));
 export const read = (file) => fs.readFileSync(new URL(file, ROOT), 'utf8').replaceAll('\r\n', '\n');
 

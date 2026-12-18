@@ -644,6 +644,12 @@ export interface WebGpuCapabilities {
   ssss?: boolean;
   strands?: boolean;
   deepOpacityMaps?: boolean;
+  nativeHost?: boolean;
+  rayQuery?: boolean;
+  rayQueryBackend?: 'vulkan' | 'dx12' | 'metal' | null;
+  nativeUpscalers?: Array<'metalfx' | 'dlss-sr'>;
+  activeUpscaler?: 'taau' | 'sgsr2' | 'metalfx' | 'dlss-sr' | null;
+  nativeHud?: boolean;
   [feature: string]: unknown;
 }
 

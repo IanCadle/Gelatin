@@ -1544,6 +1544,11 @@ function arraySetBytes(a) {
 /** Honest WebGPU capabilities snapshot (`42.08`): every `true` flag is live-wired; deferred features report `false`. */
 export function buildCapabilitiesOp(r, AOV_NAMES, MAX_CLUSTER_LIGHTS) {
   const s = r._settings;
+  const nh = typeof globalThis !== 'undefined' ? globalThis.gelatinNative : null;
+  const rq = nh?.rayQuery;
+  const up = nh?.upscaler;
+  const taau = r._phase3?.state?.taau;
+  const activeUpscaler = up?.active ?? (taau && !taau.disposed ? (taau.mode ?? 'taau') : null);
   return {
     backend: 'webgpu', instancing: true, shadows: true, shadowCascades: 2, shadowSize: s.shadowSize,
     msaa: s.msaa, ssao: s.ssao, ssgi: s.ssgi, ssr: true, taa: true, hdri: true,
@@ -1555,6 +1560,8 @@ export function buildCapabilitiesOp(r, AOV_NAMES, MAX_CLUSTER_LIGHTS) {
     hdrCanvas: r._hdrCanvas, wboit: true, preSkinning: Boolean(r._preSkinActive && r._preSkin), timestampQueries: Boolean(r._tsProf),
     taau: true, xegtao: true, froxelFog: true, autoExposure: true, dof: true, decals: true, areaLights: true, style: true, vsm: true, rvt: true,
     reflectionProbes: true, zBinning: false, visBufferHook: true, ssss: true, strands: true, deepOpacityMaps: true,
+    nativeHost: Boolean(nh), rayQuery: Boolean(rq?.supported), rayQueryBackend: rq?.supported ? (rq.backend ?? null) : null,
+    nativeUpscalers: Array.isArray(up?.available) ? [...up.available] : [], activeUpscaler, nativeHud: Boolean(nh?.hud),
   };
 }
 

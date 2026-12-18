@@ -169,6 +169,7 @@
     "gelatin.mjs",
     "llms.txt",
     "llms-cookbook.txt",
+    ".agents/skills/gelatin/SKILL.md",
     "AGENTS.md",
     "README.md",
     "CHANGELOG.md",

@@ -58,7 +58,7 @@ for (const f of files.filter((n) => /^src\/[^/]+\/.*\.mjs$/.test(n))) {
 
 // --- doc-paths ---
 // Every repo-relative source/script/type/crate path cited in root docs must exist on disk.
-for (const f of ['README.md', 'AGENTS.md', 'NOTICE', 'llms.txt', 'llms-cookbook.txt']) {
+for (const f of ['README.md', 'AGENTS.md', 'NOTICE', 'llms.txt', 'llms-cookbook.txt', '.agents/skills/gelatin/SKILL.md']) {
   if (!text[f]) continue;
   for (const [, rel] of text[f].matchAll(/`((?:src|crates|scripts|types|bench|examples)\/[A-Za-z0-9_./-]+)`/g)) {
     if (/[*{}]|\.\.\./.test(rel)) continue;

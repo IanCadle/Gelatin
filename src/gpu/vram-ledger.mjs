@@ -70,6 +70,7 @@ export function installGpuVramLedger(device) {
   const origCreateBuffer = device.createBuffer.bind(device);
   const origCreateTexture = device.createTexture.bind(device);
   const live = new Map();
+  const external = new Map();
   let texturesBytes = 0, buffersBytes = 0, peakBytes = 0;
   let liveTextures = 0, liveBuffers = 0;
   let totalCreated = 0, totalDestroyed = 0;
@@ -126,12 +127,14 @@ export function installGpuVramLedger(device) {
       const limit = Math.max(1, topN | 0);
       if (version !== cachedVer || limit !== cachedTopN || !cachedByLabel) {
         const grouped = new Map();
-        for (const rec of live.values()) {
+        const addGroup = (rec) => {
           const key = `${rec.kind}:${rec.label}`;
           let g = grouped.get(key);
           if (!g) { g = { label: rec.label, kind: rec.kind, count: 0, bytes: 0 }; grouped.set(key, g); }
           g.count++; g.bytes += rec.bytes;
-        }
+        };
+        for (const rec of live.values()) addGroup(rec);
+        for (const rec of external.values()) addGroup(rec);
         cachedByLabel = [...grouped.values()]
           .sort((a, b) => b.bytes - a.bytes)
           .slice(0, limit)
@@ -155,6 +158,37 @@ export function installGpuVramLedger(device) {
         totalDestroyed,
         byLabel: cachedByLabel.map((g) => ({ ...g })),
       };
+    },
+    trackExternal(key, label, bytes, kind = 'buffer') {
+      if (key == null) return;
+      const k = String(key);
+      const nextKind = kind === 'texture' ? 'texture' : 'buffer';
+      const nextBytes = Math.max(0, Number(bytes) || 0);
+      const prev = external.get(k);
+      if (prev) {
+        if (prev.kind === 'texture') { texturesBytes = Math.max(0, texturesBytes - prev.bytes); liveTextures = Math.max(0, liveTextures - 1); }
+        else { buffersBytes = Math.max(0, buffersBytes - prev.bytes); liveBuffers = Math.max(0, liveBuffers - 1); }
+      } else {
+        totalCreated++;
+      }
+      external.set(k, { kind: nextKind, label: String(label || 'external'), bytes: nextBytes });
+      if (nextKind === 'texture') { texturesBytes += nextBytes; liveTextures++; }
+      else { buffersBytes += nextBytes; liveBuffers++; }
+      const total = texturesBytes + buffersBytes;
+      if (total > peakBytes) peakBytes = total;
+      version++;
+    },
+    untrackExternal(key) {
+      if (key == null) return false;
+      const k = String(key);
+      const prev = external.get(k);
+      if (!prev) return false;
+      external.delete(k);
+      totalDestroyed++;
+      if (prev.kind === 'texture') { texturesBytes = Math.max(0, texturesBytes - prev.bytes); liveTextures = Math.max(0, liveTextures - 1); }
+      else { buffersBytes = Math.max(0, buffersBytes - prev.bytes); liveBuffers = Math.max(0, liveBuffers - 1); }
+      version++;
+      return true;
     },
     resetPeak() { peakBytes = texturesBytes + buffersBytes; },
     uninstall() {
