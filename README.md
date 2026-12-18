@@ -53,7 +53,7 @@ await mountViewer('#stage', scene, { autoFrame: true });
 | :--- | :--- |
 | [**`IanCadle/Gelatin`**](https://github.com/IanCadle/Gelatin) | Core WebGPU / WebGL 2 / Software / WASM 3D engine (`@gelatin/engine`) |
 | [**`IanCadle/gelatin-native`**](https://github.com/IanCadle/gelatin-native) | Native Rust + `wgpu` + embedded V8 desktop & mobile runtime (Vulkan, Direct3D 12, Metal, Android ARM64, iOS ARM64) sharing Gelatin's canonical WGSL shaders |
-| [**`IanCadle/gelatin-three-bridge`**](https://github.com/IanCadle/gelatin-three-bridge) | Drop-in runtime adapter and source-to-source migration toolkit for bringing Three.js / R3F projects onto Gelatin |
+| [**`IanCadle/gelatin-three-bridge`**](https://github.com/IanCadle/gelatin-three-bridge) | Source-to-source migration compiler and 7-gate parity verifier for converting Three.js / R3F projects into standalone native `@gelatin/engine` code |
 
 ## Modules
 
