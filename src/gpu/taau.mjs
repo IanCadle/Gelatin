@@ -741,6 +741,43 @@ export class TaauUpscaler {
     this._lastPrevDepthView = prevDepthView;
     this._lastFlags = u0[19];
 
+    // Native temporal upscaler fast-path (Apple MetalFX inline / opt-in DLSS-NGX) when running
+    // inside `gelatin-native`: consumes identical HDR, Reversed-Z depth, velocity, and reactive mask.
+    const nativeUp = typeof globalThis !== 'undefined' ? globalThis.gelatinNative?.upscaler : null;
+    if (nativeUp?.active && typeof nativeUp.execute === 'function' && nativeUp.execute(encoder, {
+      colorView: inputs.colorView,
+      depthView: inputs.depthView,
+      motionView,
+      reactiveView,
+      outputView: this.histView[dstIdx],
+      renderWidth: rw,
+      renderHeight: rh,
+      displayWidth: this.displayWidth,
+      displayHeight: this.displayHeight,
+      jitterX: jitter.pxX ?? 0,
+      jitterY: jitter.pxY ?? 0,
+      reset,
+      sharpness: sharp,
+    })) {
+      this.historyIndex = dstIdx;
+      this.hasHistory = true;
+      this.frameIndex = frame + 1;
+      return {
+        outputTex: this.histTex[dstIdx],
+        outputView: this.histView[dstIdx],
+        historyView: this.histView[dstIdx],
+        prevDepthView,
+        hasPrevDepth,
+        mode: this.mode,
+        scale: this.scale,
+        renderWidth: this.renderWidth,
+        renderHeight: this.renderHeight,
+        displayWidth: this.displayWidth,
+        displayHeight: this.displayHeight,
+        upscaler: nativeUp.active,
+      };
+    }
+
     const pass = encoder.beginComputePass({ label: this.mode === 'sgsr2' ? 'post-sgsr2' : 'post-taau' });
     let outputView = this.histView[dstIdx];
     let outputTex = this.histTex[dstIdx];

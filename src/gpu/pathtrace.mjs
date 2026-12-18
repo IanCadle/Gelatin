@@ -923,6 +923,45 @@ export class BoundedPathTracer {
       defaultHdri[i * 4] = 0.8; defaultHdri[i * 4 + 1] = 0.85; defaultHdri[i * 4 + 2] = 0.95; defaultHdri[i * 4 + 3] = 1.0;
     }
     this.setHdri(defaultHdri, 2, 2);
+    const rq = typeof globalThis !== 'undefined' ? globalThis.gelatinNative?.rayQuery : null;
+    this.hwRayQuery = Boolean(rq?.supported && rq?.wgsl?.pathtrace);
+    this._hwStillPipe = null;
+    this._hwSceneBgl = null;
+    this._hwStillBgl = null;
+  }
+
+  /** Lazily compile the native hardware `enable wgpu_ray_query;` path tracer when running under `gelatin-native`. */
+  getHwPathTracePipeline() {
+    if (this._hwStillPipe) return { pipeline: this._hwStillPipe, sceneBgl: this._hwSceneBgl, stillBgl: this._hwStillBgl };
+    const rq = typeof globalThis !== 'undefined' ? globalThis.gelatinNative?.rayQuery : null;
+    if (!this.device || !rq?.supported || !rq?.wgsl?.pathtrace) return null;
+    const C = GPUShaderStage.COMPUTE;
+    this._hwSceneBgl = this.device.createBindGroupLayout({
+      label: 'pt-hw-rt-scene-bgl',
+      entries: [
+        { binding: 0, visibility: C, buffer: { type: 'uniform', hasDynamicOffset: true } },
+        { binding: 1, visibility: C, buffer: { type: 'read-only-storage' } },
+        { binding: 2, visibility: C, buffer: { type: 'read-only-storage' } },
+        { binding: 3, visibility: C, buffer: { type: 'read-only-storage' } },
+        { binding: 4, visibility: C, buffer: { type: 'read-only-storage' } },
+        { binding: 5, visibility: C, accelerationStructure: {} },
+      ],
+    });
+    this._hwStillBgl = this.device.createBindGroupLayout({
+      label: 'pt-hw-rt-still-bgl',
+      entries: [
+        { binding: 0, visibility: C, texture: { sampleType: 'unfilterable-float', viewDimension: '2d' } },
+        { binding: 1, visibility: C, texture: { sampleType: 'float', viewDimension: '2d' } },
+        { binding: 2, visibility: C, storageTexture: { access: 'write-only', format: 'rgba16float', viewDimension: '2d' } },
+      ],
+    });
+    const mod = this.device.createShaderModule({ label: 'pt-hw-rt-wgsl', code: rq.wgsl.pathtrace });
+    this._hwStillPipe = this.device.createComputePipeline({
+      label: 'pt-hw-rt-pipe',
+      layout: this.device.createPipelineLayout({ bindGroupLayouts: [this._hwSceneBgl, this._hwStillBgl] }),
+      compute: { module: mod, entryPoint: 'cs_rt_pathtrace' },
+    });
+    return { pipeline: this._hwStillPipe, sceneBgl: this._hwSceneBgl, stillBgl: this._hwStillBgl };
   }
 
   allocateAccumTargets(width, height) {

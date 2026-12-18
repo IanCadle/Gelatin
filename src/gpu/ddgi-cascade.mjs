@@ -934,11 +934,46 @@ export class CascadedDdgiSystem {
     this._dummyVsmPageTex = null;
     this._dummyVsmPageView = null;
     this._dummyCmpSamp = null;
+    this._hwTracePipe = null;
+    this._hwTraceBgl = null;
+    const rq = typeof globalThis !== 'undefined' ? globalThis.gelatinNative?.rayQuery : null;
+    this.hwRayQuery = Boolean(rq?.supported && rq?.wgsl?.ddgi);
+    this.hwRayBudget = this.hwRayQuery
+      ? Object.freeze({ nearBudget: 256, farBudget: 128, raysPerProbe: 128, totalRaysPerFrame: 49152 })
+      : null;
     this._disposed = false;
 
     if (this.device) {
       this._initGpuResources();
     }
+  }
+
+  /** Lazily compile the native hardware `enable wgpu_ray_query;` DDGI trace pipeline when running under `gelatin-native`. */
+  getHwTracePipeline() {
+    if (this._hwTracePipe) return { pipeline: this._hwTracePipe, bgl: this._hwTraceBgl };
+    const rq = typeof globalThis !== 'undefined' ? globalThis.gelatinNative?.rayQuery : null;
+    if (!this.device || !rq?.supported || !rq?.wgsl?.ddgi) return null;
+    const C = GPUShaderStage.COMPUTE;
+    this._hwTraceBgl = this.device.createBindGroupLayout({
+      label: 'ddgi-hw-rt-bgl',
+      entries: [
+        { binding: 0, visibility: C, buffer: { type: 'uniform' } },
+        { binding: 1, visibility: C, buffer: { type: 'read-only-storage' } },
+        { binding: 2, visibility: C, buffer: { type: 'read-only-storage' } },
+        { binding: 3, visibility: C, buffer: { type: 'read-only-storage' } },
+        { binding: 4, visibility: C, accelerationStructure: {} },
+        { binding: 5, visibility: C, buffer: { type: 'read-only-storage' } },
+        { binding: 6, visibility: C, buffer: { type: 'read-only-storage' } },
+        { binding: 7, visibility: C, buffer: { type: 'storage' } },
+      ],
+    });
+    const mod = this.device.createShaderModule({ label: 'ddgi-hw-rt-wgsl', code: rq.wgsl.ddgi });
+    this._hwTracePipe = this.device.createComputePipeline({
+      label: 'ddgi-hw-rt-pipe',
+      layout: this.device.createPipelineLayout({ bindGroupLayouts: [this._hwTraceBgl] }),
+      compute: { module: mod, entryPoint: 'cs_ddgi_rt_trace' },
+    });
+    return { pipeline: this._hwTracePipe, bgl: this._hwTraceBgl };
   }
 
   _createCascadeState(index, spacing, budget) {
