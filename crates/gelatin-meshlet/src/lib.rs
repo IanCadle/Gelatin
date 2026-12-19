@@ -3106,7 +3106,6 @@ pub extern "C" fn build_meshlet_dag(
                 sc.g_spheres.clear();
                 let mut min_child_err = f32::INFINITY;
                 let mut max_child_err = 0.0_f32;
-                let mut has_shared_seam = false;
 
                 for pi in ps..pe {
                     let ci = sc.part_grp_cls[pi];
@@ -3115,16 +3114,6 @@ pub extern "C" fn build_meshlet_dag(
                     let te = ts + (c.tri_len as usize);
                     sc.g_tris.extend_from_slice(&pools.tris[ts..te]);
                     sc.g_spheres.push(c.self_sphere);
-                    if !has_shared_seam {
-                        let vs = c.vert_start as usize;
-                        let ve = vs + (c.vert_len as usize);
-                        for &v in &pools.verts[vs..ve] {
-                            if sc.global_locked[v as usize] != 0 {
-                                has_shared_seam = true;
-                                break;
-                            }
-                        }
-                    }
                     if c.self_error < min_child_err {
                         min_child_err = c.self_error;
                     }
@@ -3132,6 +3121,12 @@ pub extern "C" fn build_meshlet_dag(
                         max_child_err = c.self_error;
                     }
                 }
+                let has_shared_seam = sc.g_tris.iter().any(|&[a, b, c]| {
+                    (*sc.global_locked.get_unchecked(a as usize)
+                        | *sc.global_locked.get_unchecked(b as usize)
+                        | *sc.global_locked.get_unchecked(c as usize))
+                        != 0
+                });
                 if !min_child_err.is_finite() {
                     min_child_err = 0.0;
                 }
