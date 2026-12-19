@@ -589,7 +589,7 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
     }
     const statsConst = { G4_STATS: state.enableStats ? 1 : 0 }, bvhMod = device.createShaderModule({ code: MESHLET_BVH_CULL_WGSL });
     g.bvhMod = bvhMod;
-    g.pipes = Object.fromEntries([['bvhReset', 'cs_reset_clod'], ['bvhPass1', 'cs_bvh_traverse_pass1'], ['direct', 'cs_cull_direct'], ['bvhPass2', 'cs_hiz_retest_pass2'], ['bvhClamp', 'cs_clamp_clod']].map(([k, ep]) => [k, computePipeline(g.bvhLayout, bvhMod, ep, statsConst)]));
+    g.pipes = Object.fromEntries([['bvhReset', 'cs_reset_clod'], ['bvhPass1', 'cs_bvh_traverse_pass1'], ['direct', 'cs_cull_direct'], ['bvhPass2', 'cs_hiz_retest_pass2'], ['bvhClamp', 'cs_clamp_clod', 1]].map(([k, ep, noS]) => [k, computePipeline(g.bvhLayout, bvhMod, ep, noS ? null : statsConst)]));
     attached = true;
     if (selectionOnly) return { destroy() { freeAll(); attached = false; } };
     markShadowDirty();

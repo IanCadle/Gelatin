@@ -3,7 +3,7 @@
 // RangeAllocator stable slots across hides/adds/removes, deformed Gram-Schmidt tangent at loc 6, defineMaterial + custom render states).
 import { warnOnce } from '../core/index.mjs';
 import { COMMON_WGSL, G0_F, G0_FM, G1_I, V_COL } from './shaders-core.mjs';
-import { traitBits, traitConstants } from './pbr-include.mjs';
+import { traitBits, traitConstants, filterStageConstants } from './pbr-include.mjs';
 import { RangeAllocator } from './scene-records.mjs';
 import { hasCustomRenderState, resolveBlendState } from './pipelines.mjs';
 
@@ -457,8 +457,13 @@ export class PreSkinSystem {
     const scalarMod = vsScalarCode ? pipes._mod(vsScalarCode) : null;
     const ep = blend && baseDesc.fragment?.entryPoint === 'fs_pbr' ? 'fs_pbr_blend' : baseDesc.fragment?.entryPoint;
     const canTrim = eff >= 0 && baseDesc.fragment && TRIM_FS_RE.test(ep);
-    const vertConst = /^vs_pbr/.test(baseDesc.vertex?.entryPoint) && eff >= 0 ? { G4_KHR_EXT: (eff & KHR_EXT_BIT) ? 1 : 0 } : undefined;
-    const fragConst = canTrim ? traitConstants(eff) : baseDesc.fragment?.constants;
+    const stageSrc = vsScalarCode ?? rawCode ?? baseDesc.vertex?.module;
+    const vertConst = /^vs_pbr/.test(baseDesc.vertex?.entryPoint) && eff >= 0
+      ? filterStageConstants(stageSrc, baseDesc.vertex.entryPoint, { G4_KHR_EXT: (eff & KHR_EXT_BIT) ? 1 : 0 })
+      : undefined;
+    const fragConst = canTrim
+      ? filterStageConstants(vsScalarCode ?? rawCode ?? baseDesc.fragment?.module, ep, traitConstants(eff))
+      : baseDesc.fragment?.constants;
 
     let targets = baseDesc.fragment?.targets;
     if (targets) {

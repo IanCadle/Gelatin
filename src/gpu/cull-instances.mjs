@@ -1,6 +1,7 @@
 // @gelatin/engine/gpu/cull-instances — Automatic GPU Frustum + Conservative Two-Pass HZB Pyramid Occlusion Culling & drawIndexedIndirect Batching
 // Strictly baseline WebGPU 1.0 (<= 6 storage buffers, <= 1 sampled texture, <= 4 r32float storage textures, 1 KB workgroup mem).
 import { G0_FM, COMMON_WGSL, SHD_OPAQUE_COMMON_WGSL, PBR_GROUP0_BINDINGS_WGSL, V_COL, MESH_VSOUT, PBR_FS, PBR_FS_DIRECT } from './shaders-core.mjs';
+import { filterStageConstants } from './pbr-include.mjs';
 
 export const CULL_INST_UNIFORM_BYTES = 192; // 6 planes (96) + viewProj (64) + params vec4u (16) + hiZInfo vec4f (16)
 
@@ -497,12 +498,14 @@ export class InstanceCuller {
     const p = this._drawPipes.get(k);
     if (p) return p;
     if (this._pendingDraw.has(k)) return null;
+    const modCode = direct ? PBR_MESH_CULLED_DIRECT_WGSL : PBR_MESH_CULLED_WGSL;
     const mod = direct
-      ? (this._drawModDirect ??= this.device.createShaderModule({ code: PBR_MESH_CULLED_DIRECT_WGSL }))
-      : (this._drawMod ??= this.device.createShaderModule({ code: PBR_MESH_CULLED_WGSL }));
+      ? (this._drawModDirect ??= this.device.createShaderModule({ code: modCode }))
+      : (this._drawMod ??= this.device.createShaderModule({ code: modCode }));
     const cw = baseKey.endsWith('CW');
     const twoSided = cutout || baseKey === 'pD' || baseKey === 'pDCW';
     const entryPoint = direct ? (cutout ? 'fs_pbr_cutout_direct' : 'fs_pbr_direct') : (cutout ? 'fs_pbr_cutout' : 'fs_pbr');
+    const stageConsts = filterStageConstants(modCode, entryPoint, effConsts);
     const layout = (this._drawLayout ??= this.device.createPipelineLayout({ bindGroupLayouts: [this.mainSceneLayout, this.drawBgl] }));
     const desc = {
       layout,
@@ -518,7 +521,7 @@ export class InstanceCuller {
         module: mod,
         entryPoint,
         targets: [{ format: direct ? this.swapFormat : 'rgba16float' }],
-        ...(effConsts ? { constants: effConsts } : {}),
+        ...(stageConsts ? { constants: stageConsts } : {}),
       },
       primitive: { topology: 'triangle-list', cullMode: twoSided ? 'none' : 'back', frontFace: cw ? 'cw' : 'ccw' },
       depthStencil: { format: 'depth32float', depthWriteEnabled: dw, depthCompare: 'greater-equal' },
