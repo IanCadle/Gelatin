@@ -781,7 +781,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     const viewport = opts.viewport?.length >= 4 ? opts.viewport : null;
     const smooth = s.aov === 0, msaa = s.msaa > 1;
     const seeThrough = lists.water.length + lists.glass.length + lists.blend.length + (lists.wboit?.length ?? 0) + (lists.overlay?.length ?? 0) > 0 || Boolean(this._strands?.hasSoftTips) || custom.some((c) => c.stage === 'transparent');
-    const transWritesDepth = lists.water.length > 0 || custom.some((c) => c.stage === 'transparent' && c.depthWrite);
+    const transWritesDepth = lists.water.length > 0 || custom.some((c) => c.stage === 'transparent' && c.depthWrite) || (seeThrough && this._pipes?.depthOnlyBundles === false);
     const direct = this._canUseDirectPath(lists, custom, opts, viewport);
     const rttTex = opts.targetTexture && typeof opts.targetTexture.createView === 'function' ? opts.targetTexture : null;
     const useDirectRtt = Boolean(rttTex && (

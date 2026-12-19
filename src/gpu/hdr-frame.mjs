@@ -381,7 +381,7 @@ export function renderHdrPath(r, c) {
           }
           return zc;
         };
-        if (typeof r.device.createRenderBundleEncoder === 'function') {
+        if (typeof r.device.createRenderBundleEncoder === 'function' && pipes.depthOnlyBundles !== false) {
           let cached = r._bundles.zPre;
           if (!cached) {
             const bEnc = r.device.createRenderBundleEncoder({ colorFormats: [], depthStencilFormat: r._depthFormat ?? 'depth32float', sampleCount: s.msaa });
@@ -652,7 +652,9 @@ export function renderHdrPath(r, c) {
           { view: rt.wbAv, clearValue: { r: 0, g: 0, b: 0, a: 0 }, loadOp: 'clear', storeOp: 'store' },
           { view: rt.wbRv, clearValue: { r: 1, g: 1, b: 1, a: 1 }, loadOp: 'clear', storeOp: 'store' },
         ],
-        depthStencilAttachment: { view: wboitDepthView, depthReadOnly: true, ...(stOn ? { stencilReadOnly: true } : null) },
+        depthStencilAttachment: pipes.depthOnlyBundles === false
+          ? { view: wboitDepthView, depthLoadOp: 'load', depthStoreOp: 'discard', ...(stOn ? { stencilLoadOp: 'load', stencilStoreOp: 'discard' } : null) }
+          : { view: wboitDepthView, depthReadOnly: true, ...(stOn ? { stencilReadOnly: true } : null) },
       });
       applyDrsVp(wp);
       wp.setBindGroup(0, bg.mainScene);

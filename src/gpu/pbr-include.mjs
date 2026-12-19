@@ -21,6 +21,76 @@ export const materialTraits = (f, o, graph = false, ext = null, eo = 0) => trait
   LIGHTMAP: Boolean(ext && ((ext[eo + 15] | 0) & 3) !== 0),
 });
 export const traitConstants = (bits) => Object.fromEntries(TRAITS.map((name, k) => [`G4_${name}`, (bits >> k) & 1]));
+
+let shaderCode, stageOvCache;
+/** Associate WGSL source text with a `GPUShaderModule` for per-entry-point override filtering. */
+export const rememberShaderCode = (mod, code) => {
+  if (mod && typeof code === 'string') (shaderCode ??= new WeakMap()).set(mod, code);
+  return mod;
+};
+function entryOverrides(code, entryPoint) {
+  let byEntry = (stageOvCache ??= new Map()).get(code);
+  if (!byEntry) {
+    byEntry = new Map();
+    const clean = code.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/\/\/[^\n]*/g, '');
+    const ovs = [...clean.matchAll(/\boverride\s+([A-Za-z_]\w*)/g)].map((m) => m[1]);
+    if (ovs.length) {
+      const fns = new Map(), fnRe = /\bfn\s+([A-Za-z_]\w*)\s*\(/g;
+      let m;
+      while ((m = fnRe.exec(clean))) {
+        let i = fnRe.lastIndex - 1, d = 0;
+        for (; i < clean.length; i++) if (clean[i] === '(') d++; else if (clean[i] === ')' && --d === 0) { i++; break; }
+        const b = clean.indexOf('{', i);
+        if (b < 0) continue;
+        let e = b;
+        for (d = 0; e < clean.length; e++) if (clean[e] === '{') d++; else if (clean[e] === '}' && --d === 0) { e++; break; }
+        fns.set(m[1], clean.slice(b, e));
+        fnRe.lastIndex = e;
+      }
+      const constDeps = [];
+      for (const cm of clean.matchAll(/\bconst\s+([A-Za-z_]\w*)[^=]*=([^;]+);/g)) {
+        const deps = ovs.filter((ov) => cm[2].includes(ov) && new RegExp(`\\b${ov}\\b`).test(cm[2]));
+        if (deps.length) constDeps.push([cm[1], new RegExp(`\\b${cm[1]}\\b`), deps]);
+      }
+      byEntry.d = [fns, [...fns.keys()].map((n) => [n, new RegExp(`\\b${n}\\s*\\(`)]), ovs.map((ov) => [ov, new RegExp(`\\b${ov}\\b`)]), constDeps];
+    }
+    if (stageOvCache.size >= 128) stageOvCache.delete(stageOvCache.keys().next().value);
+    stageOvCache.set(code, byEntry);
+  }
+  if (!byEntry.d) return new Set();
+  let used = byEntry.get(entryPoint);
+  if (used) return used;
+  const [fns, fnList, ovList, constDeps] = byEntry.d;
+  if (!fns.has(entryPoint)) return null;
+  const seen = new Set(), stack = [entryPoint];
+  let combined = '';
+  while (stack.length) {
+    const f = stack.pop();
+    if (seen.has(f)) continue;
+    seen.add(f);
+    const body = fns.get(f);
+    combined += `${body}\n`;
+    for (const [callee, re] of fnList) if (!seen.has(callee) && body.includes(callee) && re.test(body)) stack.push(callee);
+  }
+  used = new Set();
+  for (const [ov, re] of ovList) if (combined.includes(ov) && re.test(combined)) used.add(ov);
+  for (const [cn, re, deps] of constDeps) if (combined.includes(cn) && re.test(combined)) for (const ov of deps) used.add(ov);
+  byEntry.set(entryPoint, used);
+  return used;
+}
+/**
+ * Filter a pipeline stage `constants` map to only overrides statically referenced by `entryPoint`.
+ * WebKit (Safari 26) fails pipeline creation when `constants` includes module overrides unused by that stage.
+ */
+export function filterStageConstants(codeOrMod, entryPoint, constants) {
+  if (!constants || !entryPoint) return constants;
+  const src = typeof codeOrMod === 'string' ? codeOrMod : (shaderCode?.get(codeOrMod) ?? codeOrMod?.code);
+  const used = typeof src === 'string' ? entryOverrides(src, entryPoint) : null;
+  if (!used) return constants;
+  let out;
+  for (const k in constants) if (used.has(k)) (out ??= {})[k] = constants[k];
+  return out;
+}
 const IN_STUDIO = '(!G4_SKY||(G4_STUDIO&&f.modeParams.x==5u))';
 
 // Shared tone mappers (AgX + Khronos PBR Neutral + None) & triangular-PDF IGN 1-LSB dithering.

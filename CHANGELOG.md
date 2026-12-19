@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.7.4 — Full Safari 26 / iOS 26 WebGPU Compatibility & Engine Hardening
+
+- **Safari 26 / WebKit 26 WebGPU Compatibility (verified on real Apple Silicon macOS 26 Safari 26.4 — 0 pipeline errors, 0 GPU errors, 0 warnings):**
+  - **Per-Entry-Point WGSL Override Constant Filtering (`filterStageConstants` / `rememberShaderCode`):** Filtered `GPUProgrammableStage.constants` to only `override` identifiers statically reachable from each stage's entry point across `trimDesc()`, `rtt()`, `pre-skin`, `ssss`, `cull-instances`, `meshlet/visbuffer`, and `meshlet/index` (`cs_clamp_clod`). Fixes WebKit 26 `Pipeline.mm` failing pipeline creation with `"Fragment library could not be created"` across `fs_sky`, `fs_pbr`, `fs_glass_*`, `fs_shadow_catcher`, `fs_water`, `fs_wboit_accum`, and `fs_pbr_mrt`.
+  - **Depth-Only `GPURenderBundle` Capability Probe (`_probeDepthBundle`):** Added a one-shot `pushErrorScope`-guarded device probe for fragment-less depth-only render bundles (WebKit 26 `RenderPipeline::validateRenderBundle` bug, fixed upstream in WebKit `eefdc13c`). Automatically falls back to direct pass encoding for sun shadows and Z-prepass on Safari 26 / iOS 26 while preserving full `GPURenderBundle` encoding on Chrome, Edge, Firefox, and Safari 27+.
+  - **TBDR `depthReadOnly: true` Load Safety (`hdr-transparent` & `hdr-wboit`):** Avoided `depthReadOnly: true` on devices flagged by `_probeDepthBundle` (WebKit 26 `CommandEncoder.mm` mapped `WGPULoadOp_Undefined` to `MTLLoadActionDontCare` on Apple Silicon TBDR, fixed upstream in WebKit `442e2c0e`), using explicit `depthLoadOp: 'load'` via `rt.td` so glass, transparent blend, WBOIT, and shadow-catcher meshes render reliably under 4× MSAA Reversed-Z.
+- **Additional Engine & Native Foundation Improvements Included Since `v1.7.3`:**
+  - Fixed lost rounding carry in `floatToHalf` in `ocean-ifft` (`#6`) and reduced `meshlet.wasm` CI footprint with zero-allocation seam checking.
+  - Landed Bucket 1 engine audit fixes, Node 24 V8 `closestPoint` float64 de-boxing, and Wave 1–3 native runtime foundations (TAAU `reactiveView`, `vramLedger.trackExternal`, bundled `.agents/skills/gelatin/SKILL.md`, CIEDE2000 visual oracle, portable `wgpu_ray_query` shaders, and native RT / MetalFX / DLSS TAAU hooks).
+
 ## v1.7.3 — Manual-Only Meshlet Selection Mode (`E-05`) & MSAA Layout Stability
 
 - **Manual-Only Meshlet Runtime (`selectionOnly: true`, `E-05`):**

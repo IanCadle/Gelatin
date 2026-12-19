@@ -3,7 +3,7 @@ import { applyCameraRoll, clamp, computeBounds, ENV_MODES, mat4, vec3, warnOnce 
 import { R1_FEATURES, buildGpuDeviceDesc } from '../core/names.mjs';
 import { extractReversedZFrustumPlanes } from './frustum.mjs';
 import { shadowSphere, sunAreas, sunMatrix } from './sun-shadow.mjs';
-import { traitBits } from './pbr-include.mjs';
+import { traitBits, rememberShaderCode } from './pbr-include.mjs';
 import { hasLightExt, MAX_LOCAL_SHADOWS, MAX_UNIFORM_LIGHTS, packLights } from './light-pack.mjs';
 import { hasCustomRenderState } from './pipelines.mjs';
 import { CLUSTER_COUNT, CLUSTER_MAX_LIGHTS, FRAME_UNIFORM_BYTES, MAX_CLUSTER_LIGHTS } from './shaders-core.mjs';
@@ -817,7 +817,7 @@ export function runAddPass(r, kind, idOrDesc, opts, BLEND, shaderProblem) {
   let pipeline = desc.pipeline ?? null, directPipeline = desc.directPipeline ?? null, directDescribed = null, own = null, directOwn = null, module = null, problem = null, described = null, autoDirectConflict = false;
   if (desc.wgsl && !pipeline) {
     d.pushErrorScope?.('validation');
-    module = d.createShaderModule({ code: desc.wgsl });
+    module = rememberShaderCode(d.createShaderModule({ code: desc.wgsl }), desc.wgsl);
     own = Array.isArray(desc.bindGroupLayoutEntries) ? d.createBindGroupLayout({ entries: desc.bindGroupLayoutEntries }) : null;
     const groups = [first, own].filter(Boolean), layout = groups.length ? d.createPipelineLayout({ bindGroupLayouts: groups }) : 'auto';
     if (kind === 'compute') pipeline = d.createComputePipeline({ layout, compute: { module, entryPoint: desc.entryPoint ?? 'main' } });
@@ -836,7 +836,7 @@ export function runAddPass(r, kind, idOrDesc, opts, BLEND, shaderProblem) {
       };
       pipeline = d.createRenderPipeline(described);
       if (supportsDirect && !directPipeline) {
-        const dMod = desc.directWgsl ? d.createShaderModule({ code: desc.directWgsl }) : module;
+        const dMod = desc.directWgsl ? rememberShaderCode(d.createShaderModule({ code: desc.directWgsl }), desc.directWgsl) : module;
         directDescribed = {
           ...described,
           vertex: { ...described.vertex, module: dMod },
@@ -2980,7 +2980,7 @@ export function bindSceneOp(r, hdrFrameMod) {
 export function tryExecuteBundleOp(r, pass, slotKey, items, colorFormats, sampleCount, mainGroup, direct, layerMask, directPipeRe) {
   if (typeof r.device.createRenderBundleEncoder !== 'function' || !items.length || r._preSkinActive || r._asideExclude) return -1;
   const isShadow = typeof slotKey === 'number';
-  if (isShadow && r.hasClipPlanes) return -1;
+  if (isShadow && (r.hasClipPlanes || r._pipes?.depthOnlyBundles === false)) return -1;
   for (const it of items) {
     const l = it.r?.material?.look;
     if (it.noBundle || it.pipe === 'pLine' || it.pipe === 'pLineStrip' || it.pipe === 'pPoint' || it.pipe === 'pSprite' || (!isShadow && (l?.wireframe || l?.billboard || hasCustomRenderState(l)))) return -1;

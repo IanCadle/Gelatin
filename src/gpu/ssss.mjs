@@ -16,7 +16,7 @@
 //          `sQ in [1..31]` (5-bit per-material × per-pixel strength in `[1/31..1.0]`).
 //   4. Pass 2 (`ssss-blur-h`): 9-tap Jimenez depth + view-normal bilateral horizontal blur (`stencil == 1`, `rt.ssssDiff -> rt.ssssTmp`).
 //   5. Pass 3 (`ssss-blur-v-composite`): 9-tap vertical blur + signed additive delta `(blur(D) - D) * matStrength` onto `rt.h` (`stencil == 1`).
-import { traitBits, traitConstants } from './pbr-include.mjs';
+import { traitBits, traitConstants, filterStageConstants } from './pbr-include.mjs';
 import { patchPreSkinVertexScalarWgsl, VB_PRESKIN, VB_PRESKIN_SCALAR } from './pre-skin.mjs';
 
 const KHR_EXT_BIT = traitBits({ KHR_EXT: true });
@@ -395,9 +395,11 @@ export class SsssPass {
     const base = pipes._desc ? pipes._desc(fn, eff) : fn();
     const ep = base.fragment?.entryPoint;
     const isCutout = ep === 'fs_pbr_cutout';
-    const vertConst = /^vs_pbr/.test(base.vertex?.entryPoint) && eff >= 0 ? { G4_KHR_EXT: (eff & KHR_EXT_BIT) ? 1 : 0 } : undefined;
+    const vertConst = /^vs_pbr/.test(base.vertex?.entryPoint) && eff >= 0
+      ? filterStageConstants(base.vertex.module, base.vertex.entryPoint, { G4_KHR_EXT: (eff & KHR_EXT_BIT) ? 1 : 0 })
+      : undefined;
     const canTrim = isCutout && eff >= 0 && TRIM_FS_RE.test(ep);
-    const fragConst = canTrim ? traitConstants(eff) : base.fragment?.constants;
+    const fragConst = canTrim ? filterStageConstants(base.fragment.module, ep, traitConstants(eff)) : base.fragment?.constants;
     const stWrite = { compare: 'always', failOp: 'keep', depthFailOp: 'keep', passOp: 'replace' };
     const desc = {
       ...base,
@@ -449,8 +451,10 @@ export class SsssPass {
     const mod = pipes._mod(diffCode);
     const ep = base.fragment?.entryPoint;
     const canTrim = eff >= 0 && ep && TRIM_FS_RE.test(ep);
-    const vertConst = /^vs_pbr/.test(base.vertex?.entryPoint) && eff >= 0 ? { G4_KHR_EXT: (eff & KHR_EXT_BIT) ? 1 : 0 } : undefined;
-    const fragConst = canTrim ? traitConstants(eff) : base.fragment?.constants;
+    const vertConst = /^vs_pbr/.test(base.vertex?.entryPoint) && eff >= 0
+      ? filterStageConstants(diffCode, base.vertex.entryPoint, { G4_KHR_EXT: (eff & KHR_EXT_BIT) ? 1 : 0 })
+      : undefined;
+    const fragConst = canTrim ? filterStageConstants(diffCode, ep, traitConstants(eff)) : base.fragment?.constants;
     const stFace = stencilTestOnly
       ? { compare: 'equal', failOp: 'keep', depthFailOp: 'keep', passOp: 'keep' }
       : { compare: 'always', failOp: 'keep', depthFailOp: 'keep', passOp: 'replace' };
