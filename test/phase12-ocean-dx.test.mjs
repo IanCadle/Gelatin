@@ -114,6 +114,20 @@ test('v1.2 Ocean iFFT Engine: 3 coprime cascades, 100% WebGPU 1.0 + Naga legalit
   assert.equal((baked.data[cornerIdx + 1] & 0x8000) === 0, true, 'offshore SDF is positive (in water)');
   assert.equal(floatToHalf(1.0), 0x3c00);
   assert.equal(floatToHalf(-60.0), 0xd380);
+  // Half-float rounding carries cleanly into both odd and even exponents, and clamps to finite max (65504)
+  for (const [val, bits] of [[0.49999, 0x3800], [0.99999, 0x3c00], [1.9999, 0x4000], [-1.9999, 0xc000], [3.9999, 0x4400], [7.9999, 0x4800], [31.999, 0x5000]]) {
+    assert.equal(floatToHalf(val), bits, `floatToHalf(${val})`);
+  }
+  for (const val of [65504, 65519, 65530, 65536, 1e9]) {
+    assert.equal(floatToHalf(val), 0x7bff, `clamp +${val}`);
+    assert.equal(floatToHalf(-val), 0xfbff, `clamp -${val}`);
+  }
+  for (let bits = 0; bits < 0x7c00; bits++) {
+    const exp = bits >> 10, mant = bits & 1023;
+    const val = exp ? (1 + mant / 1024) * 2 ** (exp - 15) : mant * 2 ** -24;
+    assert.equal(floatToHalf(val), bits);
+    assert.equal(floatToHalf(-val), bits | 0x8000);
+  }
 
   // Full 256^2 x 3 OceanIfftSimulation execution + WebGPU 1.0 storage format audit + zero leaks
   const dev = makeDevice();

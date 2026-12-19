@@ -80,7 +80,7 @@ for (const [name, from, renderer] of [['WebGL 2 only', 'three', 'WebGLRenderer']
 
 const requireWasm = process.argv.includes('--require-wasm');
 console.log('\n=== WebAssembly kernels, fetched only by the functions that use them ===');
-for (const [name, limit] of [['terrain', 9], ['solid', 18], ['spatial', 10], ['meshlet', 28], ['bvh', 9]]) { // a newer Rust on Linux makes spatial 9.45; meshlet includes SIMD128 compute_surface_derivatives
+for (const [name, limit] of [['terrain', 9], ['solid', 18], ['spatial', 10], ['meshlet', 30], ['bvh', 9]]) { // toolchain headroom: newer Rust makes spatial 9.45 & windows-latest meshlet ~28.01 KB
   const path = `dist/kernels/${name}.wasm`;
   if (!existsSync(path)) {
     if (requireWasm) {
