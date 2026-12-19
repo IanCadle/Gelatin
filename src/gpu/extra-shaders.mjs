@@ -1,5 +1,5 @@
 // @gelatin/engine/gpu/extra-shaders — Lazy-loaded Skinned, Scatter, Cluster Lights, Scatter Cull & Custom Field PBR Shaders
-import { EVAL_CLIP_WGSL, SCATTER_WGSL, traitBits } from './pbr-include.mjs';
+import { EVAL_CLIP_WGSL, SCATTER_WGSL, traitBits, rememberShaderCode } from './pbr-include.mjs';
 import {
   G0_F, G0_FM, COMMON_WGSL, SHD_OPAQUE_COMMON_WGSL, MAT_UV_WGSL, PBR_GROUP0_BINDINGS_WGSL, PBR_SHADING_INCLUDE_WGSL,
   G1_I, V_COL, MESH_VSOUT, SHD_H, PBR_FS, PBR_FS_DIRECT, PBR_M_VS, PBR_MESH_WGSL,
@@ -754,7 +754,7 @@ export function buildFieldPipelines(pipes, graph, mode, made, BLEND, injectDdgiW
     lightExtActive,
     sunVisActive,
   })), pipes.ddgiWgsl);
-  const module = d.createShaderModule({ code });
+  const module = rememberShaderCode(d.createShaderModule({ code }), code);
   const groups = [l.mainScene, { mesh: l.mi, skinned: l.ms, scatter: l.sc }[mode], ...(group2Layout ? [group2Layout] : [])];
   const layout = d.createPipelineLayout({ bindGroupLayouts: groups });
   pipes._plGroups?.set(layout, groups);

@@ -3,7 +3,7 @@
 // 100% Baseline WebGPU 1.0 legal: <= 8 total storage buffers/stage (via packed ByteAddressBuffer slabs),
 // <= 16 sampled textures/stage, zero illegal STORAGE_BINDING formats (rg16float MVs via RENDER_ATTACHMENT).
 
-import { COMMON_WGSL, PBR_SHADING_INCLUDE_WGSL, SKY_STRUCTS, traitBits, traitConstants, injectDdgiWgsl } from '../gpu/pbr-include.mjs';
+import { COMMON_WGSL, PBR_SHADING_INCLUDE_WGSL, SKY_STRUCTS, traitBits, traitConstants, filterStageConstants, rememberShaderCode, injectDdgiWgsl } from '../gpu/pbr-include.mjs';
 import { compileMeshletFieldEval } from './stats.mjs';
 
 export const VISBUF_FORMAT = 'r32uint';
@@ -649,7 +649,10 @@ export function createVisBufferController({
       hdrResolvePipes.clear();
     }
   };
-  const makeResolveMod = (code) => device.createShaderModule({ code: cachedDdgiWgsl ? injectDdgiWgsl(code, cachedDdgiWgsl) : code });
+  const makeResolveMod = (code) => {
+    const src = cachedDdgiWgsl ? injectDdgiWgsl(code, cachedDdgiWgsl) : code;
+    return rememberShaderCode(device.createShaderModule({ code: src }), src);
+  };
 
   if (typeof device.createShaderModule === 'function' && typeof device.createPipelineLayout === 'function') {
     const rMod = device.createShaderModule({ code: rasterCode });
@@ -702,10 +705,11 @@ export function createVisBufferController({
       const targets = useMrt
         ? [{ format: 'rgba16float' }, { format: VISBUF_NORMAL_FORMAT }, { format: VISBUF_MOTION_FORMAT }]
         : [{ format: 'rgba16float' }];
+      const stageConsts = filterStageConstants(mod, 'fs_visbuf_resolve', constants);
       p = makeRenderPipe({
         layout: resLayout,
         vertex: { module: mod, entryPoint: 'vs_visbuf_resolve' },
-        fragment: { module: mod, entryPoint: 'fs_visbuf_resolve', targets, constants },
+        fragment: { module: mod, entryPoint: 'fs_visbuf_resolve', targets, ...(stageConsts ? { constants: stageConsts } : {}) },
         primitive: { topology: 'triangle-list', cullMode: 'none' },
         ...(ds ? { depthStencil: ds } : {}),
       });
@@ -736,10 +740,11 @@ export function createVisBufferController({
       const mod = drawSky
         ? (resDirectSkyMod ??= makeResolveMod(resolveDirectSkyCode))
         : (resDirectMod ??= makeResolveMod(resolveDirectCode));
+      const stageConsts = filterStageConstants(mod, 'fs_visbuf_resolve', constants);
       p = makeRenderPipe({
         layout: resLayout,
         vertex: { module: mod, entryPoint: 'vs_visbuf_resolve' },
-        fragment: { module: mod, entryPoint: 'fs_visbuf_resolve', targets: [{ format }], constants },
+        fragment: { module: mod, entryPoint: 'fs_visbuf_resolve', targets: [{ format }], ...(stageConsts ? { constants: stageConsts } : {}) },
         primitive: { topology: 'triangle-list', cullMode: 'none' },
       });
       directPipes.set(key, p);

@@ -1,18 +1,26 @@
 // Every bind group layout and pipeline of the WebGPU renderer. Core pipelines live in shaders-core.mjs;
 // optional post-FX, water/glass, skinned/scatter/custom-field shaders are lazily dynamic-imported on demand.
 import { VERTEX_STRIDE_BYTES, warnOnce } from '../core/index.mjs';
-import { traitBits, traitConstants, LEAN_DIRECT_FORBIDDEN, LEAN_SKY_FORBIDDEN, buildLeanDirectPbrWgsl, buildLeanSkyDirectWgsl, buildLeanShadowOpaqueWgsl, injectDdgiWgsl, injectClipWgsl } from './pbr-include.mjs';
+import { traitBits, traitConstants, filterStageConstants, rememberShaderCode, LEAN_DIRECT_FORBIDDEN, LEAN_SKY_FORBIDDEN, buildLeanDirectPbrWgsl, buildLeanSkyDirectWgsl, buildLeanShadowOpaqueWgsl, injectDdgiWgsl, injectClipWgsl } from './pbr-include.mjs';
 import { SHADOW_WGSL, SHADOW_OPAQUE_WGSL, SKY_WGSL, PBR_MESH_WGSL, PBR_DIRECT_MESH_WGSL } from './shaders-core.mjs';
 
 const HDRI_TRAIT_BIT = traitBits({ HDRI: true }), KHR_EXT_BIT = traitBits({ KHR_EXT: true }), CLIP_TRAIT_BIT = traitBits({ CLIP: true }), LIGHTMAP_BIT = traitBits({ LIGHTMAP: true }), LIGHT_EXT_BIT = traitBits({ LIGHT_EXT: true });
 const TRIM_FS_RE = /^fs_(pbr|sky|meshlet|glass|wboit_accum|shadow_catcher)/;
 /** Integer pipeline-key span per shader name (`2^26`): `_key()` packs and `_evictFieldKey()` unpacks with this one constant. */
 export const KEY_SPAN = 67108864;
-const trimDesc = (desc, eff) => ({
-  ...desc,
-  ...(/^vs_pbr/.test(desc.vertex?.entryPoint) ? { vertex: { ...desc.vertex, constants: { G4_KHR_EXT: (eff & KHR_EXT_BIT) ? 1 : 0 } } } : null),
-  fragment: { ...desc.fragment, constants: traitConstants(eff) },
-});
+const trimDesc = (desc, eff) => {
+  const vc = /^vs_pbr/.test(desc.vertex?.entryPoint)
+    ? filterStageConstants(desc.vertex.module, desc.vertex.entryPoint, { G4_KHR_EXT: (eff & KHR_EXT_BIT) ? 1 : 0 })
+    : undefined;
+  const fc = desc.fragment
+    ? filterStageConstants(desc.fragment.module, desc.fragment.entryPoint, traitConstants(eff))
+    : undefined;
+  return {
+    ...desc,
+    ...(vc ? { vertex: { ...desc.vertex, constants: vc } } : null),
+    ...(desc.fragment ? { fragment: { ...desc.fragment, ...(fc ? { constants: fc } : null) } } : null),
+  };
+};
 
 const VB_STD = /* @__PURE__ */ Object.freeze({
   arrayStride: VERTEX_STRIDE_BYTES, stepMode: 'vertex',
@@ -122,7 +130,7 @@ function makeBuilders(device, layouts, msaa, swapFormat, getDdgiWgsl, depthForma
   const mods = new Map(), mod = (code) => {
     const dg = getDdgiWgsl?.() || '', patched = patchCrowdSkinWgsl(code), src = dg ? injectDdgiWgsl(patched, dg) : patched;
     let m = mods.get(src);
-    if (!m) { m = d.createShaderModule({ code: src }); mods.set(src, m); }
+    if (!m) { m = rememberShaderCode(d.createShaderModule({ code: src }), src); mods.set(src, m); }
     return m;
   };
   const plGroups = new WeakMap(), pl = (...l) => { const p = d.createPipelineLayout({ bindGroupLayouts: l }); plGroups.set(p, l); return p; };
@@ -206,6 +214,7 @@ export class Pipelines {
     this._lastTrimmed = new Map();
     this._leanMods = new Map();
     this._stateVariants = new Map(); this._stBitPipes = new Array(8).fill(null);
+    this.depthOnlyBundles = null; this._depthBundleProbe = null;
     this.composites = new Map(); this.rtts = new Map(); this.fields = new Map(); this.ownerOf = new Map();
   }
 
@@ -255,7 +264,7 @@ export class Pipelines {
     if (!mod) {
       const code = kind <= 2 ? buildLeanDirectPbrWgsl(traits, kind === 2, { simpleMat: kind === 1 && (sf & 1) !== 0 && k !== 'pDDirect' && k !== 'pDCWDirect', agxOnly })
         : kind === 3 ? buildLeanSkyDirectWgsl(traits, agxOnly) : buildLeanShadowOpaqueWgsl();
-      this._leanMods.set(mk, (mod = this.device.createShaderModule({ code })));
+      this._leanMods.set(mk, (mod = rememberShaderCode(this.device.createShaderModule({ code }), code)));
     }
     return mod;
   }
@@ -322,6 +331,45 @@ export class Pipelines {
     return out;
   }
 
+  /** Probe once per device whether depth-only (no fragment) pipelines are accepted in GPURenderBundleEncoder (Safari 26 WebKit bugs fixed in eefdc13c & 442e2c0e). */
+  _probeDepthBundle(desc, made) {
+    if (this.depthOnlyBundles !== null) return null;
+    const isDepthOnly = !desc?.fragment && Boolean(desc?.depthStencil?.format);
+    const isTrans = !isDepthOnly && Boolean(desc?.depthStencil?.format) && desc.depthStencil.depthWriteEnabled === false && desc.multisample?.count === 1 && this.msaa > 1;
+    if (!isDepthOnly && !isTrans) return null;
+    if (this._depthBundleProbe) return this._depthBundleProbe;
+    if (typeof this.device.createRenderBundleEncoder !== 'function'
+      || typeof this.device.pushErrorScope !== 'function'
+      || typeof this.device.popErrorScope !== 'function') return null;
+    return (this._depthBundleProbe = (async () => {
+      let probePipe = made;
+      const dsFmt = isDepthOnly ? desc.depthStencil.format : 'depth32float';
+      const sc = isDepthOnly ? (desc.multisample?.count ?? 1) : 1;
+      if (!isDepthOnly) {
+        try {
+          const m = this.device.createShaderModule({ code: '@vertex fn v()->@builtin(position)vec4f{return vec4f(0.);}' });
+          probePipe = await this.device.createRenderPipelineAsync({ layout: 'auto', vertex: { module: m, entryPoint: 'v' }, depthStencil: { format: dsFmt, depthWriteEnabled: true, depthCompare: 'always' } });
+        } catch {
+          // Probe pipeline creation failed on mock/minimal device; leave default bundle support enabled.
+          this.depthOnlyBundles = true;
+          return;
+        }
+      }
+      this.device.pushErrorScope('validation');
+      try {
+        const b = this.device.createRenderBundleEncoder({ label: 'probe-depth-bundle', colorFormats: [], depthStencilFormat: dsFmt, sampleCount: sc });
+        b.setPipeline(probePipe);
+        b.finish();
+      } catch {
+        // Device rejected depth-only render bundle synchronously; fall back to direct pass encoding.
+        this.depthOnlyBundles = false;
+        await this.device.popErrorScope().catch(() => null);
+        return;
+      }
+      this.depthOnlyBundles = !(await this.device.popErrorScope().catch(() => null));
+    })());
+  }
+
   /** Compile a list of pipelines in the background. Rejects when one fails, after saying so. */
   ensure(names) {
     const sv = this._sunVisActive;
@@ -334,6 +382,7 @@ export class Pipelines {
           if (!ok) { this.building.delete(bk); return; }
           const { _c: compute, ...desc } = this._desc(this.described[k], this.traits, sv);
           const made = await (compute ? this.device.createComputePipelineAsync(desc) : this.device.createRenderPipelineAsync(desc));
+          if (!compute) await this._probeDepthBundle(desc, made);
           if (this._sunVisActive === sv) this.ready.set(k, made);
           this.building.delete(bk); this.onReady();
         })().catch(async (e) => {
@@ -356,7 +405,9 @@ export class Pipelines {
       const lean = sv ? null : this._leanDesc(k, this.described[k], traits);
       const desc = lean ?? this._desc(this.described[k], traits, sv);
       const canTrim = !lean && eff >= 0 && TRIM_FS_RE.test(desc.fragment?.entryPoint);
-      const made = await this.device.createRenderPipelineAsync(lean ?? (canTrim ? trimDesc(desc, eff) : desc));
+      const target = lean ?? (canTrim ? trimDesc(desc, eff) : desc);
+      const made = await this.device.createRenderPipelineAsync(target);
+      await this._probeDepthBundle(target, made);
       this.small.set(key, made);
       if (this._sunVisActive === sv) {
         this._lastTrimmed.set(k, made);
@@ -513,7 +564,9 @@ export class Pipelines {
       const desc = this._desc(this.described[dk], this.traits);
       const lean = hdr ? null : this._leanDesc(dk, desc, this.traits);
       const base = lean ?? desc;
-      const consts = !lean && this.traits >= 0 && /^fs_(pbr|sky)/.test(base.fragment?.entryPoint) ? traitConstants(this.traits) : undefined;
+      const consts = !lean && this.traits >= 0 && /^fs_(pbr|sky)/.test(base.fragment?.entryPoint)
+        ? filterStageConstants(base.fragment.module, base.fragment.entryPoint, traitConstants(this.traits))
+        : undefined;
       p = this.device.createRenderPipeline({
         ...base,
         ...(base.depthStencil ? { depthStencil: { ...base.depthStencil, format: 'depth32float' } } : {}),
