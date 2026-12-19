@@ -168,7 +168,7 @@ export function floatToHalf(val) {
     return sign | ((mant + 0x1000) >>> 13);
   }
   if (exp >= 31) return sign | 0x7bff;
-  return sign | (exp << 10) | ((mant + 0x1000) >>> 13);
+  return sign | Math.min(0x7bff, (exp << 10) + ((mant + 0x1000) >>> 13));
 }
 
 // ============================================================================
