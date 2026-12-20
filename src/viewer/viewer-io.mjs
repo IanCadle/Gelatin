@@ -1547,7 +1547,7 @@ export async function mountViewerImpl(host, sceneOrFactory, opts, loaders) {
   const cameraGiven = ['eye', 'target', 'distance'].some((k) => opts.camera?.[k] != null);
   const times = new FrameTimes();
   let scene = readViewerScene(null), mounting = true, loads = 0, framed = false;
-  let elapsed = 0, frames = 0, stepped = false, lastTick = 0, raf = 0, onScreen = true, pageShown = typeof document === 'undefined' || !document.hidden, autoRender = true;
+  let elapsed = 0, frames = 0, stepped = false, lastTick = null, raf = 0, onScreen = true, pageShown = typeof document === 'undefined' || !document.hidden, autoRender = true;
   let picks = Promise.resolve(), resizeTimer = 0;
   let lastFrameEnd = 0;
   let flight = null;
@@ -1902,21 +1902,25 @@ export async function mountViewerImpl(host, sceneOrFactory, opts, loaders) {
   const animated = typeof opts.onTick === 'function' || (opts.continuous !== false && backend !== 'software');
   const liveLoop = () => !stepped && (typeof opts.onTick === 'function' || (animated && !camera.reducedMotion));
   const keepTicking = (camMoved = false) => dirty || Boolean(flight) || camMoved || taaSettle > 0 || liveLoop();
+  let inTick = false;
   const tick = (now) => {
     raf = 0;
     if (disposed || mounting || !autoRender || !onScreen || !pageShown) return;
+    inTick = true;
     try {
-      const dt = lastTick > 0 ? Math.min(0.1, Math.max(0, (now - lastTick) / 1000)) : 1 / 60;
+      const dt = lastTick != null ? Math.min(0.1, Math.max(0, (now - lastTick) / 1000)) : 1 / 60;
       lastTick = now;
       if (!stepped && !camera.reducedMotion) elapsed += dt;
       if (stepFlight(dt)) dirty = true;
       if (camera.update(dt)) dirty = true;
       if (!stepped) runTick(dt);
       if (!picking && (dirty || flight || taaSettle > 0 || liveLoop())) draw(false);
-    } catch (e) { console.error('[Gelatin] render loop error:', e); } finally { if (keepTicking(camera._damping)) schedule(); }
+    } catch (e) { console.error('[Gelatin] render loop error:', e); } finally { inTick = false; if (keepTicking(camera._damping)) schedule(); }
   };
   const schedule = () => { if (!disposed && !mounting && autoRender && !raf && onScreen && pageShown && typeof requestAnimationFrame === 'function') raf = requestAnimationFrame(tick); };
-  const wake = () => { if (!mounting && autoRender && onScreen && pageShown && !raf) { lastTick = 0; dirty = true; schedule(); } };
+  // Live edits (e.g. a follow camera in onTick) also call wake. The current
+  // tick owns rescheduling. Only reset the clock when resuming from idle.
+  const wake = () => { if (!inTick && !mounting && autoRender && onScreen && pageShown && !raf) { lastTick = null; dirty = true; schedule(); } };
   touch = () => { dirty = true; if (taaOn || taauOn) taaSettle = 8; if (!mounting) wake(); };
 
   const onPageShown = () => { pageShown = !document.hidden; if (pageShown) wake(); };
