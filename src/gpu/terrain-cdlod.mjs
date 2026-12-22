@@ -285,7 +285,7 @@ fn evalTerrainColor(i: TerrainVsOut) -> vec4f {
   let ap = select(max(u_frame.sunColorAmb.w, 0.05), 1.0, hA);
   let indRd = al * di * (ap * ao);
   let rd = applyAerialFog(max(dirRd + indRd, vec3f(0.0)), wp, u_frame);
-  return vec4f(max(rd, vec3f(0.0)), 1.0);
+  return vec4f(max(rd, vec3f(0.0)), select(1.0, 30.0, u_frame.postParams.x > 0.001));
 }
 
 @fragment fn fs_terrain(i: TerrainVsOut) -> @location(0) vec4f {
@@ -684,6 +684,7 @@ export class CdlodTerrainGpuPass {
       r.addRenderPass({
         id: this._renderPassId,
         stage: 'postOpaque',
+        builtinOpaqueGbuf: true,
         wgsl: CDLOD_TERRAIN_WGSL,
         vertexEntry: 'vs_terrain',
         fragmentEntry: 'fs_terrain',
@@ -766,6 +767,7 @@ export class CdlodTerrainGpuPass {
     r.addRenderPass({
       id: this._renderPassId,
       stage: 'postOpaque',
+      builtinOpaqueGbuf: true,
       wgsl,
       vertexEntry: 'vs_terrain',
       fragmentEntry: 'fs_pbr',

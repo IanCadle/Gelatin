@@ -36,10 +36,11 @@ export function planBootPipesOp(r, direct, lists, directPipeRe, directScatterRe,
   } else {
     plainNeed.push('comp');
     if (s.msaa > 1 && (s.ssao || s.ssgi || s.ssr || s.taa || customNeedsDepth || lists.water.length + lists.glass.length + lists.blend.length + (lists.wboit?.length ?? 0) > 0)) plainNeed.push('dRes');
+    if (s.msaa > 1 && r._wantSurfaceGbuf?.()) plainNeed.push('gbufRes');
     if (lists.wboit?.length > 0) plainNeed.push('wboitRes');
     if (s.contactShadows) plainNeed.push('ssContact');
     if (s.ssao || s.ssgi) plainNeed.push(...(s.ssgi ? ['sGen', 'sBlr'] : ['sGenR8', 'sBlrR8']));
-    if (s.ssr) plainNeed.push('ssr', 'ssrBlr');
+    if (s.ssr && !r._wantSsrVndf?.()) plainNeed.push('ssr', 'ssrBlr');
     if (s.taa) plainNeed.push('taa', 'taaComp');
     if (e.bloomStrength > 0.001) plainNeed.push('bCsDn', 'bCsUp');
     if (s.lights.length > maxUniformLights || (s.msaa <= 1 && lists.main.length >= 24 && r._world.triangles >= 40000)) {
@@ -502,6 +503,8 @@ export function getFrameGraphTargetsOp(r) {
     ssssDiffuseView: rt.ssssDiffv ?? null,
     motionTexture: rt.mv ?? null, motionView,
     normalTexture: rt.n ?? null, normalView,
+    gbufAlbedoMetalTexture: rt.gb0 ?? null, gbufAlbedoMetalView: rt.gb0v ?? null,
+    gbufNormalRoughTexture: rt.gb1 ?? null, gbufNormalRoughView: rt.gb1v ?? null,
     reactiveTexture: rt.rx ?? null, reactiveView: rt.rxv ?? null,
     frameUniformBuffer: r._frameBuffer ?? null,
     mainSceneBindGroupLayout: r._pipes?.layouts.mainScene ?? null,
@@ -523,6 +526,7 @@ export function rebuildForStateOp(r, kinds, { startStencilCopy = false } = {}) {
   r._destroyCaches();
   r._planarMirrors = savedMirrors; r._lightCookies = savedCookies; r._lightCookiesMod = savedCookiesMod;
   r._pipes = r._makePipes(r._pipes?.layouts ?? null);
+  r._syncGbufState?.();
   if (startStencilCopy && r._stencilActive) r._pipes.start(['dCopy1x', 'dCopyToTd']);
   r._freeTargets(); r.width = r.height = 0; r.resize(w, h);
   if (hadH || hadSeeThrough || hadTransDepth) r._ensureOptionalTargets(hadH, hadSeeThrough, hadTransDepth);
@@ -830,14 +834,22 @@ export function drawToRtt(r, enc, to, lists, opts, clearValue, opaqueHdr = false
   if (opaqueHdr) {
     // The target matches the ordinary 1x HDR pipelines. Keep their full
     // materials and field bindings, and use an isolated depth attachment.
-    calls += r._draw(solid, lists.main, false, null, false, { layerMask: mask });
-    const getG3 = (l) => r._getGroup3ForLayout(l);
-    solid.setBindGroup(0, r._bg.mainScene);
-    calls += r._drawScatter(solid, (sc) => ((sc.layerMask ?? 1) & mask) ? sc.pipe : null, (sc, p) => {
-      if (!bindPipelineGroups23(solid, r._pipes, p, sc.uniformGroup, r._bg.empty, getG3)) return false;
-      solid.setBindGroup(1, sc.drawGroup);
-      solid.drawIndexedIndirect(sc.draw, 0);
-    });
+    const prevGb = Boolean(r._pipes?._gbufActive);
+    if (prevGb) r._pipes._gbufActive = false;
+    try {
+      calls += r._draw(solid, lists.main, false, null, false, { layerMask: mask });
+      const getG3 = (l) => r._getGroup3ForLayout(l);
+      solid.setBindGroup(0, r._bg.mainScene);
+      calls += r._drawScatter(solid, (sc) => ((sc.layerMask ?? 1) & mask) ? sc.pipe : null, (sc, p) => {
+        if (!bindPipelineGroups23(solid, r._pipes, p, sc.uniformGroup, r._bg.empty, getG3)) return false;
+        solid.setBindGroup(1, sc.drawGroup);
+        solid.drawIndexedIndirect(sc.draw, 0);
+      });
+      const skyP = r._pipes.use('sky');
+      if (skyP) { solid.setPipeline(skyP); solid.setBindGroup(0, r._bg.sky); solid.draw(3); calls++; }
+    } finally {
+      if (prevGb) r._pipes._gbufActive = true;
+    }
   } else {
     calls += r._draw(solid, lists.main, false, to.format, false, { layerMask: mask });
     if (r._world.scatter.length) {
@@ -858,9 +870,9 @@ export function drawToRtt(r, enc, to, lists, opts, clearValue, opaqueHdr = false
       }
       calls += scCalls;
     }
+    const skyP = r._pipes.rtt('sky', to.format);
+    if (skyP) { solid.setPipeline(skyP); solid.setBindGroup(0, r._bg.sky); solid.draw(3); calls++; }
   }
-  const skyP = opaqueHdr ? r._pipes.use('sky') : r._pipes.rtt('sky', to.format);
-  if (skyP) { solid.setPipeline(skyP); solid.setBindGroup(0, r._bg.sky); solid.draw(3); calls++; }
   solid.end();
   return calls;
 }
@@ -1093,7 +1105,7 @@ export function runAddPass(r, kind, idOrDesc, opts, BLEND, shaderProblem) {
         ...(useDepth ? { depthStencil: { format: depthFmt, ...depth, ...(stCfg ? { stencilFront: stCfg.stencilFront, stencilBack: stCfg.stencilBack, stencilReadMask: stCfg.stencilReadMask, stencilWriteMask: stCfg.stencilWriteMask } : null) } } : {}),
         ...(kind === 'render' ? { multisample: desc.multisample ?? { count: stage === 'transparent' || stage === 'postProcess' ? 1 : r._settings.msaa } } : {}),
       };
-      if (kind === 'render' && desc.traits) describedFn = mkDescFn(described, desc.wgsl);
+      if (kind === 'render' && (desc.traits || desc.builtinOpaqueGbuf)) describedFn = mkDescFn(described, desc.wgsl);
       const initDesc = describedFn && passTraits >= 0 ? r._pipes._desc(describedFn, passTraits) : described;
       const initFc = initDesc !== described && initDesc.fragment && baseConsts ? filterStageConstants(initDesc.fragment.module, initDesc.fragment.entryPoint, baseConsts) : undefined;
       const pipeDesc = initFc ? { ...initDesc, fragment: { ...initDesc.fragment, constants: initFc } } : initDesc;
@@ -1238,6 +1250,7 @@ async function replayLiveState(r, { sameDevice = false } = {}) {
   if (live.preSkin || r._preSkinActive) jobs.push(r.setPreSkin(live.preSkin ?? true));
   if (r._motionRequests > 0) jobs.push(loadMotionPassOp(r));
   if (r._worldHasSsss?.()) jobs.push(loadSsssOp(r));
+  if (r._wantSsrVndf?.()) jobs.push(loadSsrVndfOp(r));
   if (live.clipPlanes) runSetClipPlanes(r, live.clipPlanes);
   if (live.selection?.ids?.length) jobs.push(runSetSelection(r, live.selection.ids, live.selection.opts));
   if (!sameDevice && r._liveTex?.recover) r._liveTex.recover(r.device);
@@ -1812,7 +1825,7 @@ export function syncSkinnedGroupsOp(w, SLOT, SKIN_META_BYTES) {
 const FORMAT_BPP = {
   r8unorm: 1, r8snorm: 1, r8uint: 1, r8sint: 1,
   rg8unorm: 2, rg8snorm: 2, r16float: 2, depth16unorm: 2,
-  rgba8unorm: 4, 'rgba8unorm-srgb': 4, bgra8unorm: 4, 'bgra8unorm-srgb': 4,
+  rgba8unorm: 4, 'rgba8unorm-srgb': 4, bgra8unorm: 4, 'bgra8unorm-srgb': 4, rgb10a2unorm: 4,
   rg16float: 4, r32float: 4, r32uint: 4, depth32float: 4, 'depth24plus-stencil8': 4,
   rgba16float: 8, rg32float: 8, rgba32float: 16,
 };
@@ -2039,6 +2052,7 @@ export async function runWhenLoaded(r) {
     if (r._preSkin?._csrLoading) await r._preSkin._csrLoading;
     if (r._motionPassLoading) await r._motionPassLoading;
     if (r._ssssLoading) await r._ssssLoading;
+    if (r._ssrVndfLoading) await r._ssrVndfLoading;
     if (r._strandsLoading) await r._strandsLoading;
     if (r._ribbonsLoading) await r._ribbonsLoading;
     if (r._pointCloudLoading) await r._pointCloudLoading;
@@ -2074,7 +2088,66 @@ const VSM_EXPERIMENTAL_WARN = 'shadows: "vsm" / setVsm() is experimental: pages 
 const RVT_EXPERIMENTAL_WARN = 'rvt / setRvt() (Runtime Virtual Texturing) is experimental: its screen-space overlay repaints upward-facing surfaces without a per-object mask and wipes out normal sun shadows and lamp lighting. Use standard PBR or defineMaterial() ground materials instead.';
 const GI_VOLUME_EXPERIMENTAL_WARN = 'scene.addGiVolume() / setGI({ volumes }) is an experimental preview: room-bounded GI volumes are not wired into live scene shading and activate no bounced light. Use gi: "ddgi" (or viewer.setGI("ddgi")) for live bounced light instead.';
 const LOCAL_SHADOW_ATLAS_WARN = 'localShadowAtlas is experimental and not yet wired into live lamp shadows: the renderer still uses the fixed 12-slice local shadow map array. Use default shadows: true (up to 12 spotlight shadows or 2 point-light shadows) instead.';
-const SSR_VNDF_NOOP_WARN = 'ssrVndf currently has no effect: screen-space reflections still use the standard SSR pass (ssr: true).';
+
+/** Lazily load and cache the GGX VNDF importance-sampled glossy SSR pass (`ssrVndf: true`). */
+export function loadSsrVndfOp(r) {
+  if (!r._wantSsrVndf?.() || r.disposed || r.deviceLost || !r.device) return Promise.resolve(null);
+  if (r._ssrVndfPass && !r._ssrVndfPass.disposed) return Promise.resolve(r._ssrVndfPass);
+  if (r._ssrVndfLoading) return r._ssrVndfLoading;
+  const d = r.device;
+  const p = import('./ssr-probes.mjs').then(({ SsrHybridPass }) => {
+    if (r._ssrVndfLoading === p) r._ssrVndfLoading = null;
+    if (r.disposed || r.deviceLost || r.device !== d || !r._wantSsrVndf?.()) return null;
+    const opt = typeof r._ssrVndfOpt === 'object' && r._ssrVndfOpt ? r._ssrVndfOpt : {};
+    const drs = (r._drsScale ?? 1) < 0.999;
+    const initW = drs ? (r.width >= 2 ? Math.max(2, Math.round(r.width * r._drsScale) & ~1) : 2) : Math.max(2, r.width | 0);
+    const initH = drs ? (r.height >= 2 ? Math.max(2, Math.round(r.height * r._drsScale) & ~1) : 2) : Math.max(2, r.height | 0);
+    const pass = new SsrHybridPass(d, { width: initW, height: initH, ...opt, octNormalRough: true });
+    r._ssrVndfPass = r._registerCache(pass);
+    r._syncGbufState?.();
+    r._ensureOptionalTargets(true);
+    r._bind();
+    r.opts.onNeedsFrame?.();
+    return pass;
+  }).catch((e) => {
+    if (r._ssrVndfLoading === p) r._ssrVndfLoading = null;
+    r._reportWarning('ssr-vndf-load-failed', e?.message ?? String(e), e);
+    return null;
+  });
+  return (r._ssrVndfLoading = p);
+}
+
+/** Build/retrieve a 3-target G-buffer compatible pipeline for built-in `postOpaque` passes (`builtinOpaqueGbuf: true`). */
+export function getCustomGbufPipeOp(r, c) {
+  const pipes = r._pipes, d = r.device;
+  if (!pipes || !d) return null;
+  if (!c._gbufPipeline) {
+    if (c.describedFn) {
+      const useTraits = Boolean(c.desc?.traits);
+      const gDesc = pipes._desc(c.describedFn, useTraits ? pipes.traits : -1, pipes._sunVisActive, true);
+      const baseConsts = useTraits && pipes.traits >= 0 ? traitConstants(pipes.traits) : null;
+      const fc = baseConsts && gDesc.fragment ? filterStageConstants(gDesc.fragment.module, gDesc.fragment.entryPoint, baseConsts) : undefined;
+      const pipeDesc = fc ? { ...gDesc, fragment: { ...gDesc.fragment, constants: fc } } : gDesc;
+      c.gbufDescribed = pipeDesc;
+      c._gbufPipeline = d.createRenderPipeline(pipeDesc);
+      pipes.tagPipeline(c._gbufPipeline, pipeDesc.layout);
+    } else if (c.described?.fragment?.targets) {
+      const gDesc = {
+        ...c.described,
+        fragment: {
+          ...c.described.fragment,
+          targets: [...c.described.fragment.targets, { format: 'rgba8unorm', writeMask: 0 }, { format: 'rgb10a2unorm', writeMask: 0 }],
+        },
+      };
+      c.gbufDescribed = gDesc;
+      c._gbufPipeline = d.createRenderPipeline(gDesc);
+      pipes.tagPipeline(c._gbufPipeline, gDesc.layout);
+    } else {
+      return c.pipeline;
+    }
+  }
+  return c.desc?.traits && c.describedFn ? pipes.trimmed(`passGb ${c.serial}`, c._gbufPipeline, c.describedFn, true) : c._gbufPipeline;
+}
 
 export function applyInitOptions(r) {
   if (r.disposed) return;
@@ -2088,7 +2161,7 @@ export function applyInitOptions(r) {
   if (o.gi && o.gi !== 'off') r.setGI(o.gi);
   if (o.shadows === 'vsm' || (o.shadows && typeof o.shadows === 'object')) { warnOnce(VSM_EXPERIMENTAL_WARN); r.setVsm(o.shadows === 'vsm' ? true : o.shadows); }
   if (o.localShadowAtlas && o.localShadowAtlas !== 'off') warnOnce(LOCAL_SHADOW_ATLAS_WARN);
-  if (o.ssrVndf && o.ssrVndf !== 'off') warnOnce(SSR_VNDF_NOOP_WARN);
+  if (r._wantSsrVndf?.()) loadSsrVndfOp(r);
   if (o.atmosphere === 'planet' || (typeof o.atmosphere === 'object' && o.atmosphere)) r.setPlanetAtmosphere(o.atmosphere);
   const st = typeof o.style === 'string' ? o.style : o.style?.mode;
   if (st && st !== 'pbr') r.setStyle(o.style);
@@ -2183,6 +2256,7 @@ export async function runExtOp(r, name, arg) {
       requestMotionVectors: (en) => r.requestMotionVectors(en),
       onExtTargetsChanged: (needHdr) => {
         if (!r.disposed && !r.deviceLost) {
+          r._syncGbufState?.();
           r._ensureOptionalTargets(Boolean(needHdr));
           r._bind();
           r.opts.onNeedsFrame?.();
@@ -3450,8 +3524,9 @@ export async function bootRendererOp(r, loadHdrFrame, textureSlots) {
   r._hdri = null;
 
   const pipes = r._makePipes();
+  pipes.setGbufActive(Boolean(r._wantSurfaceGbuf?.()));
   const prewarm = (r.opts.prewarmPipelines ?? []).filter((k) => pipes.hasKnownName(k));
-  const eagerHdr = Boolean(s.ssao || s.ssgi || s.ssr || s.taa || s.contactShadows || r.opts?.edgeSmoothing || s.aov !== 0 || (r.opts.environment != null && s.environment.bloomStrength > 0.001));
+  const eagerHdr = Boolean(s.ssao || s.ssgi || s.ssr || r._wantSsrVndf?.() || s.taa || s.contactShadows || r.opts?.edgeSmoothing || s.aov !== 0 || (r.opts.environment != null && s.environment.bloomStrength > 0.001));
   const [baker] = await Promise.all([
     baking,
     eagerHdr ? loadHdrFrame() : null,
@@ -3782,6 +3857,7 @@ export function resizeOp(r, width, height) {
   r._taaReset = true; r._hasDepth = false; r.invalidateSunShadow();
   r._ensureOptionalTargets();
   r._ext?.resize?.(w, h);
+  r._ssrVndfPass?.resize?.(w, h);
   r._selectionPass?.resize?.(w, h);
   r._writePost(); r._bind();
 }
@@ -3885,8 +3961,10 @@ export function runSetSceneOp(r, input, { asScene, normalizeEnvironment, loadHdr
   try { syncWait = r._sync(); } finally { r._preferDirect = false; }
   const bootWaits = [...sceneWaits];
   syncAutoPhase0Op(r, r._world, bootWaits);
+  r._syncGbufState?.();
   const lists = r._world.lists, direct = r._canUseDirectPath(lists, r._working('render'), {}, null);
   const { trimNeed, plainNeed } = planBootPipesOp(r, direct, lists, DIRECT_PIPE_RE, DIRECT_SCATTER_RE, ZPRE_MAP, MAX_UNIFORM_LIGHTS);
+  if (r._wantSsrVndf?.() && r._ssrVndfLoading) bootWaits.push(r._ssrVndfLoading);
   const trimU = [...new Set(trimNeed)];
   const warmCustomPasses = () => {
     if (r.disposed || r.deviceLost || !r._pipes || !r._world) return;
@@ -4087,6 +4165,12 @@ export function writeFrameOp(r, cam, time, viewport, rttTarget) {
   const froxel = !r._aside && r._ext?.froxelFogActive ? r._ext.state.froxelFog : null;
   f[396] = froxel ? Math.max(froxel.maxDistance || 120, near + 1) : 0;
   f[397] = 0; f[398] = 0; f[399] = 0;
+  const hasSurfaceGbuf = Boolean(r._pipes?._gbufActive && r._rt?.gb0 && r._rt?.gb1 && (s.msaa <= 1 || (r._rt.gb0m && r._rt.gb1m)));
+  const vndfActive = Boolean(!r._aside && r._wantSsrVndf?.() && r._ssrVndfPass && !r._ssrVndfPass.disposed);
+  f[408] = hasSurfaceGbuf ? 1.0 : 0.0;
+  f[409] = vndfActive ? 1.0 : 0.0;
+  f[410] = 0.0;
+  f[411] = 0.0;
   r.device.queue.writeBuffer(r._frameBuffer, 0, r._frameData);
   r._uploadBytesFrame += r._frameData.byteLength;
 

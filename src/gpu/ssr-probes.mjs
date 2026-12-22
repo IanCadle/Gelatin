@@ -53,8 +53,7 @@ struct PyrParams {
   dstSize: vec2u,
   mipIndex: u32,
   pad0: u32,
-  pad1: u32,
-  pad2: u32,
+  uvScale: vec2f,
 };
 
 @group(0) @binding(0) var<uniform> u_pyr: PyrParams;
@@ -69,7 +68,7 @@ fn pyrLuma(c: vec3f) -> f32 {
 @compute @workgroup_size(8, 8, 1)
 fn cs_hdr_pyramid_copy(@builtin(global_invocation_id) gid: vec3u) {
   if (gid.x >= u_pyr.dstSize.x || gid.y >= u_pyr.dstSize.y) { return; }
-  let uv = (vec2f(gid.xy) + 0.5) / vec2f(u_pyr.dstSize);
+  let uv = ((vec2f(gid.xy) + 0.5) / vec2f(u_pyr.dstSize)) * u_pyr.uvScale;
   let col = max(textureSampleLevel(srcTex, linSamp, uv, 0.0).rgb, vec3f(0.0));
   textureStore(dstTex, vec2i(gid.xy), vec4f(min(col, vec3f(64.0)), 1.0));
 }
@@ -112,7 +111,7 @@ struct SsrUniforms {
   maxSteps: u32,
   maxMip: f32,
   frameIndex: u32,
-  pad0: u32,
+  flags: u32,
 };
 
 @group(0) @binding(0) var<uniform> u_ssr: SsrUniforms;
@@ -162,6 +161,16 @@ fn ignHash(p: vec2f, f: u32) -> vec2f {
   return vec2f(j0, j1);
 }
 
+fn octDecSsr(e: vec2f) -> vec3f {
+  let f = e * 2.0 - 1.0;
+  var n = vec3f(f.x, f.y, 1.0 - abs(f.x) - abs(f.y));
+  let t = max(-n.z, 0.0);
+  n.x += select(t, -t, n.x >= 0.0);
+  n.y += select(t, -t, n.y >= 0.0);
+  let d = dot(n, n);
+  return select(vec3f(0.0, 1.0, 0.0), n * inverseSqrt(d), d > 1e-24);
+}
+
 @compute @workgroup_size(8, 8, 1)
 fn cs_ssr_vndf(@builtin(global_invocation_id) gid: vec3u) {
   let tw = u32(u_ssr.traceSize.x);
@@ -169,7 +178,7 @@ fn cs_ssr_vndf(@builtin(global_invocation_id) gid: vec3u) {
   if (gid.x >= tw || gid.y >= th) { return; }
 
   let uv = (vec2f(gid.xy) + 0.5) * u_ssr.invTraceSize;
-  let maxFull = vec2i(u_ssr.fullSize) - vec2i(1);
+  let maxFull = max(vec2i(u_ssr.fullSize) - vec2i(1), vec2i(0));
   let fp = clamp(vec2i(uv * u_ssr.fullSize), vec2i(0), maxFull);
   let d0 = textureLoad(depthTex, fp, 0);
   if (d0 <= 1e-6) {
@@ -177,8 +186,23 @@ fn cs_ssr_vndf(@builtin(global_invocation_id) gid: vec3u) {
     return;
   }
 
-  let nr = textureSampleLevel(normalRoughTex, linSamp, uv, 0.0);
-  let roughness = clamp(nr.a, 0.02, 1.0);
+  let useOct = (u_ssr.flags & 1u) != 0u;
+  var roughness: f32;
+  var nrm: vec3f;
+  if (useOct) {
+    let nrDim = max(vec2i(textureDimensions(normalRoughTex)) - vec2i(1), vec2i(0));
+    let nr = textureLoad(normalRoughTex, clamp(fp, vec2i(0), nrDim), 0);
+    if (nr.a < 0.5) {
+      textureStore(dstSsrTex, vec2i(gid.xy), vec4f(0.0));
+      return;
+    }
+    nrm = octDecSsr(nr.rg);
+    roughness = clamp(nr.b, 0.03, 0.98);
+  } else {
+    let nr = textureSampleLevel(normalRoughTex, linSamp, uv, 0.0);
+    nrm = normalize(nr.xyz * 2.0 - 1.0);
+    roughness = clamp(nr.a, 0.02, 1.0);
+  }
   if (roughness >= u_ssr.maxRoughness) {
     textureStore(dstSsrTex, vec2i(gid.xy), vec4f(0.0));
     return;
@@ -186,89 +210,89 @@ fn cs_ssr_vndf(@builtin(global_invocation_id) gid: vec3u) {
 
   let wp0 = unprojectW(uv, d0);
   let vDir = normalize(u_ssr.camPosTime.xyz - wp0);
-  var nrm = normalize(nr.xyz * 2.0 - 1.0);
   if (dot(nrm, vDir) < 0.0) { nrm = -nrm; }
 
   let onb = buildOnb(nrm);
   let vLocal = vec3f(dot(vDir, onb[0]), dot(vDir, onb[1]), max(dot(vDir, onb[2]), 1e-4));
-  let rnd = ignHash(vec2f(gid.xy), u_ssr.frameIndex);
-  let alpha = max(roughness * roughness, 0.0025);
-  // Trim extreme grazing tail slightly (0.85) to reduce glossy variance.
-  let hLocal = sampleGgxVndfSphericalCap(vLocal, alpha, vec2f(rnd.x, rnd.y * 0.85));
-  let hWorld = normalize(onb * hLocal);
-  let rayDir = reflect(-vDir, hWorld);
-  if (dot(rayDir, nrm) <= 0.001) {
-    textureStore(dstSsrTex, vec2i(gid.xy), vec4f(0.0));
-    return;
-  }
-
+  let alpha = max(roughness * roughness, 0.0009);
   let camDist = length(u_ssr.camPosTime.xyz - wp0);
   let rayLen = clamp(camDist * 2.5, 8.0, 96.0);
   let pStart = wp0 + nrm * max(camDist * 0.006, 0.02);
   let steps = max(u_ssr.maxSteps, 8u);
+  let rawSamples = (u_ssr.flags >> 8u) & 7u;
+  let sampleCount = clamp(select(rawSamples, 1u, rawSamples == 0u), 1u, 4u);
+  let roughFade = 1.0 - smoothstep(u_ssr.maxRoughness * 0.65, u_ssr.maxRoughness, roughness);
 
-  var hit = false;
-  var hitUv = vec2f(0.0);
-  var tPrev: f32 = 0.0;
-  var tCur: f32 = 0.0;
+  var accRgb = vec3f(0.0);
+  var accConf: f32 = 0.0;
 
-  // Hi-Z style accelerated quadratic stride march + binary refinement.
-  for (var st: u32 = 0u; st < steps; st++) {
-    let frac = (f32(st) + 0.35 + 0.65 * rnd.x) / f32(steps);
-    let t = frac * frac * rayLen;
-    let sp = projectS(pStart + rayDir * t);
-    if (sp.x <= 0.002 || sp.x >= 0.998 || sp.y <= 0.002 || sp.y >= 0.998 || sp.z <= 1e-5 || sp.z >= 0.9999) {
-      break;
-    }
-    let q = clamp(vec2i(sp.xy * u_ssr.fullSize), vec2i(0), maxFull);
-    let dz = textureLoad(depthTex, q, 0);
-    if (dz > 1e-6) {
-      let rayZ = rzLinSsr(sp.z, u_ssr.nearZ, u_ssr.farZ);
-      let geoZ = rzLinSsr(dz, u_ssr.nearZ, u_ssr.farZ);
-      let diff = rayZ - geoZ;
-      let thick = max(u_ssr.thickness, geoZ * 0.045 + t * 0.025);
-      if (diff > 0.0 && diff < thick) {
-        tCur = t;
-        hitUv = sp.xy;
-        hit = true;
+  for (var si: u32 = 0u; si < sampleCount; si++) {
+    let rnd = ignHash(vec2f(gid.xy), u_ssr.frameIndex + si * 17u);
+    let hLocal = sampleGgxVndfSphericalCap(vLocal, alpha, vec2f(rnd.x, rnd.y * 0.85));
+    let hWorld = normalize(onb * hLocal);
+    let rayDir = reflect(-vDir, hWorld);
+    if (dot(rayDir, nrm) <= 0.001) { continue; }
+
+    var hit = false;
+    var hitUv = vec2f(0.0);
+    var tPrev: f32 = 0.0;
+    var tCur: f32 = 0.0;
+
+    for (var st: u32 = 0u; st < steps; st++) {
+      let frac = (f32(st) + 0.35 + 0.65 * rnd.x) / f32(steps);
+      let t = frac * frac * rayLen;
+      let sp = projectS(pStart + rayDir * t);
+      if (sp.x <= 0.002 || sp.x >= 0.998 || sp.y <= 0.002 || sp.y >= 0.998 || sp.z <= 1e-5 || sp.z >= 0.9999) {
         break;
       }
+      let q = clamp(vec2i(sp.xy * u_ssr.fullSize), vec2i(0), maxFull);
+      let dz = textureLoad(depthTex, q, 0);
+      if (dz > 1e-6) {
+        let rayZ = rzLinSsr(sp.z, u_ssr.nearZ, u_ssr.farZ);
+        let geoZ = rzLinSsr(dz, u_ssr.nearZ, u_ssr.farZ);
+        let diff = rayZ - geoZ;
+        let thick = max(u_ssr.thickness, geoZ * 0.045 + t * 0.025);
+        if (diff > 0.0 && diff < thick) {
+          tCur = t;
+          hitUv = sp.xy;
+          hit = true;
+          break;
+        }
+      }
+      tPrev = t;
     }
-    tPrev = t;
-  }
+    if (!hit) { continue; }
 
-  if (!hit) {
-    textureStore(dstSsrTex, vec2i(gid.xy), vec4f(0.0));
-    return;
-  }
-
-  var lo = tPrev;
-  var hi = tCur;
-  for (var bi: u32 = 0u; bi < 5u; bi++) {
-    let mid = 0.5 * (lo + hi);
-    let sp = projectS(pStart + rayDir * mid);
-    let q = clamp(vec2i(sp.xy * u_ssr.fullSize), vec2i(0), maxFull);
-    let dz = textureLoad(depthTex, q, 0);
-    let rayZ = rzLinSsr(sp.z, u_ssr.nearZ, u_ssr.farZ);
-    let geoZ = select(u_ssr.farZ, rzLinSsr(dz, u_ssr.nearZ, u_ssr.farZ), dz > 1e-6);
-    if (rayZ >= geoZ) {
-      hi = mid;
-      hitUv = sp.xy;
-    } else {
-      lo = mid;
+    var lo = tPrev;
+    var hi = tCur;
+    for (var bi: u32 = 0u; bi < 5u; bi++) {
+      let mid = 0.5 * (lo + hi);
+      let sp = projectS(pStart + rayDir * mid);
+      let q = clamp(vec2i(sp.xy * u_ssr.fullSize), vec2i(0), maxFull);
+      let dz = textureLoad(depthTex, q, 0);
+      let rayZ = rzLinSsr(sp.z, u_ssr.nearZ, u_ssr.farZ);
+      let geoZ = select(u_ssr.farZ, rzLinSsr(dz, u_ssr.nearZ, u_ssr.farZ), dz > 1e-6);
+      if (rayZ >= geoZ) {
+        hi = mid;
+        hitUv = sp.xy;
+      } else {
+        lo = mid;
+      }
     }
+
+    let hitDist = max(hi, 0.01);
+    let coneWidth = hitDist * tan(clamp(roughness * 0.85, 0.005, 0.7));
+    let mip = clamp(log2(max(coneWidth * 12.0, 1.0)), 0.0, u_ssr.maxMip);
+    let reflRgb = clamp(textureSampleLevel(hdrPyramidTex, linSamp, hitUv, mip).rgb, vec3f(0.0), vec3f(24.0));
+    let edgeFade = smoothstep(0.0, 0.12, min(min(hitUv.x, 1.0 - hitUv.x), min(hitUv.y, 1.0 - hitUv.y)));
+    let cTap = clamp(edgeFade * roughFade, 0.0, 1.0);
+    accRgb += reflRgb * cTap;
+    accConf += cTap;
   }
 
-  // Cone-footprint mip selection into the blurred HDR pyramid.
-  let hitDist = max(hi, 0.01);
-  let coneWidth = hitDist * tan(clamp(roughness * 0.85, 0.005, 0.7));
-  let mip = clamp(log2(max(coneWidth * 12.0, 1.0)), 0.0, u_ssr.maxMip);
-  let reflRgb = clamp(textureSampleLevel(hdrPyramidTex, linSamp, hitUv, mip).rgb, vec3f(0.0), vec3f(24.0));
-
-  let edgeFade = smoothstep(0.0, 0.12, min(min(hitUv.x, 1.0 - hitUv.x), min(hitUv.y, 1.0 - hitUv.y)));
-  let roughFade = 1.0 - smoothstep(u_ssr.maxRoughness * 0.65, u_ssr.maxRoughness, roughness);
-  let confidence = clamp(edgeFade * roughFade, 0.0, 1.0);
-  textureStore(dstSsrTex, vec2i(gid.xy), vec4f(reflRgb, confidence));
+  let outConf = clamp(accConf / f32(sampleCount), 0.0, 1.0);
+  let outRgb = select(vec3f(0.0), accRgb / max(accConf, 1e-4), accConf > 1e-4);
+  textureStore(dstSsrTex, vec2i(gid.xy), vec4f(outRgb, outConf));
 }
 `;
 
@@ -279,8 +303,10 @@ struct SsrDenoiseParams {
   invDstSize: vec2f,
   temporalBlend: f32,
   resetHistory: u32,
-  pad0: u32,
+  flags: u32,
   pad1: u32,
+  uvScale: vec2f,
+  fullSize: vec2f,
 };
 
 @group(0) @binding(0) var<uniform> u_sd: SsrDenoiseParams;
@@ -305,6 +331,26 @@ fn applyEnergyConservingSsr(
   return max(sceneColor - fallbackSpecIbl * conf + ssrSpec * conf, vec3f(0.0));
 }
 
+fn octDecDn(e: vec2f) -> vec3f {
+  let f = e * 2.0 - 1.0;
+  var n = vec3f(f.x, f.y, 1.0 - abs(f.x) - abs(f.y));
+  let t = max(-n.z, 0.0);
+  n.x += select(t, -t, n.x >= 0.0);
+  n.y += select(t, -t, n.y >= 0.0);
+  let d = dot(n, n);
+  return select(vec3f(0.0, 1.0, 0.0), n * inverseSqrt(d), d > 1e-24);
+}
+
+fn readNrDn(uv: vec2f, useOct: bool, nrDim: vec2i, fullSize: vec2f, uvScale: vec2f) -> vec4f {
+  if (useOct) {
+    let p = clamp(vec2i(uv * fullSize), vec2i(0), nrDim);
+    let raw = textureLoad(normalRoughTex, p, 0);
+    return vec4f(octDecDn(raw.rg), clamp(raw.b, 0.03, 0.98));
+  }
+  let raw = textureSampleLevel(normalRoughTex, linSamp, uv * uvScale, 0.0);
+  return vec4f(normalize(raw.xyz * 2.0 - 1.0), clamp(raw.a, 0.02, 1.0));
+}
+
 @compute @workgroup_size(8, 8, 1)
 fn cs_ssr_denoise(@builtin(global_invocation_id) gid: vec3u) {
   let w = u32(u_sd.dstSize.x);
@@ -312,9 +358,11 @@ fn cs_ssr_denoise(@builtin(global_invocation_id) gid: vec3u) {
   if (gid.x >= w || gid.y >= h) { return; }
 
   let uv = (vec2f(gid.xy) + 0.5) * u_sd.invDstSize;
-  let nr0 = textureSampleLevel(normalRoughTex, linSamp, uv, 0.0);
-  let n0 = normalize(nr0.xyz * 2.0 - 1.0);
-  let r0 = clamp(nr0.a, 0.02, 1.0);
+  let useOct = (u_sd.flags & 1u) != 0u;
+  let nrDim = max(vec2i(textureDimensions(normalRoughTex)) - vec2i(1), vec2i(0));
+  let nr0 = readNrDn(uv, useOct, nrDim, u_sd.fullSize, u_sd.uvScale);
+  let n0 = nr0.xyz;
+  let r0 = nr0.w;
   let kernelScale = mix(0.6, 2.4, clamp(r0 * 1.5, 0.0, 1.0));
 
   var acc = vec4f(0.0);
@@ -326,9 +374,9 @@ fn cs_ssr_denoise(@builtin(global_invocation_id) gid: vec3u) {
     for (var ox: i32 = -1; ox <= 1; ox++) {
       let su = clamp(uv + vec2f(f32(ox), f32(oy)) * u_sd.invDstSize * kernelScale, vec2f(0.001), vec2f(0.999));
       let sVal = textureSampleLevel(rawSsrTex, linSamp, su, 0.0);
-      let nrS = textureSampleLevel(normalRoughTex, linSamp, su, 0.0);
-      let nS = normalize(nrS.xyz * 2.0 - 1.0);
-      let rS = clamp(nrS.a, 0.02, 1.0);
+      let nrS = readNrDn(su, useOct, nrDim, u_sd.fullSize, u_sd.uvScale);
+      let nS = nrS.xyz;
+      let rS = nrS.w;
 
       let nW = pow(max(dot(n0, nS), 0.0), 12.0);
       let rW = exp(-abs(rS - r0) * 14.0);
@@ -346,7 +394,7 @@ fn cs_ssr_denoise(@builtin(global_invocation_id) gid: vec3u) {
     return;
   }
 
-  let mv = textureSampleLevel(motionTex, linSamp, uv, 0.0).xy;
+  let mv = textureSampleLevel(motionTex, linSamp, uv * u_sd.uvScale, 0.0).xy;
   let prevUv = uv + mv;
   if (prevUv.x < 0.0 || prevUv.x > 1.0 || prevUv.y < 0.0 || prevUv.y > 1.0) {
     textureStore(dstTex, vec2i(gid.xy), max(spatial, vec4f(0.0)));
@@ -529,14 +577,16 @@ export class SsrHybridPass {
   constructor(device, opts = {}) {
     this.device = device;
     this.disposed = false;
-    this.width = Math.max(16, (opts.width ?? 640) | 0);
-    this.height = Math.max(16, (opts.height ?? 360) | 0);
+    this.width = Math.max(2, (opts.width ?? 640) | 0);
+    this.height = Math.max(2, (opts.height ?? 360) | 0);
     this.halfRes = opts.halfRes !== false;
-    this.traceW = this.halfRes ? Math.max(8, this.width >> 1) : this.width;
-    this.traceH = this.halfRes ? Math.max(8, this.height >> 1) : this.height;
+    this.traceW = this.halfRes ? Math.max(1, this.width >> 1) : this.width;
+    this.traceH = this.halfRes ? Math.max(1, this.height >> 1) : this.height;
     this.maxRoughness = opts.maxRoughness ?? 0.65;
     this.thickness = opts.thickness ?? 0.18;
     this.maxSteps = Math.max(8, (opts.maxSteps ?? 28) | 0);
+    this.samples = Math.max(1, Math.min(4, (opts.samples ?? 1) | 0));
+    this.octNormalRough = Boolean(opts.octNormalRough);
     this.temporalBlend = opts.temporalBlend ?? 0.82;
     this.historyIdx = 0;
     this.hasHistory = false;
@@ -560,7 +610,7 @@ export class SsrHybridPass {
     const RO = GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT;
     this.fallbackMotionTex = device.createTexture({ size: [1, 1, 1], format: 'rg16float', usage: RO });
     this.fallbackMotionView = this.fallbackMotionTex.createView({ dimension: '2d' });
-    device.queue.writeTexture({ texture: this.fallbackMotionTex }, new Uint16Array([0, 0]), { bytesPerRow: 4, rowsPerImage: 1 }, [1, 1, 1]);
+    device.queue.writeTexture?.({ texture: this.fallbackMotionTex }, new Uint16Array([0, 0]), { bytesPerRow: 4, rowsPerImage: 1 }, [1, 1, 1]);
 
     const C = GPUShaderStage.COMPUTE;
     const mkBgl = (entries) => device.createBindGroupLayout({ entries: entries.map((e, binding) => ({ binding, visibility: C, ...e })) });
@@ -621,6 +671,7 @@ export class SsrHybridPass {
     kill(this.histTex[1]);
 
     const STO = GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING;
+    const HIST_U = STO | GPUTextureUsage.COPY_SRC;
     const maxMips = Math.min(PYR_MIPS, Math.floor(Math.log2(Math.max(this.width, this.height))) + 1);
     this.mipCount = Math.max(1, maxMips);
     this.pyrTex = this.device.createTexture({
@@ -639,33 +690,39 @@ export class SsrHybridPass {
     this.rawTex = this.device.createTexture({ size: [this.traceW, this.traceH, 1], format: 'rgba16float', usage: STO });
     this.rawView = this.rawTex.createView({ dimension: '2d' });
     for (let i = 0; i < 2; i++) {
-      this.histTex[i] = this.device.createTexture({ size: [this.traceW, this.traceH, 1], format: 'rgba16float', usage: STO });
+      this.histTex[i] = this.device.createTexture({ size: [this.traceW, this.traceH, 1], format: 'rgba16float', usage: HIST_U });
       this.histView[i] = this.histTex[i].createView({ dimension: '2d' });
     }
     this.hasHistory = false;
   }
 
   resize(width, height) {
-    const w = Math.max(16, width | 0);
-    const h = Math.max(16, height | 0);
+    const w = Math.max(2, width | 0);
+    const h = Math.max(2, height | 0);
     if (w === this.width && h === this.height) return;
     this.width = w;
     this.height = h;
-    this.traceW = this.halfRes ? Math.max(8, w >> 1) : w;
-    this.traceH = this.halfRes ? Math.max(8, h >> 1) : h;
+    this.traceW = this.halfRes ? Math.max(1, w >> 1) : w;
+    this.traceH = this.halfRes ? Math.max(1, h >> 1) : h;
     this.allocateTargets();
   }
 
   execute(encoder, inputs) {
     if (this.disposed) return null;
     const frame = inputs.frameIndex ?? this.frameIndex++;
+    const uvSx = inputs.uvScale?.[0] ?? 1.0;
+    const uvSy = inputs.uvScale?.[1] ?? 1.0;
     for (let m = 0; m < this.mipCount; m++) {
       const u32 = new Uint32Array(this.uniData, m * UNIFORM_STRIDE, 8);
+      const f32 = new Float32Array(this.uniData, m * UNIFORM_STRIDE, 8);
       u32[0] = m === 0 ? this.width : Math.max(1, this.width >> (m - 1));
       u32[1] = m === 0 ? this.height : Math.max(1, this.height >> (m - 1));
       u32[2] = Math.max(1, this.width >> m);
       u32[3] = Math.max(1, this.height >> m);
       u32[4] = m;
+      u32[5] = 0;
+      f32[6] = m === 0 ? uvSx : 1.0;
+      f32[7] = m === 0 ? uvSy : 1.0;
     }
 
     const sf = new Float32Array(this.uniData, 6 * UNIFORM_STRIDE, 52);
@@ -680,18 +737,22 @@ export class SsrHybridPass {
     sf[42] = 1.0 / this.width; sf[43] = 1.0 / this.height;
     sf[44] = inputs.near ?? 0.1; sf[45] = inputs.far ?? 1000.0;
     sf[46] = this.maxRoughness; sf[47] = this.thickness;
+    const octBit = (inputs.octNormalRough ?? this.octNormalRough) ? 1 : 0;
+    const sCount = Math.max(1, Math.min(4, (inputs.samples ?? this.samples) | 0));
     su[48] = this.maxSteps;
     sf[49] = Math.max(0, this.mipCount - 1);
     su[50] = frame >>> 0;
-    su[51] = 0;
+    su[51] = (octBit | (sCount << 8)) >>> 0;
 
-    const df = new Float32Array(this.uniData, 7 * UNIFORM_STRIDE, 8);
-    const du = new Uint32Array(this.uniData, 7 * UNIFORM_STRIDE, 8);
+    const df = new Float32Array(this.uniData, 7 * UNIFORM_STRIDE, 12);
+    const du = new Uint32Array(this.uniData, 7 * UNIFORM_STRIDE, 12);
     df[0] = this.traceW; df[1] = this.traceH;
     df[2] = 1.0 / this.traceW; df[3] = 1.0 / this.traceH;
     df[4] = this.temporalBlend;
     du[5] = (!this.hasHistory || inputs.reset) ? 1 : 0;
-    du[6] = 0; du[7] = 0;
+    du[6] = octBit >>> 0; du[7] = 0;
+    df[8] = uvSx; df[9] = uvSy;
+    df[10] = this.width; df[11] = this.height;
 
     this.device.queue.writeBuffer(this.uniBuf, 0, this.uniData);
 
@@ -747,7 +808,7 @@ export class SsrHybridPass {
     pass.setBindGroup(0, this.device.createBindGroup({
       layout: this.bglDn,
       entries: [
-        { binding: 0, resource: { buffer: this.uniBuf, offset: 7 * UNIFORM_STRIDE, size: 32 } },
+        { binding: 0, resource: { buffer: this.uniBuf, offset: 7 * UNIFORM_STRIDE, size: 48 } },
         { binding: 1, resource: this.rawView },
         { binding: 2, resource: this.histView[prevIdx] },
         { binding: 3, resource: inputs.normalRoughView },
@@ -763,6 +824,7 @@ export class SsrHybridPass {
     this.hasHistory = true;
     return {
       outputView: this.histView[dstIdx],
+      outputTex: this.histTex[dstIdx],
       pyramidView: this.pyrView,
       mipCount: this.mipCount,
     };
@@ -792,8 +854,19 @@ struct LocalProbeGpu {
 @group(0) @binding(4) var probeSamp: sampler;
 @group(0) @binding(5) var<storage, read> localProbes: array<LocalProbeGpu>;
 @group(0) @binding(6) var<uniform> u_prInfo: vec4f;
+@group(0) @binding(7) var gb0Tex: texture_2d<f32>;
+@group(0) @binding(8) var gb1Tex: texture_2d<f32>;
 
 ${POST_VS}
+
+fn lpOctDec(e: vec2f) -> vec3f {
+  let f = e * 2.0 - 1.0;
+  var n = vec3f(f.x, f.y, 1.0 - abs(f.x) - abs(f.y));
+  let t = max(-n.z, 0.0);
+  n.x += select(t, -t, n.x >= 0.0);
+  n.y += select(t, -t, n.y >= 0.0);
+  return safeNormalize(n, vec3f(0.0, 1.0, 0.0));
+}
 
 fn lpOctUv(dirIn: vec3f) -> vec2f {
   let d = safeNormalize(dirIn, vec3f(0.0, 1.0, 0.0));
@@ -855,13 +928,19 @@ fn lpUnproject(uv: vec2f, dz: f32) -> vec3f {
   let dx = select(wp - lpUnproject(u0 - vec2f(iv.x, 0.0), dL), lpUnproject(u0 + vec2f(iv.x, 0.0), dR) - wp, abs(zR - z0) < abs(zL - z0));
   let dy = select(wp - lpUnproject(u0 - vec2f(0.0, iv.y), dU), lpUnproject(u0 + vec2f(0.0, iv.y), dD) - wp, abs(zD - z0) < abs(zU - z0));
   let V = safeNormalize(u_frame.camPosTime.xyz - wp, vec3f(0.0, 0.0, 1.0));
-  var N = safeNormalize(cross(dy, dx), V);
+  let gDim = max(vec2i(textureDimensions(gb1Tex)) - vec2i(1), vec2i(0));
+  let gPx = clamp(fp, vec2i(0), gDim);
+  let gb0 = textureLoad(gb0Tex, gPx, 0);
+  let gb1 = textureLoad(gb1Tex, gPx, 0);
+  let useGb = gb1.a > 0.5;
+  var N = select(safeNormalize(cross(dy, dx), V), lpOctDec(gb1.rg), useGb);
   if (dot(N, V) < 0.0) { N = -N; }
   let R = reflect(-V, N);
+  let surfRough = select(u_prInfo.z, clamp(gb1.b, 0.03, 0.98), useGb);
 
   var accum = vec3f(0.0);
   var remW: f32 = 1.0;
-  let mip = clamp(u_prInfo.z * u_prInfo.y, 0.0, u_prInfo.y);
+  let mip = clamp(surfRough * u_prInfo.y, 0.0, u_prInfo.y);
   for (var k: u32 = 0u; k < cnt; k++) {
     if (remW <= 0.001) { break; }
     let pr = localProbes[k];
@@ -877,8 +956,18 @@ fn lpUnproject(uv: vec2f, dz: f32) -> vec3f {
   let totalW = clamp(1.0 - remW, 0.0, 1.0);
   if (totalW <= 0.001) { return vec4f(0.0); }
   let probeRgb = accum / max(totalW, 1e-4);
+  let nDotV = clamp(dot(N, V), 1e-4, 1.0);
+  if (useGb) {
+    let al = clamp(gb0.rgb, vec3f(0.0), vec3f(1.0));
+    let mt = clamp(gb0.a, 0.0, 1.0);
+    let F0 = mix(vec3f(0.04), al, mt);
+    let FssEss = specE(F0, envBrdfAB(surfRough, nDotV));
+    let fMax = max(FssEss.r, max(FssEss.g, FssEss.b));
+    let alpha = clamp(totalW * fMax * clamp(u_prInfo.w, 0.0, 1.0), 0.0, 0.98);
+    let tint = select(vec3f(1.0), FssEss / max(fMax, 1e-4), fMax > 1e-4);
+    return vec4f(max(probeRgb * tint, vec3f(0.0)), alpha);
+  }
   let baseCol = max(textureSampleLevel(opaqueTex, probeSamp, i.uv * dSc, 0.0).rgb, vec3f(0.0));
-  let nDotV = clamp(dot(N, V), 0.0, 1.0);
   let fres = clamp(0.08 + 0.88 * pow(1.0 - nDotV, 4.0), 0.08, 0.92);
   let alpha = clamp(totalW * fres * u_prInfo.w, 0.0, 0.88);
   let tint = mix(vec3f(1.0), clamp(baseCol / max(dot(baseCol, vec3f(0.2126, 0.7152, 0.0722)), 0.15), vec3f(0.5), vec3f(1.4)), 0.15);
@@ -906,6 +995,8 @@ export class LocalProbeCompositePass {
     });
     this.uniBuf = device.createBuffer({ label: 'local-probe-uni', size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     this.uniF32 = new Float32Array(4);
+    this._gbFbTex = null;
+    this._gbFbView = null;
     this._bgl = null;
     this._pipe = null;
   }
@@ -945,6 +1036,8 @@ export class LocalProbeCompositePass {
         { binding: 4, visibility: F, sampler: { type: 'filtering' } },
         { binding: 5, visibility: F, buffer: { type: 'read-only-storage' } },
         { binding: 6, visibility: F, buffer: { type: 'uniform' } },
+        { binding: 7, visibility: F, texture: { sampleType: 'float', viewDimension: '2d' } },
+        { binding: 8, visibility: F, texture: { sampleType: 'float', viewDimension: '2d' } },
       ],
     });
     const mod = d.createShaderModule({ label: 'local-probe-comp-wgsl', code: LOCAL_PROBE_COMPOSITE_WGSL });
@@ -967,12 +1060,17 @@ export class LocalProbeCompositePass {
     });
   }
 
-  encode(encoder, { frameBuf, depthView, opaqueView, targetView, probePool, width, height, drsW = width, drsH = height, rteOrigin = null }) {
+  encode(encoder, { frameBuf, depthView, opaqueView, targetView, probePool, width, height, drsW = width, drsH = height, rteOrigin = null, gb0View = null, gb1View = null }) {
     if (this.disposed || !probePool?.count || !this.probeEnvView || !frameBuf || !depthView || !opaqueView || !targetView) return 0;
     if (probePool.dirty || !probePool.gpuBuffer || (rteOrigin && (rteOrigin[0] || rteOrigin[1] || rteOrigin[2]))) {
       probePool.upload(this.device, rteOrigin);
     }
     this._ensurePass();
+    if ((!gb0View || !gb1View) && !this._gbFbTex) {
+      this._gbFbTex = this.device.createTexture({ label: 'local-probe-gb-fb', size: [1, 1, 1], format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+      this.device.queue.writeTexture?.({ texture: this._gbFbTex }, new Uint8Array([0, 0, 0, 0]), { bytesPerRow: 4, rowsPerImage: 1 }, [1, 1, 1]);
+      this._gbFbView = this._gbFbTex.createView({ dimension: '2d' });
+    }
     this.uniF32[0] = probePool.count;
     this.uniF32[1] = Math.max(0, this.octMips - 1);
     this.uniF32[2] = this.defaultRoughness;
@@ -988,6 +1086,8 @@ export class LocalProbeCompositePass {
         { binding: 4, resource: this.sampler },
         { binding: 5, resource: { buffer: probePool.gpuBuffer } },
         { binding: 6, resource: { buffer: this.uniBuf, offset: 0, size: 16 } },
+        { binding: 7, resource: gb0View ?? this._gbFbView },
+        { binding: 8, resource: gb1View ?? this._gbFbView },
       ],
     });
     const pass = encoder.beginRenderPass({
@@ -1010,6 +1110,7 @@ export class LocalProbeCompositePass {
     this.disposed = true;
     try { this.probeEnvArray?.destroy(); } catch { /* gone with device */ }
     try { this.uniBuf?.destroy(); } catch { /* gone with device */ }
-    this.probeEnvArray = this.probeEnvView = null;
+    try { this._gbFbTex?.destroy(); } catch { /* gone with device */ }
+    this.probeEnvArray = this.probeEnvView = this._gbFbTex = this._gbFbView = null;
   }
 }

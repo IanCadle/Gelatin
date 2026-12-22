@@ -15,7 +15,7 @@ function captureWarnings() {
   };
 }
 
-test('honest warnings: experimental features, ssrVndf no-op, cameraExposure 0.05 floor, llms.txt, and CHANGELOG.md (F24, F57, F13, F17, F39, F53, F54, F58)', async () => {
+test('honest warnings: experimental features, live ssrVndf (0 no-op warnings), cameraExposure 0.05 floor, llms.txt, and CHANGELOG.md (F24, F57, F13, F17, F39, F53, F54, F58)', async () => {
   install();
   const cap = captureWarnings();
   const renderers = [];
@@ -98,8 +98,7 @@ test('honest warnings: experimental features, ssrVndf no-op, cameraExposure 0.05
     assert.match(atlasWarns[0], /12|shadows:\s*true/i);
 
     const vndfWarns = cap.list.filter((w) => /ssrVndf/i.test(w));
-    assert.equal(vndfWarns.length, 1, `ssrVndf must warn exactly once; got ${vndfWarns.length}: ${vndfWarns.join(' | ')}`);
-    assert.match(vndfWarns[0], /no effect/i);
+    assert.equal(vndfWarns.length, 0, `ssrVndf is now live-wired and must emit 0 warnings; got ${vndfWarns.length}: ${vndfWarns.join(' | ')}`);
 
     const camExpWarns = cap.list.filter((w) => /cameraExposure/i.test(w));
     assert.equal(camExpWarns.length, 1, `cameraExposure below 0.05 floor must warn exactly once; got ${camExpWarns.length}: ${camExpWarns.join(' | ')}`);

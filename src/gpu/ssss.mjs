@@ -392,7 +392,7 @@ export class SsssPass {
     let p = this._msaaMaskPipes.get(key);
     if (p) return p;
 
-    const base = pipes._desc ? pipes._desc(fn, eff) : fn();
+    const base = pipes._desc ? pipes._desc(fn, eff, pipes._sunVisActive, false) : fn();
     const ep = base.fragment?.entryPoint;
     const isCutout = ep === 'fs_pbr_cutout';
     const vertConst = /^vs_pbr/.test(base.vertex?.entryPoint) && eff >= 0
@@ -444,7 +444,7 @@ export class SsssPass {
     let p = this._diffPipes.get(key);
     if (p) return p;
 
-    const base = pipes._desc ? pipes._desc(fn, eff) : fn();
+    const base = pipes._desc ? pipes._desc(fn, eff, pipes._sunVisActive, false) : fn();
     const rawCode = base._code ?? base.fragment?.module?.code ?? fn.code;
     if (!rawCode) return null;
     const vsPatched = usePreSkin ? patchPreSkinVertexScalarWgsl(rawCode) : null;

@@ -802,6 +802,7 @@ export function registerPostDescribed(described, m, args) {
   const { rp, pl, b, swapT } = args, { cp, dsA } = makeExtraEnv(args);
   Object.assign(described, {
     dRes: rp(pl(b.dr), m.DEPTH_RESOLVE_WGSL, 'vs_resolve_depth', 'fs_resolve_depth', { t: [], ds: dsA }),
+    gbufRes: rp(pl(b.gbRes), m.GBUF_RESOLVE_WGSL, 'vs_resolve_gbuf', 'fs_resolve_gbuf', { t: [{ format: 'rgba8unorm' }, { format: 'rgb10a2unorm' }] }),
     comp: rp(pl(b.cp), m.COMPOSITE_AGX_WGSL, 'vs_post', 'fs_composite', { t: swapT }),
     ssContact: rp(pl(b.cs), m.SS_CONTACT_SHADOW_WGSL, 'vs_post', 'fs_contact_shadow', { t: [{ format: 'r8unorm' }] }),
     sGen: rp(pl(b.sg), m.SSAO_GEN_WGSL, 'vs_post', 'fs_ssao_gen'),

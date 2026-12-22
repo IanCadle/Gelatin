@@ -483,7 +483,7 @@ ${pick ? `@fragment fn fs_point_pick(i:PointVsOut)->@location(0)u32{
   let alpha=clamp(ta.a*op*i.vCol.a*cov,0.0,1.0);
   if(cov<=0.004||alpha<max(u_pt.cfg.y,0.01)){discard;}
   return i.pickId;
-}` : `@fragment fn fs_point(i:PointVsOut)->@location(0)vec4f{
+}` : `fn evalPointFrag(i:PointVsOut)->vec4f{
   let dux=dpdx(i.uv);let duy=dpdy(i.uv);
   let d=length(i.uv*2.0-vec2f(1.0));let aa=max(fwidth(d),0.02);
   let m=materials[i.materialId];
@@ -504,7 +504,10 @@ ${pick ? `@fragment fn fs_point_pick(i:PointVsOut)->@location(0)u32{
     return vec4f(directTm(col,i.clip.xy,u_frame.viewport.zw,select(u_frame.renderParams.x,1.0,ul),select(u_frame.renderParams.w,0.0,ul),(u_frame.modeParams.w>>24u)&3u),alpha);
   }
   return vec4f(col,alpha);
-}`}`;
+}
+struct PointGbufOut{@location(0)c:vec4f,@location(2)gb1:vec4f};
+@fragment fn fs_point(i:PointVsOut)->@location(0)vec4f{return evalPointFrag(i);}
+@fragment fn fs_point_gbuf(i:PointVsOut)->PointGbufOut{return PointGbufOut(evalPointFrag(i),vec4f(0.0));}`}`;
 }
 
 function buildSpriteWgsl(g0, pick) {
@@ -578,7 +581,7 @@ ${pick ? `@fragment fn fs_sprite_pick(i:SpriteVsOut)->@location(0)u32{
   let alpha=clamp(ta.a*op,0.0,1.0);
   if(alpha<max(u_sp.cfg.x,0.01)){discard;}
   return i.pickId;
-}` : `@fragment fn fs_sprite(i:SpriteVsOut)->@location(0)vec4f{
+}` : `fn evalSpriteFrag(i:SpriteVsOut)->vec4f{
   let dux=dpdx(i.uv);let duy=dpdy(i.uv);
   let m=materials[i.materialId];
   let xF=u32(round(max(m.windFlags.z,0.0)));
@@ -597,7 +600,10 @@ ${pick ? `@fragment fn fs_sprite_pick(i:SpriteVsOut)->@location(0)u32{
     return vec4f(directTm(col,i.clip.xy,u_frame.viewport.zw,select(u_frame.renderParams.x,1.0,ul),select(u_frame.renderParams.w,0.0,ul),(u_frame.modeParams.w>>24u)&3u),alpha);
   }
   return vec4f(col,alpha);
-}`}`;
+}
+struct SpriteGbufOut{@location(0)c:vec4f,@location(2)gb1:vec4f};
+@fragment fn fs_sprite(i:SpriteVsOut)->@location(0)vec4f{return evalSpriteFrag(i);}
+@fragment fn fs_sprite_gbuf(i:SpriteVsOut)->SpriteGbufOut{return SpriteGbufOut(evalSpriteFrag(i),vec4f(0.0));}`}`;
 }
 
 export const POINT_CLOUD_WGSL = /* @__PURE__ */ buildPointWgsl(G0_MAIN_TEX, false);
@@ -721,9 +727,10 @@ export class PointCloudDrawer {
     if (minSlots > this._slab.slots) this._slab.ensureSlot(minSlots - 1, () => this._bgs.clear());
   }
 
-  _pipeline(format, msaa, depthFormat, depthTest, depthWrite, blendKey, blend, pick, pickLayout, stencil) {
+  _pipeline(format, msaa, depthFormat, depthTest, depthWrite, blendKey, blend, pick, pickLayout, stencil, gbuf = false) {
+    const gb = !pick && Boolean(gbuf);
     const stKey = stencil && depthFormat === 'depth24plus-stencil8' ? JSON.stringify(stencil) : '';
-    const key = `${format}:${msaa}:${depthFormat}:${depthTest ? 1 : 0}:${depthWrite ? 1 : 0}:${pick ? 'pk' : blendKey}:${stKey}`;
+    const key = `${format}:${msaa}:${depthFormat}:${depthTest ? 1 : 0}:${depthWrite ? 1 : 0}:${pick ? 'pk' : blendKey}:${stKey}:${gb ? 1 : 0}`;
     let p = this._pipes.get(key);
     if (p) return p;
     if (pick) {
@@ -743,11 +750,18 @@ export class PointCloudDrawer {
         multisample: { count: 1 },
       });
     } else {
+      const clearGb = Boolean(gb && depthWrite);
+      const t0Blend = clearGb && blend
+        ? { color: blend.color, alpha: { srcFactor: 'zero', dstFactor: 'zero', operation: 'add' } }
+        : blend;
+      const targets = gb
+        ? [{ format, blend: t0Blend }, { format: 'rgba8unorm', writeMask: 0 }, clearGb ? { format: 'rgb10a2unorm' } : { format: 'rgb10a2unorm', writeMask: 0 }]
+        : [{ format, blend }];
       p = this.device.createRenderPipeline({
         label: `point-cloud-${key}`,
         layout: this._pl,
         vertex: { module: this._mod, entryPoint: 'vs_point' },
-        fragment: { module: this._mod, entryPoint: 'fs_point', targets: [{ format, blend }] },
+        fragment: { module: this._mod, entryPoint: clearGb ? 'fs_point_gbuf' : 'fs_point', targets },
         primitive: { topology: 'triangle-list', cullMode: 'none' },
         depthStencil: buildDepthStencil(depthFormat, depthTest, depthWrite, stencil),
         multisample: { count: msaa },
@@ -798,7 +812,7 @@ export class PointCloudDrawer {
     const depthWrite = pick ? depthTest : (explicitDw != null ? Boolean(explicitDw) : (depthTest && blendKey === 'normal' && shape !== 1 && (opacity < 0 || opacity >= 0.999)));
     const depthFormat = opts?.depthFormat ?? 'depth32float';
     const stencil = opts?.stencil ?? look?.stencil ?? raw?.stencil ?? null;
-    const pipe = this._pipeline(format, pick ? 1 : msaa, depthFormat, depthTest, depthWrite, blendKey, blend, pick, opts?.pickLayout ?? null, stencil);
+    const pipe = this._pipeline(format, pick ? 1 : msaa, depthFormat, depthTest, depthWrite, blendKey, blend, pick, opts?.pickLayout ?? null, stencil, Boolean(opts?.gbuf));
     if (!pipe) return 0;
 
     this._slab.ensureSlot(slotIndex, () => this._bgs.clear());
@@ -868,9 +882,10 @@ export class SpriteDrawer {
     if (minSlots > this._slab.slots) this._slab.ensureSlot(minSlots - 1, () => this._bgs.clear());
   }
 
-  _pipeline(format, msaa, depthFormat, depthTest, depthWrite, blendKey, blend, pick, pickLayout, stencil) {
+  _pipeline(format, msaa, depthFormat, depthTest, depthWrite, blendKey, blend, pick, pickLayout, stencil, gbuf = false) {
+    const gb = !pick && Boolean(gbuf);
     const stKey = stencil && depthFormat === 'depth24plus-stencil8' ? JSON.stringify(stencil) : '';
-    const key = `${format}:${msaa}:${depthFormat}:${depthTest ? 1 : 0}:${depthWrite ? 1 : 0}:${pick ? 'pk' : blendKey}:${stKey}`;
+    const key = `${format}:${msaa}:${depthFormat}:${depthTest ? 1 : 0}:${depthWrite ? 1 : 0}:${pick ? 'pk' : blendKey}:${stKey}:${gb ? 1 : 0}`;
     let p = this._pipes.get(key);
     if (p) return p;
     if (pick) {
@@ -890,11 +905,18 @@ export class SpriteDrawer {
         multisample: { count: 1 },
       });
     } else {
+      const clearGb = Boolean(gb && depthWrite);
+      const t0Blend = clearGb && blend
+        ? { color: blend.color, alpha: { srcFactor: 'zero', dstFactor: 'zero', operation: 'add' } }
+        : blend;
+      const targets = gb
+        ? [{ format, blend: t0Blend }, { format: 'rgba8unorm', writeMask: 0 }, clearGb ? { format: 'rgb10a2unorm' } : { format: 'rgb10a2unorm', writeMask: 0 }]
+        : [{ format, blend }];
       p = this.device.createRenderPipeline({
         label: `sprite-${key}`,
         layout: this._pl,
         vertex: { module: this._mod, entryPoint: 'vs_sprite' },
-        fragment: { module: this._mod, entryPoint: 'fs_sprite', targets: [{ format, blend }] },
+        fragment: { module: this._mod, entryPoint: clearGb ? 'fs_sprite_gbuf' : 'fs_sprite', targets },
         primitive: { topology: 'triangle-list', cullMode: 'none' },
         depthStencil: buildDepthStencil(depthFormat, depthTest, depthWrite, stencil),
         multisample: { count: msaa },
@@ -942,7 +964,7 @@ export class SpriteDrawer {
     const depthWrite = pick ? depthTest : (explicitDw != null ? Boolean(explicitDw) : false);
     const depthFormat = opts?.depthFormat ?? 'depth32float';
     const stencil = opts?.stencil ?? look?.stencil ?? raw?.stencil ?? null;
-    const pipe = this._pipeline(format, pick ? 1 : msaa, depthFormat, depthTest, depthWrite, blendKey, blend, pick, opts?.pickLayout ?? null, stencil);
+    const pipe = this._pipeline(format, pick ? 1 : msaa, depthFormat, depthTest, depthWrite, blendKey, blend, pick, opts?.pickLayout ?? null, stencil, Boolean(opts?.gbuf));
     if (!pipe) return 0;
 
     this._slab.ensureSlot(slotIndex, () => this._bgs.clear());

@@ -3,7 +3,7 @@ import { BLOOM_UNIFORM_BYTES, SSAO_BLUR_UNIFORM_BYTES } from './shaders-core.mjs
 import { OCEAN_WAVES } from './ocean.mjs';
 import { traitBits } from './pbr-include.mjs';
 import { bindPipelineGroups23 } from './pipelines.mjs';
-import { applyPendingHistoryResetsOp, runPostRenderPasses, runStageComputes, snapshotMotionInstancesOp } from './renderer-ops.mjs';
+import { applyPendingHistoryResetsOp, loadSsrVndfOp, runPostRenderPasses, runStageComputes, snapshotMotionInstancesOp } from './renderer-ops.mjs';
 
 const ANISO_COAT_BITS = traitBits({ ANISO: true, COAT: true, KHR_EXT: true });
 
@@ -209,6 +209,8 @@ export function makeInlineOceanFallback(device, anisoSmp) {
   device.queue.writeTexture({ texture: shoreTex }, new Uint16Array([0xd380, 0x63d0, 0, 0]), { bytesPerRow: 8, rowsPerImage: 1 }, [1, 1, 1]);
   const causticTex = device.createTexture({ size: [1, 1, 1], format: 'rgba16float', usage });
   device.queue.writeTexture({ texture: causticTex }, new Uint16Array([0x3c00, 0x3c00, 0x3c00, 0]), { bytesPerRow: 8, rowsPerImage: 1 }, [1, 1, 1]);
+  const gbZeroTex = device.createTexture({ size: [1, 1, 1], format: 'rgba8unorm', usage });
+  device.queue.writeTexture({ texture: gbZeroTex }, new Uint8Array([0, 0, 0, 0]), { bytesPerRow: 4, rowsPerImage: 1 }, [1, 1, 1]);
   const autoExpBuf = device.createBuffer({ label: 'auto-exp-fallback', size: 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
   device.queue.writeBuffer(autoExpBuf, 0, new Float32Array([1.0, 0.18, 1.0, 0.0]));
   const linSmp = device.createSampler({ magFilter: 'linear', minFilter: 'linear', mipmapFilter: 'linear', addressModeU: 'repeat', addressModeV: 'repeat' });
@@ -219,6 +221,7 @@ export function makeInlineOceanFallback(device, anisoSmp) {
     foamView: foamTex.createView({ dimension: '2d' }),
     shoreView: shoreTex.createView({ dimension: '2d' }),
     causticView: causticTex.createView({ dimension: '2d' }),
+    gbZeroView: gbZeroTex.createView({ dimension: '2d' }),
     syncRte(dev, rteOrigin) {
       const ox = Number(rteOrigin?.[0]) || 0, oz = Number(rteOrigin?.[2]) || 0;
       if (ox === lastOx && oz === lastOz) return false;
@@ -233,7 +236,7 @@ export function makeInlineOceanFallback(device, anisoSmp) {
       return true;
     },
     destroy() {
-      for (const r of [uni, autoExpBuf, dispTex, slopeTex, foamTex, shoreTex, causticTex]) {
+      for (const r of [uni, autoExpBuf, dispTex, slopeTex, foamTex, shoreTex, causticTex, gbZeroTex]) {
         try { r.destroy(); } catch { /* gone with device */ }
       }
     },
@@ -281,21 +284,29 @@ function fullscreenPass(r, enc, view, pipe, group, loadOp = 'clear', viewport = 
 
 export async function runSetPost(r, name) {
   if (r.disposed || r.deviceLost || !r._pipes) return;
+  r._syncGbufState?.();
   r._ensureOptionalTargets(true); r._bind();
+  const wantVndf = Boolean(name === 'ssr' && r._wantSsrVndf?.());
   const need = name === 'taa' ? ['taa', 'taaComp', 'comp']
-    : name === 'ssr' ? ['ssr', 'ssrBlr', 'comp']
+    : name === 'ssr' ? (wantVndf ? ['comp'] : ['ssr', 'ssrBlr', 'comp'])
     : (name === 'ssao' || name === 'ssgi') ? (r._settings.ssgi ? ['sGen', 'sBlr', 'comp'] : ['sGenR8', 'sBlrR8', 'comp'])
     : [name, 'comp'];
-  if (r._settings.msaa > 1) need.push('dRes');
+  if (r._settings.msaa > 1) {
+    need.push('dRes');
+    if (r._wantSurfaceGbuf?.()) need.push('gbufRes');
+  }
   const trimNeed = r._world ? r._activeTrimPipes() : [];
   const extraNeed = [];
   if (r._world?.lists) {
     for (const it of r._world.lists.main) if (!trimNeed.includes(it.pipe)) extraNeed.push(it.pipe);
+    for (const it of r._world.lists.water) if (it.pipe) extraNeed.push(it.pipe);
+    for (const it of r._world.lists.glass) { if (it.back) trimNeed.push(it.back); if (it.pipe) trimNeed.push(it.pipe); }
     for (const sc of r._world.scatter) if (sc.pipe) trimNeed.push(sc.pipe);
   }
   await Promise.all([
     r._pipes.ensure([...new Set([...need, ...extraNeed])]),
     trimNeed.length ? r._pipes.ensureTrimmed([...new Set(trimNeed)], r._world.traits) : null,
+    wantVndf ? loadSsrVndfOp(r) : null,
   ]);
   r._taaReset = true;
   r._invalidateBundles();
@@ -387,7 +398,43 @@ export function ensureHdrTargets(r, needTransDepth = false) {
     target('bOut', 1, 1, 'rgba16float', DRAW | READ);
     added = true;
   }
-  if (settings.ssr && !rt.ssr) { target('ssr', ...halves[0], 'rgba16float', DRAW | READ); target('ssrB', ...halves[0], 'rgba16float', DRAW | READ); added = true; }
+  const wantGbuf = Boolean(r._wantSurfaceGbuf?.());
+  if (r._pipes && r._pipes._gbufActive !== wantGbuf) {
+    r._pipes.setGbufActive(wantGbuf);
+    r._invalidateBundles();
+  }
+  if (wantGbuf) {
+    if (!rt.gb0) { target('gb0', width, height, 'rgba8unorm', DRAW | READ); added = true; }
+    if (!rt.gb1) { target('gb1', width, height, 'rgb10a2unorm', DRAW | READ); added = true; }
+    if (msaa > 1) {
+      if (!rt.gb0m) { target('gb0m', width, height, 'rgba8unorm', DRAW | READ, msaa); added = true; }
+      if (!rt.gb1m) { target('gb1m', width, height, 'rgb10a2unorm', DRAW | READ, msaa); added = true; }
+      if (!r._pipes.described.gbufRes && !r._pipes.building.has('gbufRes')) r._pipes.start(['gbufRes']);
+    } else if (rt.gb0m || rt.gb1m) {
+      rt.gb0m?.destroy(); rt.gb1m?.destroy();
+      rt.gb0m = rt.gb0mv = rt.gb1m = rt.gb1mv = null;
+      added = true;
+    }
+  } else if (rt.gb0 || rt.gb1 || rt.gb0m || rt.gb1m) {
+    rt.gb0?.destroy(); rt.gb1?.destroy(); rt.gb0m?.destroy(); rt.gb1m?.destroy();
+    rt.gb0 = rt.gb0v = rt.gb1 = rt.gb1v = rt.gb0m = rt.gb0mv = rt.gb1m = rt.gb1mv = null;
+    added = true;
+  }
+  const wantVndf = Boolean(r._wantSsrVndf?.());
+  const ssrSize = (wantVndf && r._ssrVndfOpt?.halfRes === false) ? [width, height] : halves[0];
+  if (settings.ssr) {
+    if (!rt.ssr || rt.ssr.width !== ssrSize[0] || rt.ssr.height !== ssrSize[1]) {
+      rt.ssr?.destroy();
+      target('ssr', ...ssrSize, 'rgba16float', DRAW | READ | DST);
+      added = true;
+    }
+    if (!wantVndf && !rt.ssrB) { target('ssrB', ...ssrSize, 'rgba16float', DRAW | READ); added = true; }
+    else if (wantVndf && rt.ssrB) { rt.ssrB.destroy(); rt.ssrB = rt.ssrBv = null; added = true; }
+  } else if (rt.ssr || rt.ssrB) {
+    rt.ssr?.destroy(); rt.ssrB?.destroy();
+    rt.ssr = rt.ssrv = rt.ssrB = rt.ssrBv = null;
+    added = true;
+  }
   if (settings.taa && !rt.tA) { for (const k of ['tA', 'tB']) target(k, width, height, 'rgba16float', DRAW | READ); added = true; }
   return added;
 }
@@ -433,19 +480,22 @@ export function bindHdrGroups(r, { g, part, frame, materials, ext, main, xA, xN,
     all: aoDepth === postDepth ? bg.occlusion.all : g('sg', frame, postDepth, rt.hv, clm),
     blur: aoDepth === postDepth ? bg.blur : [blur(0, rt.sAv, postDepth), blur(1, rt.sBv, postDepth)],
   } : null;
-  bg.ssr = rt.ssrv && postDepth ? g('ssr', frame, rt.hv, postDepth, clm) : null;
+  const gb0View = rt.gb0v ?? r._oceanFallback.gbZeroView;
+  const gb1View = rt.gb1v ?? r._oceanFallback.gbZeroView;
+  bg.gbufRes = msaa > 1 && rt.gb0mv && rt.gb1mv ? g('gbRes', rt.gb0mv, rt.gb1mv) : null;
+  bg.ssr = rt.ssrv && postDepth ? g('ssr', frame, rt.hv, postDepth, clm, gb0View, gb1View) : null;
   bg.ssrBlur = rt.ssrv && rt.ssrBv && postDepth ? [
     g('sb', frame, rt.ssrv, postDepth, part(blurBuffer, 0, SSAO_BLUR_UNIFORM_BYTES), clm),
     g('sb', frame, rt.ssrBv, postDepth, part(blurBuffer, 1, SSAO_BLUR_UNIFORM_BYTES), clm),
   ] : null;
   const aoView = r._ext?.xegtaoView ?? rt.sAv;
   const autoExpBuf = r._ext?.autoExposureBuffer ?? r._oceanFallback.autoExpBuf;
-  bg.taa = rt.tAv && postDepth ? [rt.tAv, rt.tBv].map((history) => g('taa', frame, rt.hv, history, postDepth, ssr, clm, aoView, bloomView)) : null;
+  bg.taa = rt.tAv && postDepth ? [rt.tAv, rt.tBv].map((history) => g('taa', frame, rt.hv, history, postDepth, ssr, clm, aoView, bloomView, gb0View, gb1View, envSrc.envView, envSrc.sampler)) : null;
   const hasBloomRt = Boolean(rt.b0v && rt.b1v && rt.b2v && rt.bOutv);
   bg.bloomDn = hasBloomRt ? [rt.hv, rt.tAv, rt.tBv].map((v) => (v ? g('blDn', part(bloomBuffer, 0, BLOOM_UNIFORM_BYTES), v, clm, rt.b0v, rt.b1v, rt.b2v) : null)) : null;
   bg.bloomUp = hasBloomRt ? g('blUp', part(bloomBuffer, 1, BLOOM_UNIFORM_BYTES), rt.b0v, rt.b1v, rt.b2v, clm, rt.bOutv) : null;
   bg.comp = oceanSrc && postDepth
-    ? [rt.hv, rt.tAv, rt.tBv].map((v) => (v ? g('cp', frame, v, bloomView, clm, aoView, ssr, rt.csv ?? bloomView, postDepth, oceanSrc.causticView, { buffer: oceanSrc.waterUniBuf }, { buffer: autoExpBuf }) : null))
+    ? [rt.hv, rt.tAv, rt.tBv].map((v) => (v ? g('cp', frame, v, bloomView, clm, aoView, ssr, rt.csv ?? bloomView, postDepth, oceanSrc.causticView, { buffer: oceanSrc.waterUniBuf }, { buffer: autoExpBuf }, gb0View, gb1View, envSrc.envView, envSrc.sampler) : null))
     : null;
   bg.wboitRes = rt.wbAv && rt.wbRv ? g('wboitRes', frame, rt.wbAv, rt.wbRv) : null;
   bg.ssContact = rt.csv && aoDepth ? g('cs', frame, aoDepth) : null;
@@ -578,16 +628,27 @@ export function renderHdrPath(r, c) {
 
   const wantCullPass2 = Boolean(useGpuCull && !msaa && r._culler?.hasPass2Pending);
   if (r._aside) r._rttClobberedDepth = true;
+  const gbufActive = Boolean(pipes._gbufActive && rt.gb0v && rt.gb1v && (!msaa || (rt.gb0mv && rt.gb1mv)));
+  const hasUserPostOpaque = gbufActive && custom.some((x) => x.stage === 'postOpaque' && !x.desc?.builtinOpaqueGbuf);
   const stOn = Boolean(r._stencilActive);
   const keepStencilAfterP2 = stOn && (msaa || seeThrough || hasCustom || ssssOn);
-  const keepStencil = keepStencilAfterP2 || (stOn && wantCullPass2);
-  // Full HDR cinema path — ALWAYS enforces TBDR storeOp: 'discard' on transient 4x MSAA color!
+  const keepStencil = keepStencilAfterP2 || (stOn && (wantCullPass2 || hasUserPostOpaque));
+  const gbClear = { r: 0, g: 0, b: 0, a: 0 };
+  const mainColorAtt = msaa
+    ? (hasUserPostOpaque
+      ? { view: rt.hmv, clearValue, loadOp: 'clear', storeOp: 'store' }
+      : { view: rt.hmv, resolveTarget: captureOpq ? (rt.ocv0 ?? rt.ocv) : rt.hv, clearValue, loadOp: 'clear', storeOp: 'discard' })
+    : { view: rt.hv, clearValue, loadOp: 'clear', storeOp: 'store' };
+  const opaqueColorAttachments = gbufActive
+    ? [mainColorAtt, { view: msaa ? rt.gb0mv : rt.gb0v, clearValue: gbClear, loadOp: 'clear', storeOp: 'store' }, { view: msaa ? rt.gb1mv : rt.gb1v, clearValue: gbClear, loadOp: 'clear', storeOp: 'store' }]
+    : [mainColorAtt];
+  // Full HDR cinema path — ALWAYS enforces TBDR storeOp: 'discard' on transient 4x MSAA color (unless split for user custom postOpaque)!
   const solid = enc.beginRenderPass({
     label: 'hdr-opaque',
     ...(ts('opaque') ?? {}),
-    colorAttachments: [msaa ? { view: rt.hmv, resolveTarget: captureOpq ? (rt.ocv0 ?? rt.ocv) : rt.hv, clearValue, loadOp: 'clear', storeOp: 'discard' } : { view: rt.hv, clearValue, loadOp: 'clear', storeOp: 'store' }],
+    colorAttachments: opaqueColorAttachments,
     depthStencilAttachment: {
-      view: rt.dv, depthClearValue: 0, depthLoadOp: prepassRan ? 'load' : 'clear', depthStoreOp: needsDepth || activeVis.length || wantCullPass2 ? 'store' : 'discard',
+      view: rt.dv, depthClearValue: 0, depthLoadOp: prepassRan ? 'load' : 'clear', depthStoreOp: needsDepth || activeVis.length || wantCullPass2 || hasUserPostOpaque ? 'store' : 'discard',
       ...(stOn ? { stencilClearValue: 0, stencilLoadOp: 'clear', stencilStoreOp: keepStencil ? 'store' : 'discard' } : null),
     },
   });
@@ -596,7 +657,7 @@ export function renderHdrPath(r, c) {
   if (useGpuCull) {
     calls += drawCulledMain(solid, false, !prepassRan);
   } else {
-    const bc = !drsActive ? r._tryExecuteBundle(solid, 'main', lists.main, ['rgba16float'], s.msaa, bg.mainScene, false, layerMask) : -1;
+    const bc = !drsActive ? r._tryExecuteBundle(solid, 'main', lists.main, gbufActive ? ['rgba16float', 'rgba8unorm', 'rgb10a2unorm'] : ['rgba16float'], s.msaa, bg.mainScene, false, layerMask) : -1;
     calls += bc >= 0 ? bc : r._draw(solid, lists.main, false, null, Boolean(hasCustom || viewport || drsActive), { layerMask });
   }
   if (lists.lines?.length) { solid.setBindGroup(0, bg.mainScene); calls += r._draw(solid, lists.lines, false, null, false, { layerMask }); }
@@ -607,13 +668,13 @@ export function renderHdrPath(r, c) {
     solid.setBindGroup(1, sc.drawGroup);
     solid.drawIndexedIndirect(sc.draw, 0); triangles += Math.round((sc.mesh.count / 3) * sc.visible);
   });
-  calls += drawCustom(solid, 'postOpaque', true);
+  calls += drawCustom(solid, 'postOpaque', true, false, gbufActive ? 'builtin' : null);
   const strandAfterSky = Boolean(r._strands?.hasActive && s.msaa <= 1 && !((s.taa && s.aov === 0) || ext?.state?.taau));
   if (r._strands?.hasActive && !strandAfterSky) calls += r._strands.encodeOpaque(solid, r, layerMask);
   const skyP = pipes.use('sky') ?? pipes.get('sky');
   if (skyP) { solid.setPipeline(skyP); solid.setBindGroup(0, bg.sky); solid.draw(3); calls++; }
   if (strandAfterSky) calls += r._strands.encodeOpaque(solid, r, layerMask);
-  calls += drawCustom(solid, 'postOpaque', false);
+  calls += drawCustom(solid, 'postOpaque', false, false, gbufActive ? 'builtin' : null);
   solid.end();
 
   // True two-pass Hi-Z rescue for normal GPU-culled instances: rebuild HZB from Pass-1 depth, rescue disoccluded instances, draw into rt.hv + rt.dv!
@@ -622,16 +683,56 @@ export function renderHdrPath(r, c) {
     r._culler.dispatchPass2(enc, r._steadyViewProj, p2DepthView, drsW, drsH, r._fF[55], layerMask);
     const p2 = enc.beginRenderPass({
       label: 'hdr-opaque-pass2',
-      colorAttachments: [{ view: rt.hv, loadOp: 'load', storeOp: 'store' }],
+      colorAttachments: gbufActive
+        ? [{ view: rt.hv, loadOp: 'load', storeOp: 'store' }, { view: rt.gb0v, loadOp: 'load', storeOp: 'store' }, { view: rt.gb1v, loadOp: 'load', storeOp: 'store' }]
+        : [{ view: rt.hv, loadOp: 'load', storeOp: 'store' }],
       depthStencilAttachment: {
-        view: rt.dv, depthLoadOp: 'load', depthStoreOp: needsDepth || activeVis.length ? 'store' : 'discard',
-        ...(stOn ? { stencilLoadOp: 'load', stencilStoreOp: keepStencilAfterP2 ? 'store' : 'discard' } : null),
+        view: rt.dv, depthLoadOp: 'load', depthStoreOp: needsDepth || activeVis.length || hasUserPostOpaque ? 'store' : 'discard',
+        ...(stOn ? { stencilLoadOp: 'load', stencilStoreOp: keepStencilAfterP2 || hasUserPostOpaque ? 'store' : 'discard' } : null),
       },
     });
     applyDrsVp(p2);
     p2.setBindGroup(0, bg.mainScene);
     calls += drawCulledMain(p2, false, true, true);
     p2.end();
+  }
+
+  // Dedicated 1-target pass for user-made `postOpaque` custom render passes when lazy 2-target G-buffers are active.
+  if (hasUserPostOpaque) {
+    const up = enc.beginRenderPass({
+      label: 'hdr-post-opaque-custom',
+      colorAttachments: [msaa
+        ? { view: rt.hmv, resolveTarget: captureOpq ? (rt.ocv0 ?? rt.ocv) : rt.hv, loadOp: 'load', storeOp: 'discard' }
+        : { view: rt.hv, loadOp: 'load', storeOp: 'store' }],
+      depthStencilAttachment: {
+        view: rt.dv, depthLoadOp: 'load', depthStoreOp: needsDepth || activeVis.length ? 'store' : 'discard',
+        ...(stOn ? { stencilLoadOp: 'load', stencilStoreOp: keepStencilAfterP2 ? 'store' : 'discard' } : null),
+      },
+    });
+    applyDrsVp(up);
+    calls += drawCustom(up, 'postOpaque', true, false, 'user');
+    calls += drawCustom(up, 'postOpaque', false, false, 'user');
+    up.end();
+  }
+
+  // Single-sample MSAA resolve for surface G-buffers (avoids hardware averaging of octahedral normals & roughness).
+  if (gbufActive && msaa && bg.gbufRes) {
+    const grPipe = pipes.use('gbufRes') ?? pipes.get('gbufRes');
+    if (grPipe) {
+      const grp = enc.beginRenderPass({
+        label: 'gbuf-resolve',
+        colorAttachments: [
+          { view: rt.gb0v, loadOp: 'clear', storeOp: 'store', clearValue: gbClear },
+          { view: rt.gb1v, loadOp: 'clear', storeOp: 'store', clearValue: gbClear },
+        ],
+      });
+      applyDrsVp(grp);
+      grp.setPipeline(grPipe);
+      grp.setBindGroup(0, bg.gbufRes);
+      grp.draw(3);
+      grp.end();
+      calls++;
+    }
   }
 
   // VisBuffer provider hooks (rasterPass/renderVisBuffer -> resolvePass/resolveShading for meshlet CLOD/VisBuffer).
@@ -719,7 +820,7 @@ export function renderHdrPath(r, c) {
   if (captureOpq && !msaa) enc.copyTextureToTexture({ texture: rt.h }, { texture: rt.oc }, size);
   // Live RVT world shading, projected OBB decals & Heitz LTC area lights onto rt.hv (0 passes when disabled!).
   if (rvtOn && !r._aside) calls += r._worldPasses.encodeRvtShade(enc, { depthView: aoDepth, targetView: rt.hv, width, height, drsW, drsH });
-  if (ext && !r._aside) calls += ext.encodePostOpaque(enc, r, { depthView: aoDepth, opaqueView: rt.ocv ?? rt.hv, targetView: rt.hv, width, height, drsW, drsH });
+  if (ext && !r._aside) calls += ext.encodePostOpaque(enc, r, { depthView: aoDepth, opaqueView: rt.ocv ?? rt.hv, targetView: rt.hv, gb0View: gbufActive ? rt.gb0v : null, gb1View: gbufActive ? rt.gb1v : null, width, height, drsW, drsH });
   // G3 postOpaque compute passes (after opaque + depth resolve + lazy opaqueColor capture, before SSAO/transparents).
   calls += runStageComputes(r, enc, 'postOpaque', c.ctx);
   // Pre-lighting G-Buffer / depth-resolved hook for custom deferred decals or probe overlays.
@@ -805,33 +906,69 @@ export function renderHdrPath(r, c) {
       transDepth = { view: rt.odv ?? rt.dv, depthReadOnly: true };
       wboitDepthView = rt.odv ?? rt.dv;
     }
+    const sortEye = r._eye64 ?? eye;
+    const hasWater = Boolean(bg.tr && !directAo && lists.water.length && bg.water);
+    const hasGlass = Boolean(bg.tr && !directAo && lists.glass.length && bg.glass);
+    const hasWaterGlass = hasWater || hasGlass;
+    const hasOtherTrans = lists.blend.length > 0 || (lists.overlay?.length ?? 0) > 0 || custom.some((x) => x.stage === 'transparent');
+    const splitTransGbuf = gbufActive && hasWaterGlass && hasOtherTrans;
+    const wgDepth = splitTransGbuf
+      ? {
+        ...transDepth,
+        ...(!transDepth.depthReadOnly ? { depthStoreOp: 'store' } : null),
+        ...(transDepth.stencilStoreOp !== undefined ? { stencilStoreOp: 'store' } : null),
+      }
+      : transDepth;
+    const wgTransOpts = gbufActive && hasWaterGlass ? { ...transOpts, gbufTrans: true } : transOpts;
     const p = enc.beginRenderPass({
       label: 'hdr-transparent',
       ...(ts('transparent') ?? {}),
-      colorAttachments: [{ view: rt.hv, loadOp: 'load', storeOp: 'store' }],
-      depthStencilAttachment: transDepth,
+      colorAttachments: gbufActive && hasWaterGlass
+        ? [
+          { view: rt.hv, loadOp: 'load', storeOp: 'store' },
+          { view: rt.gb0v, loadOp: 'load', storeOp: 'store' },
+          { view: rt.gb1v, loadOp: 'load', storeOp: 'store' },
+        ]
+        : [{ view: rt.hv, loadOp: 'load', storeOp: 'store' }],
+      depthStencilAttachment: wgDepth,
     });
     applyDrsVp(p);
-    const sortEye = r._eye64 ?? eye;
-    if (bg.tr && !directAo) {
+    if (hasWaterGlass) {
       p.setBindGroup(0, bg.tr);
-      if (lists.water.length && bg.water) {
+      if (hasWater) {
         if (!r._oceanIfft && r._oceanFallback) r._oceanFallback.syncRte?.(r.device, r._rteActive ? r._rteOrigin : null);
         p.setBindGroup(2, bg.water);
-        calls += r._draw(p, lists.water, false, null, false, transOpts);
+        calls += r._draw(p, lists.water, false, null, false, wgTransOpts);
       }
-      if (lists.glass.length && bg.glass) {
+      if (hasGlass) {
         p.setBindGroup(2, bg.glass);
-        calls += r._draw(p, sortedItems(lists.glass, sortEye, hasOrder), false, null, false, transOpts);
+        calls += r._draw(p, sortedItems(lists.glass, sortEye, hasOrder), false, null, false, wgTransOpts);
       }
     }
-    p.setBindGroup(0, bg.mainScene);
-    calls += r._draw(p, sortedItems(lists.blend, sortEye, hasOrder), false, null, false, transOpts) + drawCustom(p, 'transparent');
-    if (lists.overlay?.length) {
+    if (!splitTransGbuf) {
       p.setBindGroup(0, bg.mainScene);
-      calls += r._draw(p, hasOrder ? sortedItems(lists.overlay, sortEye, true) : lists.overlay, false, null, false, transOpts);
+      calls += r._draw(p, sortedItems(lists.blend, sortEye, hasOrder), false, null, false, transOpts) + drawCustom(p, 'transparent');
+      if (lists.overlay?.length) {
+        p.setBindGroup(0, bg.mainScene);
+        calls += r._draw(p, hasOrder ? sortedItems(lists.overlay, sortEye, true) : lists.overlay, false, null, false, transOpts);
+      }
     }
     p.end();
+    if (splitTransGbuf) {
+      const pb = enc.beginRenderPass({
+        label: 'hdr-transparent-blend',
+        colorAttachments: [{ view: rt.hv, loadOp: 'load', storeOp: 'store' }],
+        depthStencilAttachment: transDepth,
+      });
+      applyDrsVp(pb);
+      pb.setBindGroup(0, bg.mainScene);
+      calls += r._draw(pb, sortedItems(lists.blend, sortEye, hasOrder), false, null, false, transOpts) + drawCustom(pb, 'transparent');
+      if (lists.overlay?.length) {
+        pb.setBindGroup(0, bg.mainScene);
+        calls += r._draw(pb, hasOrder ? sortedItems(lists.overlay, sortEye, true) : lists.overlay, false, null, false, transOpts);
+      }
+      pb.end();
+    }
     // True Weighted Blended OIT MRT (rgba16float accum + r8unorm fragment revealage -> fullscreen resolve).
     if (hasWboit && rt.wbAv && rt.wbRv && bg.wboitRes) {
       const wp = enc.beginRenderPass({
@@ -852,12 +989,42 @@ export function renderHdrPath(r, c) {
       calls += fullscreenPass(r, enc, rt.hv, 'wboitRes', bg.wboitRes, 'load', drsVp, width, height);
     }
   }
-  if (ssr && bg.ssr) {
-    const [hw, hh] = r._halves[0];
-    calls += fullscreenPass(r, enc, rt.ssrv, 'ssr', bg.ssr, 'clear', drsHalfVp, hw, hh);
-    if (bg.ssrBlur && pipes.use('ssrBlr')) {
-      calls += fullscreenPass(r, enc, rt.ssrBv, 'ssrBlr', bg.ssrBlur[0], 'clear', drsHalfVp, hw, hh)
-        + fullscreenPass(r, enc, rt.ssrv, 'ssrBlr', bg.ssrBlur[1], 'clear', drsHalfVp, hw, hh);
+  if (ssr) {
+    const vPass = !r._aside && r._wantSsrVndf?.() ? r._ssrVndfPass : null;
+    if (vPass && !vPass.disposed && gbufActive && postDepth && rt.ssr) {
+      const vW = Math.max(2, drsW | 0), vH = Math.max(2, drsH | 0);
+      if (vPass.width !== vW || vPass.height !== vH) vPass.resize(vW, vH);
+      const vRes = vPass.execute(enc, {
+        colorView: rt.hv,
+        depthView: postDepth,
+        normalRoughView: rt.gb1v,
+        motionView: rt.mvv ?? null,
+        uvScale: drsActive ? [drsW / width, drsH / height] : [1, 1],
+        viewProj: r._viewProj,
+        invViewProj: r._invViewProj,
+        camPos: eye,
+        near: r._fF[55] || 0.05,
+        far: r._fF[59] || 1500.0,
+        time: c.ctx.time,
+        frameIndex: r._frame,
+        reset: r._taaReset,
+        octNormalRough: true,
+      });
+      if (vRes?.outputTex) {
+        enc.copyTextureToTexture(
+          { texture: vRes.outputTex },
+          { texture: rt.ssr },
+          [Math.min(vRes.outputTex.width, rt.ssr.width), Math.min(vRes.outputTex.height, rt.ssr.height), 1],
+        );
+        calls += 3;
+      }
+    } else if (bg.ssr) {
+      const [hw, hh] = r._halves[0];
+      calls += fullscreenPass(r, enc, rt.ssrv, 'ssr', bg.ssr, 'clear', drsHalfVp, hw, hh);
+      if (bg.ssrBlur && pipes.use('ssrBlr')) {
+        calls += fullscreenPass(r, enc, rt.ssrBv, 'ssrBlr', bg.ssrBlur[0], 'clear', drsHalfVp, hw, hh)
+          + fullscreenPass(r, enc, rt.ssrv, 'ssrBlr', bg.ssrBlur[1], 'clear', drsHalfVp, hw, hh);
+      }
     }
   }
   if (ext && !r._aside) {
@@ -953,14 +1120,17 @@ export function renderHdrPath(r, c) {
     calls += fullscreenPass(r, enc, targetView, compositePipe(pipes, format), bg.comp[from], opts.clear === false || part?.out ? 'load' : 'clear', viewport, tw, th, 'post-composite', ts('composite'));
   }
   if (r._motionPass && !r._aside && !r._preSkinActive) snapshotMotionInstancesOp(r, enc, r._world);
-  if (!r._fullWarmed && !r._aside && r._frame >= 1 && lists.main.some((it) => it.pipe === 'pO') && !pipes.ready.has('pO') && !pipes.building.has('pO')) {
+  const warmGb = Boolean(pipes._gbufActive && pipes._isGbufKey('pO'));
+  const warmReady = warmGb ? pipes._gbufReady : pipes.ready;
+  const warmBk = `${'pO'}${pipes._sunVisActive ? '\0sv' : ''}${warmGb ? '\0gb' : ''}`;
+  if (!r._fullWarmed && !r._aside && r._frame >= 1 && lists.main.some((it) => it.pipe === 'pO') && !warmReady.has('pO') && !pipes.building.has(warmBk)) {
     r._fullWarmed = true;
     (async () => {
       if (!(await pipes._ensureDescribed('pO'))) return;
-      const { _c: compute, ...desc } = pipes._desc(pipes.described.pO, pipes.traits);
+      const { _c: compute, ...desc } = pipes._desc(pipes.described.pO, pipes.traits, pipes._sunVisActive, warmGb);
       const made = await (compute ? pipes.device.createComputePipelineAsync(desc) : pipes.device.createRenderPipelineAsync(desc));
       if (!compute) pipes.tagPipeline(made, desc.layout);
-      pipes.ready.set('pO', made);
+      warmReady.set('pO', made);
       pipes.onReady();
     })().catch(() => { /* best-effort background warmup */ });
   }
@@ -969,10 +1139,11 @@ export function renderHdrPath(r, c) {
 
 export function kickHdr(r, needSeeThrough = false, needTransDepth = false, withTrim = false) {
   if (!r.disposed && !r.deviceLost && r._pipes) {
+    r._syncGbufState?.();
     r._ensureOptionalTargets(true, needSeeThrough, needTransDepth);
     r._writePost(); r._bind(); r.opts.onNeedsFrame?.();
   }
-  const postNeed = r._settings.msaa > 1 ? ['comp', 'dRes'] : ['comp'];
+  const postNeed = r._settings.msaa > 1 ? (r._wantSurfaceGbuf?.() ? ['comp', 'dRes', 'gbufRes'] : ['comp', 'dRes']) : ['comp'];
   const trimNeed = withTrim && r._world?.lists ? r._activeTrimPipes(true) : [];
   return Promise.all([
     r._pipes?.start(postNeed),

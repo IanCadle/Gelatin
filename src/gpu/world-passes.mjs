@@ -426,6 +426,7 @@ export class HugeWorldPasses {
     r.addRenderPass({
       id: PLANET_SKY_PASS_ID,
       stage: 'postOpaque',
+      builtinOpaqueGbuf: true,
       depthWrite: false,
       depthCompare: 'equal',
       includeFrameBindGroup: true,
