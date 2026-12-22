@@ -3,7 +3,7 @@ import { applyCameraRoll, clamp, computeBounds, ENV_MODES, mat4, vec3, warnOnce 
 import { R1_FEATURES, buildGpuDeviceDesc } from '../core/names.mjs';
 import { extractReversedZFrustumPlanes } from './frustum.mjs';
 import { shadowSphere, sunAreas, sunMatrix } from './sun-shadow.mjs';
-import { traitBits, rememberShaderCode } from './pbr-include.mjs';
+import { traitBits, traitConstants, filterStageConstants, rememberShaderCode } from './pbr-include.mjs';
 import { hasLightExt, MAX_LOCAL_SHADOWS, MAX_UNIFORM_LIGHTS, packLights } from './light-pack.mjs';
 import { bindPipelineGroups23, hasCustomRenderState } from './pipelines.mjs';
 import { CLUSTER_COUNT, CLUSTER_MAX_LIGHTS, FRAME_UNIFORM_BYTES, MAX_CLUSTER_LIGHTS } from './shaders-core.mjs';
@@ -130,7 +130,7 @@ export function finishDirectPathOp(r, { enc, ctx, swapView, activeVis, visCtx, w
       colorAttachments: [{ view: swapView, loadOp: 'load', storeOp: 'store' }],
       depthStencilAttachment: {
         view: rt.dv, depthLoadOp: 'load', depthStoreOp: keepDepth ? 'store' : 'discard',
-        ...(r._stencilActive ? { stencilLoadOp: 'load', stencilStoreOp: 'discard' } : null),
+        ...(r._stencilActive ? { stencilLoadOp: 'load', stencilStoreOp: hasDirectPostOpq ? 'store' : 'discard' } : null),
       },
     });
     p2.setBindGroup(0, bg.mainScene);
@@ -995,24 +995,38 @@ export function runAddPass(r, kind, idOrDesc, opts, BLEND, shaderProblem) {
     if (kind === 'compute') pipeline = d.createComputePipeline({ layout, compute: { module, entryPoint: desc.entryPoint ?? 'main' } });
     else {
       const blend = typeof desc.blend === 'string' ? BLEND[desc.blend] : desc.blend ?? undefined;
+      const topo = desc.topology ?? 'triangle-list', tri = topo.startsWith('triangle');
+      const bias = kind === 'render' && tri ? (desc.depthBias ?? (desc.polygonOffset ? -Math.round(desc.polygonOffsetUnits || 0) : 0)) : 0;
+      const slope = kind === 'render' && tri ? (desc.depthBiasSlopeScale ?? (desc.polygonOffset ? -(desc.polygonOffsetFactor || 0) : 0)) : 0;
       const depth = kind === 'shadow' ? { depthWriteEnabled: true, depthCompare: 'less-equal', depthBias: 2, depthBiasSlopeScale: 1.5 }
-        : { depthWriteEnabled: kind === 'pick' || Boolean(desc.depthWrite), depthCompare: (kind === 'render' && desc.depthCompare) || 'greater-equal' };
+        : {
+          depthWriteEnabled: kind === 'pick' || Boolean(desc.depthWrite),
+          depthCompare: (kind === 'render' && desc.depthCompare) || 'greater-equal',
+          ...(bias || slope ? { depthBias: bias, depthBiasSlopeScale: slope } : null),
+        };
       const entry = { render: ['vs_main', 'fs_main'], shadow: ['vs_shadow', null], pick: ['vs_pick', 'fs_pick'] }[kind], fragment = desc.fragmentEntry ?? entry[1];
       const useDepth = !(kind === 'render' && stage === 'postProcess' && !desc.depthCompare && !desc.depthWrite && !desc.stencil);
+      const writeMask = kind === 'render' && (desc.colorWrite === false || desc.writeMask != null) ? (desc.writeMask != null ? desc.writeMask : 0) : undefined;
+      const targetExtra = { ...(blend ? { blend } : null), ...(writeMask !== undefined ? { writeMask } : null) };
+      const passTraits = kind === 'render' && desc.traits && r._pipes && r._pipes.traits >= 0 ? (r._pipes.traits | (desc.traits() || 0)) : -1;
+      const baseConsts = passTraits >= 0 ? traitConstants(passTraits) : null;
+      const fc = fragment && baseConsts ? filterStageConstants(module, fragment, baseConsts) : undefined;
       described = {
         layout, vertex: { module, entryPoint: desc.vertexEntry ?? entry[0], buffers: desc.vertexBuffers ?? [] },
-        ...(fragment ? { fragment: { module, entryPoint: fragment, targets: kind === 'shadow' ? [] : [{ format: kind === 'pick' ? 'r32uint' : 'rgba16float', blend }] } } : {}),
-        primitive: { topology: desc.topology ?? 'triangle-list', cullMode: desc.cullMode ?? (kind === 'render' ? 'none' : 'back'), frontFace: desc.frontFace ?? 'ccw' },
+        ...(fragment ? { fragment: { module, entryPoint: fragment, ...(fc ? { constants: fc } : null), targets: kind === 'shadow' ? [] : [{ format: kind === 'pick' ? 'r32uint' : 'rgba16float', ...targetExtra }] } } : {}),
+        primitive: { topology: topo, cullMode: desc.cullMode ?? (kind === 'render' ? 'none' : 'back'), frontFace: desc.frontFace ?? 'ccw' },
         ...(useDepth ? { depthStencil: { format: depthFmt, ...depth, ...(stCfg ? { stencilFront: stCfg.stencilFront, stencilBack: stCfg.stencilBack, stencilReadMask: stCfg.stencilReadMask, stencilWriteMask: stCfg.stencilWriteMask } : null) } } : {}),
         ...(kind === 'render' ? { multisample: desc.multisample ?? { count: stage === 'transparent' || stage === 'postProcess' ? 1 : r._settings.msaa } } : {}),
       };
       pipeline = d.createRenderPipeline(described);
       if (supportsDirect && !directPipeline) {
         const dMod = desc.directWgsl ? rememberShaderCode(d.createShaderModule({ code: desc.directWgsl }), desc.directWgsl) : module;
+        const dEp = desc.directFragmentEntry ?? fragment;
+        const dfc = dEp && baseConsts ? filterStageConstants(dMod, dEp, baseConsts) : undefined;
         directDescribed = {
           ...described,
           vertex: { ...described.vertex, module: dMod },
-          fragment: { module: dMod, entryPoint: desc.directFragmentEntry ?? fragment, targets: [{ format: r.swapFormat, blend }] },
+          fragment: { module: dMod, entryPoint: dEp, ...(dfc ? { constants: dfc } : null), targets: [{ format: r.swapFormat, ...targetExtra }] },
         };
         directPipeline = d.createRenderPipeline(directDescribed);
         autoDirectConflict = layout === 'auto' && (/@group\s*\(\s*\d+\s*\)/.test(desc.wgsl) || Boolean(desc.directWgsl && /@group\s*\(\s*\d+\s*\)/.test(desc.directWgsl)));
@@ -1027,8 +1041,9 @@ export function runAddPass(r, kind, idOrDesc, opts, BLEND, shaderProblem) {
     if (directPipeline) try { directOwn = directPipeline.getBindGroupLayout?.(first ? 1 : 0) ?? null; } catch { directOwn = null; }
   }
   let readDirectLayout = false;
+  const stencilRef = stCfg ? stCfg.reference : (desc.stencil?.reference != null ? (desc.stencil.reference & 255) : null);
   const resCtx = {
-    device: d, queue: d.queue, pipeline, directPipeline, bindGroupLayout: own, frameUniformBuffer: r._frameBuffer, mainSceneBindGroupLayout: l.mainScene,
+    device: d, queue: d.queue, pipeline, directPipeline, described, directDescribed, stencilRef, bindGroupLayout: own, frameUniformBuffer: r._frameBuffer, mainSceneBindGroupLayout: l.mainScene,
     mainSceneBindGroup: r._bg.mainScene, msaa: stage === 'transparent' || stage === 'postProcess' ? 1 : r._settings.msaa, renderer: r,
     get directBindGroupLayout() { readDirectLayout = true; return directOwn; },
   };
