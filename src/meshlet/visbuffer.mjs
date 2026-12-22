@@ -404,7 +404,7 @@ const VISBUF_INLINE_SKY = `
   ${VISBUF_DECODE_TAIL}
 `;
 
-const VISBUF_SHADE_BODY = `
+const visbufShadeBody = (allowDeriv = true) => `
   let vz = u_vis.cfg.x;
   var outCol: vec4f;
   var N = Ng0;
@@ -421,7 +421,8 @@ const VISBUF_SHADE_BODY = `
     var m: MaterialGpu;
     if (u_vis.cfg.y != 0u) { m = readMaterialPacked(u_vis.dynOff.w, matId); }
     else { m = materials[min(matId, max(arrayLength(&materials), 1u) - 1u)]; }
-    let Ng = select(Ng0, -Ng0, !bary.ff && (u32(round(max(m.windFlags.z, 0.0))) & 1u) != 0u);
+    let xF = u32(round(max(m.windFlags.z, 0.0)));
+    let Ng = select(Ng0, -Ng0, !bary.ff && (xF & 1u) != 0u);
     N = Ng;
     let mf = u32(round(max(m.windFlags.w, 0.0)));
     let ex = (mf & 1u) != 0u;
@@ -462,6 +463,7 @@ const VISBUF_SHADE_BODY = `
         }
       }
     }
+    ${allowDeriv ? 'let dnx = dpdx(N); let dny = dpdy(N); let gAa = select(clamp(0.25 * max(dot(dnx, dnx), dot(dny, dny)), 0.0, 0.18), 0.0, (xF & 16u) != 0u);' : 'let gAa = 0.0;'}
     let icr = unpack4x8unorm(ipX);
     let imt = unpack4x8unorm(ipY);
     var al = select(m.baseColorRough.rgb, icr.rgb, (instFlags & 2u) != 0u) * ta.rgb;
@@ -472,10 +474,14 @@ const VISBUF_SHADE_BODY = `
     let cv = clamp(attr.y, 0.05, 1.0);
     let ao = clamp(mix(1.0, to.r, clamp(m.wearCavity.w, 0.0, 1.0)) * mix(1.0, cv, clamp(m.wearCavity.y, 0.0, 1.0)), 0.1, 1.0);
     let em = m.emissiveStrength.rgb * m.emissiveStrength.w;
+    let cr0 = clamp(m.metalClearcoat.z, 0.02, 0.95);
     let clipOut = vec4f(pos.xy, bary.depth, 1.0);
-    outCol = shadePbrSurface(PbrVsOut(clipOut, wp, Ng, uv, attr, vec3f(0.0), matId, pickId, 0.0), m, Ng, N, dx, dy, ux, uy, al, rg, mt, m.metalClearcoat.y, clamp(m.metalClearcoat.z, 0.02, 0.95), ao, em);
+    outCol = shadePbrSurface(PbrVsOut(clipOut, wp, Ng, uv, attr, vec3f(0.0), matId, pickId, 0.0), m, Ng, N, dx, dy, ux, uy, al, sqrt(clamp(rg * rg + gAa, 0.0009, 0.9604)), mt, m.metalClearcoat.y, sqrt(clamp(cr0 * cr0 + gAa, 0.0004, 0.9025)), ao, em);
   }
 `;
+const VISBUF_SHADE_BODY = visbufShadeBody(true);
+// VISBUF_INLINE_SKY early-returns on non-uniform vis==0u, so derivatives inside the tail would violate WGSL uniformity.
+const VISBUF_SHADE_BODY_NO_DERIV = visbufShadeBody(false);
 
 export const VISBUF_RESOLVE_WGSL = `${VISBUF_RESOLVE_PRE}
 @fragment fn fs_visbuf_resolve(@builtin(position) pos: vec4f) -> VisResolveMrt {
@@ -505,7 +511,7 @@ export const VISBUF_RESOLVE_DIRECT_WGSL = `${VISBUF_RESOLVE_PRE}
 export const VISBUF_RESOLVE_DIRECT_SKY_WGSL = `${VISBUF_RESOLVE_PRE}
 @fragment fn fs_visbuf_resolve(@builtin(position) pos: vec4f) -> @location(0) vec4f {
   ${VISBUF_INLINE_SKY}
-  ${VISBUF_SHADE_BODY}
+  ${VISBUF_SHADE_BODY_NO_DERIV}
   return vec4f(directTm(outCol.rgb, pos.xy, u_frame.viewport.zw, u_frame.renderParams.x, u_frame.renderParams.w, (u_frame.modeParams.w >> 24u) & 3u), 1.0);
 }
 `;
