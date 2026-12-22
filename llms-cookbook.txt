@@ -627,6 +627,8 @@ forest.addScatter(
 await mountViewer('#stage', forest, { autoFrame: true });
 ```
 
+The optional WebGPU renderer setting `taaMotionWeight` increases the contribution of current colour during camera motion. A value of `0.32` limits trails on transparent surfaces. At rest the weight returns to `0.1`. Call `resetTAA()` when cutting to another camera. `taaJitterScale` scales Halton jitter spread (default `1`), and `edgeSmoothing: true` applies single-frame spatial edge smoothing in composite when TAA and TAAU are off.
+
 For an exact distance transition between two scatter meshes, share their placement records. Set `rangeFromOrigin` to `true` for both layers and give the detailed mesh a `maxDistance` equal to the coarse mesh `minDistance`. The lower distance is inclusive and the upper distance is exclusive. Zero `maxDistance` keeps the layer visible to the horizon. Without `rangeFromOrigin` the upper limit still includes the mesh bounding sphere. A WebGPU shadow proxy can use `layerMask: 16` and `shadowLayerMask: 1` when the camera observes layer 1. Turn off `castShadow` for the visible model if a proxy already casts its shadow.
 
 ### 38. Infinite procedural world (`@gelatin/engine/world` + `FieldGraph` vertex displacement)

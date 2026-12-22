@@ -14,8 +14,34 @@ fn resolveMinMax(p:vec4f)->vec2f{let c=vec2i(p.xy);let n=textureNumSamples(dM);v
 export const COMPOSITE_AGX_WGSL = `${COMMON_WGSL}${G0_F}
 struct WaterUniforms{cascadeLengths:vec4f,waterLevel:vec4f,absorption:vec4f,scatter:vec4f,foamParams:vec4f,foamTint:vec4f,optics:vec4f,shoreBox:vec4f,swellDir:vec4f,flags:vec4u,rteUv01:vec4f,rteUv2C:vec4f,gerstPhase0:vec4f,gerstPhase1:vec4f};
 @group(0)@binding(1)var hT:texture_2d<f32>;@group(0)@binding(2)var bT:texture_2d<f32>;@group(0)@binding(3)var sL:sampler;@group(0)@binding(4)var aT:texture_2d<f32>;@group(0)@binding(5)var ssrT:texture_2d<f32>;@group(0)@binding(6)var csT:texture_2d<f32>;@group(0)@binding(7)var dT:texture_depth_2d;@group(0)@binding(8)var causticT:texture_2d<f32>;@group(0)@binding(9)var<uniform>u_water:WaterUniforms;@group(0)@binding(10)var<storage,read>u_autoExp:vec4f;${POST_VS}
+fn edgeLuma(c:vec3f)->f32{
+let l=max(dot(c,vec3f(.2126,.7152,.0722)),0.0);
+return sqrt(l/(.35+l));
+}
+fn smoothEdges(uv:vec2f,center:vec3f,limit:vec2f)->vec3f{
+let px=1./vec2f(textureDimensions(hT));
+let lo=.5*px;let hi=limit-lo;
+let x=vec2f(px.x,0.);let y=vec2f(0.,px.y);
+let a=textureSampleLevel(hT,sL,clamp(uv-x,lo,hi),0.).rgb;
+let b=textureSampleLevel(hT,sL,clamp(uv+x,lo,hi),0.).rgb;
+let c=textureSampleLevel(hT,sL,clamp(uv-y,lo,hi),0.).rgb;
+let d=textureSampleLevel(hT,sL,clamp(uv+y,lo,hi),0.).rgb;
+let l=edgeLuma(center);let w=edgeLuma(a);let e=edgeLuma(b);let n=edgeLuma(c);let s=edgeLuma(d);
+let top=max(l,max(max(w,e),max(n,s)));
+let span=top-min(l,min(min(w,e),min(n,s)));
+if(span<max(.035,.105*top)){return center;}
+let tangent=vec2f(n-s,e-w);
+let offset=px*tangent*(.82/max(length(tangent),.001));
+let along=.5*(textureSampleLevel(hT,sL,clamp(uv-offset,lo,hi),0.).rgb+textureSampleLevel(hT,sL,clamp(uv+offset,lo,hi),0.).rgb);
+let residual=abs(l-.25*(w+e+n+s))/span;
+let weight=smoothstep(.06,.26,span);
+let isolated=smoothstep(.28,.86,residual);
+let filtered=mix(mix(center,along,.48),.25*(a+b+c+d),.44*isolated);
+return mix(center,min(filtered,center*2.+.15),weight);
+}
 @fragment fn fs_composite(i:PostOut)->@location(0)vec4f{let taauUp=u_frame.postParams.y<-0.5;let dSc=max(u_frame.timeInfo.zw,vec2f(0.5));let dUv=i.uv*dSc;let hUv=select(dUv,i.uv,taauUp);let raw=textureSampleLevel(hT,sL,hUv,0.0);var h=max(raw.rgb,vec3f(0.0));let a=u_frame.modeParams.y;
 if(a!=0u){if(a==8u||a==9u){return vec4f(tonemap(h*max(u_frame.renderParams.x,0.05),(u_frame.modeParams.w>>24u)&3u,i.clip.xy),1.0);}return vec4f(select(clamp(h,vec3f(0.0),vec3f(1.0)),linToSrgb(h),a==1u),1.0);}
+if(u_frame.postParams.y==0. && u_frame.postParams.z==1.){h=smoothEdges(hUv,h,dSc);}
 let isUnlit=raw.a<-0.5;
 let isStrand=raw.a>=31.5;
 let indShare=select(select(clamp(raw.a,0.0,1.0),clamp(floor(raw.a*0.5)/15.0,0.0,1.0),u_frame.postParams.x>0.001),0.35,isStrand);

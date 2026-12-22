@@ -381,6 +381,8 @@ export interface MountViewerOptions {
   antialias?: boolean;
   msaa?: 1 | 4;
   ssao?: boolean;
+  /** Enable screen-space short-ray sun contact shadows on WebGPU (default `false`). */
+  contactShadows?: boolean;
   ssgi?: boolean;
   ssr?: boolean;
   taa?: boolean;
@@ -435,6 +437,12 @@ export interface MountViewerOptions {
   compactTextures?: boolean;
   /** Cap uncompressed external material textures at a power of two, 256 through 2048. Defaults to 2048. */
   maxExternalTextureSize?: number;
+  /** TAA current-frame weight at full motion, 0.1 to 0.5. Defaults to 0.1. */
+  taaMotionWeight?: number;
+  /** Multiplier for the Halton sub-pixel TAA jitter spread (default `1`). */
+  taaJitterScale?: number;
+  /** Opt-in single-frame spatial edge smoothing in composite when TAA and TAAU are off (default `false`). */
+  edgeSmoothing?: boolean;
   /** Exponential-backoff delays (ms) for TDR device-loss recovery. */
   recoveryBackoffMs?: readonly number[];
   /** Maximum cached custom field pipelines before LRU eviction. */

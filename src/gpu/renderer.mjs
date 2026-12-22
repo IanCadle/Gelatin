@@ -30,7 +30,7 @@ const EMPTY_ARR = Object.freeze([]);
 const ZPRE_MAP = { pO: 'zPreO', pOCW: 'zPreOCW', pD: 'zPreD', pDCW: 'zPreD' };
 
 const TONE_MODES = { agx: 0, 'pbr-neutral': 1, pbrNeutral: 1, none: 2, extended: 2 };
-const KNOWN_OPTIONS = /* @__PURE__ */ new Set('shadowSize environment antialias powerPreference extraFieldMaterials msaa ssao ssgi ssr taa shadows pbrTexSize maxExternalTextureSize compactTextures pbrLayers preserveDrawingBuffer prewarmPipelines gpu alphaMode width height onDeviceLost onDeviceRestored onDeviceLostPermanent onNeedsFrame onWarning forceBaseline gpuCull deferMaterialVariants recoveryBackoffMs maxFieldPipelines toneMapping autoExposure taau xegtao froxelFog gi pathTrace decals areaLights dof reflectionProbes ssrVndf preSkin style oceanIfft wboit preLightingHook localShadowAtlas cameraExposure contactShadows rvt atmosphere floatingOrigin swRaster timestampQueries shadowRefreshMs trackVram stencil'.split(' '));
+const KNOWN_OPTIONS = /* @__PURE__ */ new Set('shadowSize environment antialias powerPreference extraFieldMaterials msaa ssao ssgi ssr taa shadows pbrTexSize maxExternalTextureSize compactTextures pbrLayers preserveDrawingBuffer prewarmPipelines gpu alphaMode width height onDeviceLost onDeviceRestored onDeviceLostPermanent onNeedsFrame onWarning forceBaseline gpuCull deferMaterialVariants recoveryBackoffMs maxFieldPipelines toneMapping autoExposure taau xegtao froxelFog gi pathTrace decals areaLights dof reflectionProbes ssrVndf preSkin style oceanIfft wboit preLightingHook localShadowAtlas cameraExposure contactShadows rvt atmosphere floatingOrigin swRaster timestampQueries taaMotionWeight taaJitterScale edgeSmoothing shadowRefreshMs trackVram stencil'.split(' '));
 
 const destroyAll = (list) => { for (const x of list) x?.destroy?.(); };
 const hasBlend = (l) => Boolean(l && ((l.blending && l.blending !== 'normal') || l.blend));
@@ -536,7 +536,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     const s = this._settings, e = s.environment;
     const visNeedsHdr = this._visProviders.size > 0 && (s.msaa > 1 || this._activeVisProviders().some((p) => !p.supportsDirectSwapchain));
     return Boolean(
-      s.ssao || s.ssgi || s.ssr || s.taa || s.contactShadows || (checkBloom && e.bloomStrength > 0.001)
+      s.ssao || s.ssgi || s.ssr || s.taa || s.contactShadows || this.opts?.edgeSmoothing || (checkBloom && e.bloomStrength > 0.001)
       || s.aov !== 0 || this._hasHdrRenderPass() || visNeedsHdr || this._drsScale < 0.999
       || this._preLightingHook || this._motionRequests > 0 || this._ext?.needsHdr || this._oceanIfft || this._worldPasses?.vsmActive || this._worldPasses?.rvtActive || Boolean(this._selectionIds?.size) || this._worldHasSsss() || Boolean(this._strands?.hasActive) || (this._preSkinActive && Boolean(this._world?.skinned?.length))
     );
@@ -828,7 +828,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     const rttTex = opts.targetTexture && typeof opts.targetTexture.createView === 'function' ? opts.targetTexture : null;
     const opaqueHdr = this._aside && opts.opaqueOnly === true && rttTex?.format === 'rgba16float' && !msaa && !this._stencilActive;
     const useDirectRtt = Boolean(rttTex && (
-      opaqueHdr || (!seeThrough && !custom.length && !w.scatter.length && !s.ssao && !s.ssgi && !s.ssr && !s.taa && e.bloomStrength <= 0.001 && s.aov === 0
+      opaqueHdr || (!seeThrough && !custom.length && !w.scatter.length && !s.ssao && !s.ssgi && !s.ssr && !s.taa && !s.contactShadows && !this.opts?.edgeSmoothing && e.bloomStrength <= 0.001 && s.aov === 0
         && lists.main.every((it) => !it.sk && !it.uniforms && !it.back && DIRECT_PIPE_RE.test(it.pipe)))
       || !hdrFrameMod || !this._rt.h || !lists.main.every((it) => !PBR_BASE_RE.test(it.pipe) || this._pipes.use(it.pipe))
     ));

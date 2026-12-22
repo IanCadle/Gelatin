@@ -17,7 +17,7 @@ export const VIEWER_PROFILES = /* @__PURE__ */ Object.freeze({
   cinema: { maxDpr: 2, shadowSize: 2048, softwareMaxDim: 640, drs: false },
 });
 
-const RENDERER_OPTIONS = 'environment antialias powerPreference extraFieldMaterials msaa ssao ssgi ssr taa shadows shadowSize pbrTexSize maxExternalTextureSize compactTextures pbrLayers preserveDrawingBuffer prewarmPipelines gpu alphaMode forceBaseline gpuCull deferMaterialVariants recoveryBackoffMs maxFieldPipelines toneMapping gi rvt atmosphere swRaster floatingOrigin timestampQueries shadowRefreshMs trackVram'.split(' ');
+const RENDERER_OPTIONS = 'environment antialias powerPreference extraFieldMaterials msaa ssao contactShadows ssgi ssr taa shadows shadowSize pbrTexSize maxExternalTextureSize compactTextures pbrLayers preserveDrawingBuffer prewarmPipelines gpu alphaMode forceBaseline gpuCull deferMaterialVariants recoveryBackoffMs maxFieldPipelines toneMapping gi rvt atmosphere swRaster floatingOrigin timestampQueries taaMotionWeight taaJitterScale edgeSmoothing shadowRefreshMs trackVram'.split(' ');
 const MOUNT_OPTIONS = /* @__PURE__ */ new Set([
   ...RENDERER_OPTIONS,
   ...'preferredBackend strictBackend quality maxDpr aov interactive ignoreAddressBarResize resizeDebounceMs softwareMaxDim camera autoFrame continuous pauseWhenHidden reducedMotion ariaLabel debug onPick onAovChange onBackendSelected onTick onDeviceLost onDeviceRestored onDeviceLostPermanent signal drs targetFrameMs grid'.split(' '),
@@ -751,7 +751,7 @@ export const glFieldFs = (source, fields, extSpecs = null, opts = null) => {
       const ftp = fm[1], fnm = fm[2];
       if (fnm === 'vCol' || fnm === 'vertexColor') fiArgs.push(ftp === 'vec3' ? 'vc.rgb' : 'vc');
       else if (fnm in fiMap) fiArgs.push(fiMap[fnm]);
-      else fiArgs.push(ftp === 'vec4' ? 'vec4(0.)' : ftp === 'vec3' ? 'vec3(0.)' : ftp === 'vec2' ? 'vec2(0.)' : '0.');
+      else fiArgs.push(ftp === 'vec4' ? 'vec4(0.)' : ftp === 'vec3' ? 'vec3(0.)' : ftp === 'vec2' ? 'vec2(0.)' : ftp === 'uint' ? '0u' : ftp === 'int' ? '0' : ftp === 'bool' ? 'false' : '0.');
     }
   } else {
     fiArgs = ['wp', 'G', 'uv0', 'TIME', 'at.x', 'at.y', 'at.w', 'vDir(wp)', 'E[0].xyz'];
