@@ -43,7 +43,7 @@ for (const [name, entry, limit] of [
   ['@gelatin/engine/anim', 'anim/index', 28], // v4.0: inertialization, additive layers, bone masks, root motion, DQS, FABRIK
   ['@gelatin/engine/fx', 'fx/index', 24], // v4.0: analytical curl + compaction + depth fade + Sabine/Eyring room reverb + HRTF budget + occlusion
   ['@gelatin/engine/meshlet', 'meshlet/public', 60], // Stage 6.6 G-buffer MRT meshlet support (measured ~58.02 KB + ~2 KB per Section 1.6)
-  ['@gelatin/engine/world', 'world/index', 55], // v1.4: FloatingOrigin64, WorldStreamer, VSM, RVT, Planetary Atmosphere, Cascaded DDGI, SW Raster, DAG Streamer
+  ['@gelatin/engine/world', 'world/index', 58], // v1.4 + ray-scene parity: raised 55 -> 58 KB (measured 56.26 KB + ~1.7 KB) for DDGI HDRI/lamps/multi-bounce + ray-scene parity (vertex colour, albedo texture & cutout sampling, scatter tints)
   ['@gelatin/engine/sim', 'sim/index', 48], // v4.0: 16-bin SAH BVH, GJK-Ray, DynamicAABBTree, verifyWalkability, XPBD drapeCloth/dropToRest
   ['@gelatin/engine/bake', 'bake/public', 122], // v4.0 + 7.6 + 7.8: raised 120 -> 122 KB (measured 120.13 KB + ~2 KB) for full .g4pack v1 fidelity + legacy scatter tint-bend-seed migration (visitor loadSceneSnapshot is 20.21/24 KB)
   ['@gelatin/engine/react', 'react/index', 5], // v4.0: SSR-safe React 18/19 StrictMode adapter (zero runtime react dep)

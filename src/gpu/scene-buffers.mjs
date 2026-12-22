@@ -3,29 +3,83 @@
 // and register-lean 6-entry short-stack + restart-trail CWBVH ray traversal (zero 32-entry stack spill).
 
 import {
+  COMPACT_SCATTER_BYTES,
   computeBounds,
   entryTransform,
   mat4,
   normalizeMaterial,
+  resolveTextureLayer,
   transformBounds,
 } from '../core/index.mjs';
 import { buildCwbvhWasm } from '../wasm/index.mjs';
+import { resolveExternalTexSource } from './texture-source.mjs';
 
 export const CWBVH_NODE_WORDS = 20;
 export const CWBVH_NODE_BYTES = 80;
 export const SCENE_VERTEX_STRIDE_WORDS = 12;
 export const SCENE_VERTEX_STRIDE_BYTES = 48;
-export const SCENE_MATERIAL_STRIDE_FLOATS = 16;
-export const SCENE_MATERIAL_STRIDE_BYTES = 64;
+export const SCENE_MATERIAL_STRIDE_FLOATS = 24;
+export const SCENE_MATERIAL_STRIDE_BYTES = 96;
 export const TLAS_INSTANCE_STRIDE_WORDS = 24;
 export const TLAS_INSTANCE_STRIDE_BYTES = 96;
 export const TLAS_NODE_STRIDE_WORDS = 12;
 export const TLAS_NODE_STRIDE_BYTES = 48;
 
+export const SCENE_MAT_FLAG_UNLIT = 1;
+export const SCENE_MAT_FLAG_DOUBLE_SIDED = 2;
+export const SCENE_MAT_FLAG_BAKED_VERTEX_LIGHT = 4;
+export const SCENE_MAT_FLAG_CUTOUT = 8;
+export const SCENE_MAT_FLAG_FIELD_BAKED = 16;
+
+export const SCENE_INST_FLAG_VISIBLE = 1;
+export const SCENE_INST_FLAG_CAST_SHADOW = 2;
+export const SCENE_INST_FLAG_RECEIVE_SHADOW = 4;
+export const SCENE_INST_FLAG_SCATTER = 8;
+export const SCENE_INST_FLAG_TINT = 16;
+
+/**
+ * Explicit WebGPU 1.0 compute-stage slot tables for all Gelatin ray-scene consumers.
+ * Every stage obeys guaranteed baseline limits (<= 8 storage buffers, <= 16 sampled textures,
+ * <= 12 uniform buffers, <= 4 storage textures, <= 16 samplers, <= 4 bind groups, <= 16 KB LDS).
+ * Per-vertex colour, material texture/cutout parameters, and per-instance scatter tints are packed
+ * into existing SceneVertex (48 B), SceneMaterial (96 B), and TlasInstance (96 B) storage slabs
+ * (+0 extra storage buffers), while base-colour textures reuse existing 2D-array sampled slots.
+ */
+export const RAY_SCENE_SLOT_TABLES = /* @__PURE__ */ Object.freeze({
+  ddgiTrace: Object.freeze({
+    storageBufs: 8,   // G0 b1..7 CWBVH scene (7) + G1 b3 outRayRadianceDist (1)
+    sampledTex: 7,    // G1 b4,5 DDGI arrays + b7,9 VSM + b10 HDRI + b13,14 sceneAlbedo/Ext arrays
+    uniformBufs: 4,   // G1 b0 u_trace + b1 u_ddgi + b2 u_vsm + b12 u_lights
+    storageTex: 0,
+    samplers: 4,      // G1 b6 ddgi + b8 shadowCmp + b11 hdri + b15 sceneTexSampler
+    bindGroups: 2,
+    workgroupBytes: 0,
+  }),
+  pathTraceSlice: Object.freeze({
+    storageBufs: 7,   // G0 b1..7 CWBVH scene (7)
+    sampledTex: 6,    // G1 b0..2 HDRI + b3 accumPrev + b5,6 sceneAlbedo/Ext arrays
+    uniformBufs: 1,   // G0 b0 ptUni
+    storageTex: 1,    // G1 b4 accumOut (rgba16float)
+    samplers: 1,      // G1 b7 sceneTexSampler
+    bindGroups: 2,
+    workgroupBytes: 0,
+  }),
+  pathTraceProbes: Object.freeze({
+    storageBufs: 8,   // G0 b1..7 CWBVH scene (7) + G1 b4 outRayRadianceDist (1)
+    sampledTex: 5,    // G1 b0..2 HDRI + b5,6 sceneAlbedo/Ext arrays
+    uniformBufs: 2,   // G0 b0 ptUni + G1 b3 probeUni
+    storageTex: 0,
+    samplers: 1,      // G1 b7 sceneTexSampler
+    bindGroups: 2,
+    workgroupBytes: 0,
+  }),
+});
+
 const LEAF_SENTINEL = 0xffffffff;
 const RADIX_WG_SIZE = 128;
 const RADIX_BINS = 16;
 const RADIX_PASSES = 8; // 8 x 4-bit passes for 30/32-bit Morton keys
+const DEFAULT_MAX_SCATTER_INSTANCES = 65536;
 
 const f32Scratch = /* @__PURE__ */ new Float32Array(1);
 const u32Scratch = /* @__PURE__ */ new Uint32Array(f32Scratch.buffer);
@@ -33,6 +87,56 @@ const u32Scratch = /* @__PURE__ */ new Uint32Array(f32Scratch.buffer);
 function bitsToF32(u) {
   u32Scratch[0] = u >>> 0;
   return f32Scratch[0];
+}
+
+function f32ToF16Bits(val) {
+  if (!Number.isFinite(val)) return 0;
+  const clamped = val > 65504 ? 65504 : val < -65504 ? -65504 : val;
+  f32Scratch[0] = clamped;
+  const x = u32Scratch[0];
+  const sign = (x >>> 16) & 0x8000;
+  const exp = ((x >>> 23) & 0xff) - 127;
+  let mant = x & 0x7fffff;
+  if (exp > 15) return sign | 0x7bff;
+  if (exp < -14) {
+    const shift = -14 - exp;
+    if (shift > 10) return sign;
+    mant = (mant | 0x800000) >>> (shift + 13);
+    return sign | (mant & 0x3ff);
+  }
+  const roundBit = (mant >>> 12) & 1;
+  let hMant = (mant >>> 13) + roundBit;
+  let hExp = exp + 15;
+  if (hMant >= 1024) {
+    hMant = 0;
+    hExp++;
+  }
+  if (hExp >= 31) return sign | 0x7bff;
+  return sign | (hExp << 10) | (hMant & 0x3ff);
+}
+
+function f16BitsToF32(h) {
+  const sign = (h & 0x8000) ? -1 : 1;
+  const exp = (h >>> 10) & 0x1f;
+  const mant = h & 0x3ff;
+  if (exp === 0) return sign * (mant / 1024) * 6.103515625e-5;
+  if (exp === 31) return sign * 65504;
+  return sign * (1 + mant / 1024) * Math.pow(2, exp - 15);
+}
+
+function packF16x2(a, b) {
+  return (f32ToF16Bits(a) | (f32ToF16Bits(b) << 16)) >>> 0;
+}
+
+const F16_ONE_PAIR = /* @__PURE__ */ packF16x2(1.0, 1.0);
+
+function srgbChToLinear(c) {
+  return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+}
+
+function linearChToSrgb(c) {
+  const x = c <= 0 ? 0 : c >= 1 ? 1 : c;
+  return x <= 0.0031308 ? x * 12.92 : 1.055 * Math.pow(x, 1 / 2.4) - 0.055;
 }
 
 // ============================================================================
@@ -45,9 +149,9 @@ export const SCENE_STRUCTS_WGSL = `struct SceneVertex {
   normal: vec3<f32>,
   v: f32,
   matId: u32,
-  pad0: u32,
-  pad1: u32,
-  pad2: u32,
+  colorRG: u32,
+  colorBA: u32,
+  uv1Packed: u32,
 };
 
 struct SceneMaterial {
@@ -55,6 +159,8 @@ struct SceneMaterial {
   emissiveIntensity: vec4<f32>,
   metalIorTransOpacity: vec4<f32>,
   clearcoatFlags: vec4<f32>,
+  texParams: vec4<f32>,
+  uvTransform: vec4<f32>,
 };
 
 struct TlasInstance {
@@ -82,14 +188,19 @@ struct TlasNode {
 
 /**
  * Reusable baseline WGSL 1.0 CWBVH ray-traversal snippet using a 6-entry short-stack + 20-level
- * 3-bit restart trail (zero 32-entry thread-local stack spill!).
+ * 3-bit restart trail (zero 32-entry thread-local stack spill!), with per-vertex colour,
+ * base-colour texture sampling, alpha-cutout rejection (closest-hit & anyHit), and per-instance tint.
  * Expects caller to bind:
  *   - vertices: array<SceneVertex>
  *   - indices: array<u32>
+ *   - materials: array<SceneMaterial>
  *   - blasNodes: array<vec4<u32>> (5 x vec4<u32> = 80 bytes per 8-wide CWBVH node)
  *   - blasTriIndices: array<u32>
  *   - tlasNodes: array<TlasNode>
  *   - tlasInstances: array<TlasInstance>
+ *   - sceneAlbedoTex: texture_2d_array<f32>
+ *   - sceneExtAlbedoTex: texture_2d_array<f32>
+ *   - sceneTexSampler: sampler
  */
 export const CWBVH_TRAVERSE_WGSL = `${SCENE_STRUCTS_WGSL}
 struct CwbvhRayHit {
@@ -102,6 +213,123 @@ struct CwbvhRayHit {
   materialId: u32,
   pad0: u32,
 };
+
+struct CwbvhSurfaceEval {
+  albedo: vec3<f32>,
+  roughness: f32,
+  emissive: vec3<f32>,
+  metallic: f32,
+  alpha: f32,
+  matFlags: u32,
+  uv: vec2<f32>,
+};
+
+fn cwbvh_vertex_color(vx: SceneVertex) -> vec4<f32> {
+  let rg = unpack2x16float(vx.colorRG);
+  let ba = unpack2x16float(vx.colorBA);
+  return vec4<f32>(rg.x, rg.y, ba.x, ba.y);
+}
+
+fn cwbvh_wrap_uv1(val: f32, mode: u32) -> f32 {
+  if (mode == 1u) {
+    return clamp(val, 0.0005, 0.9995);
+  }
+  if (mode == 2u) {
+    return clamp(1.0 - abs(val - 2.0 * floor(val * 0.5) - 1.0), 0.0005, 0.9995);
+  }
+  return val;
+}
+
+fn cwbvh_mat_uv(uvIn: vec2<f32>, matRec: SceneMaterial) -> vec2<f32> {
+  let texFlags = u32(round(max(matRec.texParams.w, 0.0)));
+  var p = uvIn * matRec.uvTransform.zw;
+  let rCos = matRec.texParams.y;
+  let rSin = matRec.texParams.z;
+  p = vec2<f32>(p.x * rCos + p.y * rSin, p.y * rCos - p.x * rSin) + matRec.uvTransform.xy;
+  let uOut = cwbvh_wrap_uv1(p.x, texFlags & 3u);
+  var vOut = cwbvh_wrap_uv1(p.y, (texFlags >> 2u) & 3u);
+  if ((texFlags & 128u) != 0u) {
+    vOut = 1.0 - vOut;
+  }
+  return vec2<f32>(uOut, vOut);
+}
+
+fn cwbvh_sample_albedo(uv0: vec2<f32>, uv1: vec2<f32>, matRec: SceneMaterial) -> vec4<f32> {
+  let layerPlus1 = u32(round(max(matRec.texParams.x, 0.0)));
+  if (layerPlus1 == 0u) {
+    return vec4<f32>(1.0);
+  }
+  let texFlags = u32(round(max(matRec.texParams.w, 0.0)));
+  let rawUv = select(uv0, uv1, (texFlags & 16u) != 0u);
+  let tuv = cwbvh_mat_uv(rawUv, matRec);
+  let lu = layerPlus1 - 1u;
+  if ((texFlags & 32u) != 0u) {
+    let maxL = max(textureNumLayers(sceneExtAlbedoTex), 1u) - 1u;
+    return textureSampleLevel(sceneExtAlbedoTex, sceneTexSampler, tuv, min(lu, maxL), 0.0);
+  }
+  let maxL = max(textureNumLayers(sceneAlbedoTex), 1u) - 1u;
+  return textureSampleLevel(sceneAlbedoTex, sceneTexSampler, tuv, min(lu, maxL), 0.0);
+}
+
+fn cwbvh_sample_emissive_tex(uv0: vec2<f32>, uv1: vec2<f32>, matRec: SceneMaterial) -> vec3<f32> {
+  let layerPlus1 = u32(round(max(matRec.texParams.x, 0.0)));
+  let texFlags = u32(round(max(matRec.texParams.w, 0.0)));
+  if (layerPlus1 == 0u || (texFlags & 64u) == 0u) {
+    return vec3<f32>(1.0);
+  }
+  let rawUv = select(uv0, uv1, (texFlags & 16u) != 0u);
+  let tuv = cwbvh_mat_uv(rawUv, matRec);
+  let lu = layerPlus1;
+  if ((texFlags & 32u) != 0u) {
+    let maxL = max(textureNumLayers(sceneExtAlbedoTex), 1u) - 1u;
+    return textureSampleLevel(sceneExtAlbedoTex, sceneTexSampler, tuv, min(lu, maxL), 0.0).rgb;
+  }
+  let maxL = max(textureNumLayers(sceneAlbedoTex), 1u) - 1u;
+  return textureSampleLevel(sceneAlbedoTex, sceneTexSampler, tuv, min(lu, maxL), 0.0).rgb;
+}
+
+fn cwbvh_instance_tint(inst: TlasInstance) -> vec3<f32> {
+  if ((inst.metaInfo.y & 16u) == 0u) {
+    return vec3<f32>(1.0);
+  }
+  let rg = unpack2x16float(inst.metaInfo.z);
+  let ba = unpack2x16float(inst.metaInfo.w);
+  return max(vec3<f32>(rg.x, rg.y, ba.x), vec3<f32>(0.0));
+}
+
+fn cwbvh_eval_hit_surface(hit: CwbvhRayHit) -> CwbvhSurfaceEval {
+  let i0 = indices[hit.triIndex * 3u];
+  let i1 = indices[hit.triIndex * 3u + 1u];
+  let i2 = indices[hit.triIndex * 3u + 2u];
+  let vx0 = vertices[i0];
+  let vx1 = vertices[i1];
+  let vx2 = vertices[i2];
+  let w0 = 1.0 - hit.u - hit.v;
+  let uv0 = vec2<f32>(vx0.u * w0 + vx1.u * hit.u + vx2.u * hit.v, vx0.v * w0 + vx1.v * hit.u + vx2.v * hit.v);
+  let uv1 = unpack2x16float(vx0.uv1Packed) * w0 + unpack2x16float(vx1.uv1Packed) * hit.u + unpack2x16float(vx2.uv1Packed) * hit.v;
+  let vCol = cwbvh_vertex_color(vx0) * w0 + cwbvh_vertex_color(vx1) * hit.u + cwbvh_vertex_color(vx2) * hit.v;
+
+  let matCount = max(arrayLength(&materials), 1u);
+  let matRec = materials[min(hit.materialId, matCount - 1u)];
+  let matFlags = u32(round(max(matRec.clearcoatFlags.w, 0.0)));
+  let texRgba = cwbvh_sample_albedo(uv0, uv1, matRec);
+
+  let instCount = max(arrayLength(&tlasInstances), 1u);
+  let inst = tlasInstances[min(hit.instanceIndex, instCount - 1u)];
+  let instTint = cwbvh_instance_tint(inst);
+
+  let useBvl = (matFlags & 4u) != 0u;
+  let vColMul = select(max(vCol.rgb, vec3<f32>(0.0)), vec3<f32>(1.0), useBvl);
+  let albedo = max(matRec.baseColorRoughness.rgb * texRgba.rgb * vColMul * instTint, vec3<f32>(0.0));
+  let rough = max(0.04, matRec.baseColorRoughness.w);
+  let metallic = clamp(matRec.metalIorTransOpacity.x, 0.0, 1.0);
+  var emissive = matRec.emissiveIntensity.rgb * matRec.emissiveIntensity.w * cwbvh_sample_emissive_tex(uv0, uv1, matRec);
+  if (useBvl) {
+    emissive = emissive + albedo * (1.0 - metallic) * max(vCol.rgb, vec3<f32>(0.0)) * 0.31830988618;
+  }
+  let alpha = clamp(texRgba.a * matRec.metalIorTransOpacity.w * vCol.a, 0.0, 1.0);
+  return CwbvhSurfaceEval(albedo, rough, emissive, metallic, alpha, matFlags, uv0);
+}
 
 fn cwbvh_safe_inv_dir(d: vec3<f32>) -> vec3<f32> {
   let eps = 1e-20;
@@ -155,10 +383,16 @@ fn cwbvh_trace_blas(
   dir: vec3<f32>,
   tMaxIn: f32,
   rootNode: u32,
+  matId: u32,
   anyHit: bool
 ) -> CwbvhRayHit {
   let invDir = cwbvh_safe_inv_dir(dir);
   let octMask = select(0u, 1u, dir.x < 0.0) | select(0u, 2u, dir.y < 0.0) | select(0u, 4u, dir.z < 0.0);
+  let matCount = max(arrayLength(&materials), 1u);
+  let matRec = materials[min(matId, matCount - 1u)];
+  let matFlags = u32(round(max(matRec.clearcoatFlags.w, 0.0)));
+  let cutThresh = matRec.clearcoatFlags.z;
+  let isCutout = (matFlags & 8u) != 0u && cutThresh > 0.001;
 
   var bestT = tMaxIn;
   var bestTri = 0xffffffffu;
@@ -229,9 +463,12 @@ fn cwbvh_trace_blas(
         let rel = cMeta & 0x1fu;
         for (var ti: u32 = 0u; ti < tc; ti = ti + 1u) {
           let tid = blasTriIndices[triBase + rel + ti];
-          let v0 = vertices[indices[tid * 3u]].pos;
-          let v1 = vertices[indices[tid * 3u + 1u]].pos;
-          let v2 = vertices[indices[tid * 3u + 2u]].pos;
+          let vx0 = vertices[indices[tid * 3u]];
+          let vx1 = vertices[indices[tid * 3u + 1u]];
+          let vx2 = vertices[indices[tid * 3u + 2u]];
+          let v0 = vx0.pos;
+          let v1 = vx1.pos;
+          let v2 = vx2.pos;
           let e1 = v1 - v0;
           let e2 = v2 - v0;
           let h = cross(dir, e2);
@@ -246,12 +483,25 @@ fn cwbvh_trace_blas(
           if (v < 0.0 || u + v > 1.0) { continue; }
           let t = dot(e2, q) * invDet;
           if (t >= 1e-5 && t < bestT) {
+            if (isCutout) {
+              let w0 = 1.0 - u - v;
+              let vAlpha = unpack2x16float(vx0.colorBA).y * w0 + unpack2x16float(vx1.colorBA).y * u + unpack2x16float(vx2.colorBA).y * v;
+              var texA = 1.0;
+              if (matRec.texParams.x >= 0.5) {
+                let uv0 = vec2<f32>(vx0.u * w0 + vx1.u * u + vx2.u * v, vx0.v * w0 + vx1.v * u + vx2.v * v);
+                let uv1 = unpack2x16float(vx0.uv1Packed) * w0 + unpack2x16float(vx1.uv1Packed) * u + unpack2x16float(vx2.uv1Packed) * v;
+                texA = cwbvh_sample_albedo(uv0, uv1, matRec).a;
+              }
+              if (clamp(texA * matRec.metalIorTransOpacity.w * vAlpha, 0.0, 1.0) < cutThresh) {
+                continue;
+              }
+            }
             bestT = t;
             bestTri = tid;
             bestU = u;
             bestV = v;
             if (anyHit) {
-              return CwbvhRayHit(1u, bestT, bestU, bestV, bestTri, 0u, 0u, 0u);
+              return CwbvhRayHit(1u, bestT, bestU, bestV, bestTri, 0u, matId, 0u);
             }
           }
         }
@@ -364,7 +614,7 @@ fn tlas_trace_scene(
           dot(inst.invRow1.xyz, dir),
           dot(inst.invRow2.xyz, dir)
         );
-        let h = cwbvh_trace_blas(lo, ld, best.t, inst.blasOffset, anyHit);
+        let h = cwbvh_trace_blas(lo, ld, best.t, inst.blasOffset, inst.materialId, anyHit);
         if (h.hit != 0u && h.t < best.t) {
           best = CwbvhRayHit(1u, h.t, h.u, h.v, h.triIndex, instIdx, inst.materialId, 0u);
           if (anyHit) {
@@ -910,27 +1160,128 @@ function resolveMeshGeometry(rawMeshOrAsset) {
   const uvs = src.uvs && src.uvs.length >= vCount * 2
     ? (src.uvs instanceof Float32Array ? src.uvs : new Float32Array(src.uvs))
     : null;
-  return { src, usedProxy, positions, normals, uvs, indices, vertexCount: vCount, indexCount: indices.length };
+  const uvs1 = src.uvs1 && src.uvs1.length >= vCount * 2
+    ? (src.uvs1 instanceof Float32Array ? src.uvs1 : new Float32Array(src.uvs1))
+    : null;
+  const colors = src.colors && src.colors.length >= vCount * 3 ? src.colors : null;
+  const attributes = src.attributes && src.attributes.length >= vCount * 4 ? src.attributes : null;
+  const tangents = src.tangents && src.tangents.length >= vCount * 4 ? src.tangents : null;
+  const vertexScalar = src.vertexScalar && src.vertexScalar.length >= vCount ? src.vertexScalar : null;
+  return {
+    src, usedProxy, positions, normals, uvs, uvs1, colors, attributes, tangents, vertexScalar,
+    indices, vertexCount: vCount, indexCount: indices.length,
+  };
 }
 
-function packMaterialForScene(matDesc, outF32, offset) {
-  const m = normalizeMaterial(matDesc ?? {});
-  outF32[offset + 0] = m.color[0];
-  outF32[offset + 1] = m.color[1];
-  outF32[offset + 2] = m.color[2];
-  outF32[offset + 3] = Math.max(0.02, m.roughness);
-  outF32[offset + 4] = m.emissive[0];
-  outF32[offset + 5] = m.emissive[1];
-  outF32[offset + 6] = m.emissive[2];
+function readVertexColorRgba(colors, vCount, v) {
+  if (!colors) return [1, 1, 1, 1];
+  const comp = colors.length >= vCount * 4 ? 4 : 3;
+  const isU8 = colors instanceof Uint8Array || colors instanceof Uint8ClampedArray;
+  const inv = isU8 ? (1 / 255) : 1;
+  const o = v * comp;
+  const r = Number.isFinite(colors[o]) ? Math.max(0, colors[o] * inv) : 1;
+  const g = Number.isFinite(colors[o + 1]) ? Math.max(0, colors[o + 1] * inv) : 1;
+  const b = Number.isFinite(colors[o + 2]) ? Math.max(0, colors[o + 2] * inv) : 1;
+  const a = comp === 4 && Number.isFinite(colors[o + 3]) ? Math.max(0, Math.min(1, colors[o + 3] * inv)) : 1;
+  return [r, g, b, a];
+}
+
+function computeSliceBounds(positions, sliceIndices) {
+  let minX = Infinity, minY = Infinity, minZ = Infinity;
+  let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+  const maxVert = ((positions.length / 3) | 0) - 1;
+  for (let i = 0; i < sliceIndices.length; i++) {
+    const v = sliceIndices[i];
+    if (v > maxVert) continue;
+    const p = v * 3;
+    const x = positions[p], y = positions[p + 1], z = positions[p + 2];
+    if (x < minX) minX = x; if (x > maxX) maxX = x;
+    if (y < minY) minY = y; if (y > maxY) maxY = y;
+    if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
+  }
+  if (!Number.isFinite(minX)) return computeBounds(positions);
+  return {
+    min: [minX, minY, minZ],
+    max: [maxX, maxY, maxZ],
+    center: [(minX + maxX) * 0.5, (minY + maxY) * 0.5, (minZ + maxZ) * 0.5],
+    size: [maxX - minX, maxY - minY, maxZ - minZ],
+    radius: Math.hypot(maxX - minX, maxY - minY, maxZ - minZ) * 0.5,
+  };
+}
+
+function resolveBaseColorUvTransform(m) {
+  const t = m.baseColorTexture;
+  if (t && typeof t === 'object' && (t.uvOffset != null || t.uvScale != null || t.uvRotation != null)) {
+    const off = t.uvOffset ?? [0, 0];
+    const sc = typeof t.uvScale === 'number' ? [t.uvScale, t.uvScale] : (t.uvScale ?? [1, 1]);
+    const rot = Number.isFinite(t.uvRotation) ? t.uvRotation : 0;
+    return {
+      offset: [Number(off[0]) || 0, Number(off[1]) || 0],
+      scale: [Number(sc[0] ?? 1) || 1, Number(sc[1] ?? 1) || 1],
+      cos: Math.cos(rot),
+      sin: Math.sin(rot),
+      texCoord: t.texCoord === 1 ? 1 : 0,
+    };
+  }
+  const rot = Number.isFinite(m.uvRotation) ? m.uvRotation : 0;
+  return {
+    offset: [m.uvOffset?.[0] ?? 0, m.uvOffset?.[1] ?? 0],
+    scale: [m.uvScale?.[0] ?? 1, m.uvScale?.[1] ?? 1],
+    cos: Math.cos(rot),
+    sin: Math.sin(rot),
+    texCoord: t?.texCoord === 1 ? 1 : 0,
+  };
+}
+
+function packMaterialForScene(matEntry, outF32, offset) {
+  const m = matEntry.look;
+  const fieldBaked = Boolean(matEntry.fieldBaked);
+  const color = fieldBaked ? [1, 1, 1] : m.color;
+  const rough = matEntry.roughnessOverride ?? m.roughness;
+  const metallic = matEntry.metallicOverride ?? m.metallic;
+  const emissive = matEntry.emissiveOverride ?? m.emissive;
+  const cutRaw = m.alphaCutoff > 0.001 ? m.alphaCutoff : (m.hashedAlpha ? 0.5 : 0);
+  const isCutout = cutRaw > 0.001;
+  const matFlags = (m.unlit ? SCENE_MAT_FLAG_UNLIT : 0)
+    | (m.doubleSided ? SCENE_MAT_FLAG_DOUBLE_SIDED : 0)
+    | (m.bakedVertexLight ? SCENE_MAT_FLAG_BAKED_VERTEX_LIGHT : 0)
+    | (isCutout ? SCENE_MAT_FLAG_CUTOUT : 0)
+    | (fieldBaked ? SCENE_MAT_FLAG_FIELD_BAKED : 0);
+
+  const uvXf = resolveBaseColorUvTransform(m);
+  const layer = matEntry.albedoLayer;
+  const texFlags = ((m.wrapS ?? 0) & 3)
+    | (((m.wrapT ?? 0) & 3) << 2)
+    | (uvXf.texCoord === 1 ? 16 : 0)
+    | (matEntry.useExt ? 32 : 0)
+    | (matEntry.hasEmissiveTex ? 64 : 0)
+    | (matEntry.flipY ? 128 : 0);
+
+  outF32[offset + 0] = color[0];
+  outF32[offset + 1] = color[1];
+  outF32[offset + 2] = color[2];
+  outF32[offset + 3] = Math.max(0.02, rough);
+  outF32[offset + 4] = emissive[0];
+  outF32[offset + 5] = emissive[1];
+  outF32[offset + 6] = emissive[2];
   outF32[offset + 7] = m.emissiveIntensity;
-  outF32[offset + 8] = m.metallic;
+  outF32[offset + 8] = metallic;
   outF32[offset + 9] = m.ior;
   outF32[offset + 10] = m.transmission;
   outF32[offset + 11] = m.opacity;
   outF32[offset + 12] = m.clearcoat;
   outF32[offset + 13] = Math.max(0.02, m.clearcoatRoughness);
-  outF32[offset + 14] = m.doubleSided ? 1 : 0;
-  outF32[offset + 15] = (m.unlit ? 1 : 0) | (m.doubleSided ? 2 : 0);
+  outF32[offset + 14] = cutRaw;
+  outF32[offset + 15] = matFlags;
+  // Store layer + 1 so zero-initialized buffers safely mean "no texture" (0)
+  outF32[offset + 16] = layer >= 0 ? (layer + 1) : 0;
+  outF32[offset + 17] = uvXf.cos;
+  outF32[offset + 18] = uvXf.sin;
+  outF32[offset + 19] = texFlags;
+  outF32[offset + 20] = uvXf.offset[0];
+  outF32[offset + 21] = uvXf.offset[1];
+  outF32[offset + 22] = uvXf.scale[0];
+  outF32[offset + 23] = uvXf.scale[1];
   return m;
 }
 
@@ -950,8 +1301,14 @@ function writeTlasInstanceWords(inst, f32, u32, wordOff) {
   u32[wordOff + 19] = inst.materialId >>> 0;
   u32[wordOff + 20] = inst.instanceId >>> 0;
   u32[wordOff + 21] = inst.flags >>> 0;
-  u32[wordOff + 22] = inst.blasIndex >>> 0;
-  u32[wordOff + 23] = inst.vertexOffset >>> 0;
+  const tint = inst.tint;
+  if (tint) {
+    u32[wordOff + 22] = packF16x2(tint[0], tint[1]);
+    u32[wordOff + 23] = packF16x2(tint[2], 1.0);
+  } else {
+    u32[wordOff + 22] = F16_ONE_PAIR;
+    u32[wordOff + 23] = F16_ONE_PAIR;
+  }
 }
 
 function expandBits10Cpu(v) {
@@ -1197,18 +1554,121 @@ export function refitTlasCpu(tlas, instances) {
   return tlas;
 }
 
+function wrapUvScalarCpu(val, mode) {
+  if (mode === 1) return Math.max(0.0005, Math.min(0.9995, val));
+  if (mode === 2) {
+    const m = 1.0 - Math.abs(val - 2.0 * Math.floor(val * 0.5) - 1.0);
+    return Math.max(0.0005, Math.min(0.9995, m));
+  }
+  return val;
+}
+
+function wrapTexelCoordCpu(idx, size, mode) {
+  if (mode === 1) return idx < 0 ? 0 : idx >= size ? size - 1 : idx;
+  if (mode === 2) {
+    const period = size * 2;
+    const m = ((idx % period) + period) % period;
+    return m < size ? m : (period - 1 - m);
+  }
+  return ((idx % size) + size) % size;
+}
+
+function samplePackedAlbedoCpu(packedScene, matOff, uv0x, uv0y, uv1x, uv1y) {
+  const { materials, textures } = packedScene;
+  if (!materials || !textures?.length) return [1, 1, 1, 1];
+  const layerPlus1 = Math.round(Math.max(materials[matOff + 16] ?? 0, 0));
+  if (layerPlus1 <= 0) return [1, 1, 1, 1];
+  const layer = layerPlus1 - 1;
+  const tex = textures[layer];
+  if (!tex || !tex.rgba || !(tex.width > 0 && tex.height > 0)) return [1, 1, 1, 1];
+
+  const texFlags = Math.round(Math.max(materials[matOff + 19] ?? 0, 0));
+  const useUv1 = (texFlags & 16) !== 0;
+  const rawU = useUv1 ? uv1x : uv0x;
+  const rawV = useUv1 ? uv1y : uv0y;
+  const su = rawU * (materials[matOff + 22] ?? 1);
+  const sv = rawV * (materials[matOff + 23] ?? 1);
+  const rCos = materials[matOff + 17] ?? 1;
+  const rSin = materials[matOff + 18] ?? 0;
+  const px = su * rCos + sv * rSin + (materials[matOff + 20] ?? 0);
+  const py = sv * rCos - su * rSin + (materials[matOff + 21] ?? 0);
+  const wrapS = texFlags & 3;
+  const wrapT = (texFlags >>> 2) & 3;
+  const tu = wrapUvScalarCpu(px, wrapS);
+  let tv = wrapUvScalarCpu(py, wrapT);
+  if ((texFlags & 128) !== 0) tv = 1.0 - tv;
+
+  const w = tex.width, h = tex.height, rgba = tex.rgba, isSrgb = tex.srgb !== false;
+  const fx = tu * w - 0.5;
+  const fy = tv * h - 0.5;
+  const x0 = Math.floor(fx), y0 = Math.floor(fy);
+  const tx = fx - x0, ty = fy - y0;
+  const ix0 = wrapTexelCoordCpu(x0, w, wrapS);
+  const ix1 = wrapTexelCoordCpu(x0 + 1, w, wrapS);
+  const iy0 = wrapTexelCoordCpu(y0, h, wrapT);
+  const iy1 = wrapTexelCoordCpu(y0 + 1, h, wrapT);
+
+  const readPx = (ix, iy) => {
+    const o = (iy * w + ix) * 4;
+    const r0 = rgba[o] / 255, g0 = rgba[o + 1] / 255, b0 = rgba[o + 2] / 255, a0 = rgba[o + 3] / 255;
+    return isSrgb
+      ? [srgbChToLinear(r0), srgbChToLinear(g0), srgbChToLinear(b0), a0]
+      : [r0, g0, b0, a0];
+  };
+  const c00 = readPx(ix0, iy0), c10 = readPx(ix1, iy0);
+  const c01 = readPx(ix0, iy1), c11 = readPx(ix1, iy1);
+  const w00 = (1 - tx) * (1 - ty), w10 = tx * (1 - ty), w01 = (1 - tx) * ty, w11 = tx * ty;
+  return [
+    c00[0] * w00 + c10[0] * w10 + c01[0] * w01 + c11[0] * w11,
+    c00[1] * w00 + c10[1] * w10 + c01[1] * w01 + c11[1] * w11,
+    c00[2] * w00 + c10[2] * w10 + c01[2] * w01 + c11[2] * w11,
+    c00[3] * w00 + c10[3] * w10 + c01[3] * w01 + c11[3] * w11,
+  ];
+}
+
+function unpackVertexColorCpu(verticesU32, vertWordOff) {
+  const rg = verticesU32[vertWordOff + 9] >>> 0;
+  const ba = verticesU32[vertWordOff + 10] >>> 0;
+  return [
+    f16BitsToF32(rg & 0xffff),
+    f16BitsToF32(rg >>> 16),
+    f16BitsToF32(ba & 0xffff),
+    f16BitsToF32(ba >>> 16),
+  ];
+}
+
+function unpackVertexUv1Cpu(verticesU32, vertWordOff) {
+  const p = verticesU32[vertWordOff + 11] >>> 0;
+  return [f16BitsToF32(p & 0xffff), f16BitsToF32(p >>> 16)];
+}
+
 /**
  * Exact CPU mirror of `cwbvh_trace_blas` (6-entry short-stack + 20-level 3-bit restart trail)
- * operating directly on unified `sceneToBuffers()` arrays for verification of zero stack spill.
+ * operating directly on unified `sceneToBuffers()` arrays for verification of zero stack spill
+ * and alpha-cutout rejection.
  */
-export function traceRayCwbvhShortStackCpu(packedScene, origin, dir, rootNode = 0, tMax = 1e30, anyHit = false) {
-  const { vertices, indices, blasNodes, blasTriIndices } = packedScene;
+export function traceRayCwbvhShortStackCpu(packedScene, origin, dir, rootNode = 0, tMax = 1e30, anyHit = false, materialId = -1) {
+  const { vertices, verticesU32, indices, materials, blasNodes, blasTriIndices } = packedScene;
   const [ox, oy, oz] = origin;
   const [dx, dy, dz] = dir;
   const invDx = Math.abs(dx) > 1e-20 ? 1 / dx : (dx < 0 ? -1e20 : 1e20);
   const invDy = Math.abs(dy) > 1e-20 ? 1 / dy : (dy < 0 ? -1e20 : 1e20);
   const invDz = Math.abs(dz) > 1e-20 ? 1 / dz : (dz < 0 ? -1e20 : 1e20);
   const octMask = (dx < 0 ? 1 : 0) | (dy < 0 ? 2 : 0) | (dz < 0 ? 4 : 0);
+
+  let isCutout = false;
+  let cutThresh = 0;
+  let matOff = -1;
+  let matOpacity = 1;
+  let hasAlbedoTex = false;
+  if (materialId >= 0 && materials && materials.length >= (materialId + 1) * SCENE_MATERIAL_STRIDE_FLOATS) {
+    matOff = materialId * SCENE_MATERIAL_STRIDE_FLOATS;
+    const matFlags = Math.round(Math.max(materials[matOff + 15] ?? 0, 0));
+    cutThresh = materials[matOff + 14] ?? 0;
+    isCutout = (matFlags & SCENE_MAT_FLAG_CUTOUT) !== 0 && cutThresh > 0.001;
+    matOpacity = materials[matOff + 11] ?? 1;
+    hasAlbedoTex = Math.round(Math.max(materials[matOff + 16] ?? 0, 0)) > 0;
+  }
 
   let bestT = tMax, bestTri = -1, bestU = 0, bestV = 0;
   let restarts = 0, nodeVisits = 0, triTests = 0;
@@ -1302,6 +1762,26 @@ export function traceRayCwbvhShortStackCpu(packedScene, origin, dir, rootNode = 
           if (v < 0 || u + v > 1) continue;
           const t = (e2x * qx + e2y * qy + e2z * qz) * invDet;
           if (t >= 1e-5 && t < bestT) {
+            if (isCutout) {
+              const w0 = 1 - u - v;
+              const va0 = f16BitsToF32((verticesU32[i0 + 10] >>> 16) & 0xffff);
+              const va1 = f16BitsToF32((verticesU32[i1 + 10] >>> 16) & 0xffff);
+              const va2 = f16BitsToF32((verticesU32[i2 + 10] >>> 16) & 0xffff);
+              const vAlpha = va0 * w0 + va1 * u + va2 * v;
+              let texA = 1.0;
+              if (hasAlbedoTex) {
+                const uv0x = vertices[i0 + 3] * w0 + vertices[i1 + 3] * u + vertices[i2 + 3] * v;
+                const uv0y = vertices[i0 + 7] * w0 + vertices[i1 + 7] * u + vertices[i2 + 7] * v;
+                const u1a = unpackVertexUv1Cpu(verticesU32, i0);
+                const u1b = unpackVertexUv1Cpu(verticesU32, i1);
+                const u1c = unpackVertexUv1Cpu(verticesU32, i2);
+                const uv1x = u1a[0] * w0 + u1b[0] * u + u1c[0] * v;
+                const uv1y = u1a[1] * w0 + u1b[1] * u + u1c[1] * v;
+                texA = samplePackedAlbedoCpu(packedScene, matOff, uv0x, uv0y, uv1x, uv1y)[3];
+              }
+              const effA = Math.max(0, Math.min(1, texA * matOpacity * vAlpha));
+              if (effA < cutThresh) continue;
+            }
             bestT = t; bestTri = tid; bestU = u; bestV = v;
             if (anyHit) return { hit: true, t: bestT, triIndex: bestTri, u: bestU, v: bestV, restarts, nodeVisits, triTests };
           }
@@ -1375,7 +1855,7 @@ export function traceSceneRayCpu(packedScene, origin, dir, tMax = 1e30, anyHit =
     return { hit: false, t: tMax, triIndex: -1, instanceIndex: -1, materialId: -1, u: 0, v: 0, normal: [0, 1, 0], pos: [0, 0, 0] };
   }
   const { nodesU32, nodesF32 } = tlas;
-  const { instances, vertices, indices } = packedScene;
+  const { instances, vertices, verticesU32, indices, materials } = packedScene;
   const [ox, oy, oz] = origin;
   const [dx, dy, dz] = dir;
   const invDx = Math.abs(dx) > 1e-20 ? 1 / dx : (dx < 0 ? -1e20 : 1e20);
@@ -1411,7 +1891,7 @@ export function traceSceneRayCpu(packedScene, origin, dir, tMax = 1e30, anyHit =
         inv[1] * dx + inv[5] * dy + inv[9] * dz,
         inv[2] * dx + inv[6] * dy + inv[10] * dz,
       ];
-      const h = traceRayCwbvhShortStackCpu(packedScene, lo, ld, inst.blasOffset, bestT, anyHit);
+      const h = traceRayCwbvhShortStackCpu(packedScene, lo, ld, inst.blasOffset, bestT, anyHit, inst.materialId);
       if (h.hit && h.t < bestT) {
         bestT = h.t; bestTri = h.triIndex; bestInst = instIdx; bestMat = inst.materialId; bestU = h.u; bestV = h.v;
         if (anyHit) break;
@@ -1430,7 +1910,7 @@ export function traceSceneRayCpu(packedScene, origin, dir, tMax = 1e30, anyHit =
     return { hit: false, t: tMax, triIndex: -1, instanceIndex: -1, materialId: -1, u: 0, v: 0, normal: [0, 1, 0], pos: [0, 0, 0] };
   }
 
-  // Interpolate world normal & hit position
+  // Interpolate world normal, hit position, UV, vertex colour, texture sample, and instance tint (1:1 with WGSL cwbvh_eval_hit_surface)
   const i0 = indices[bestTri * 3] * SCENE_VERTEX_STRIDE_WORDS;
   const i1 = indices[bestTri * 3 + 1] * SCENE_VERTEX_STRIDE_WORDS;
   const i2 = indices[bestTri * 3 + 2] * SCENE_VERTEX_STRIDE_WORDS;
@@ -1438,7 +1918,8 @@ export function traceSceneRayCpu(packedScene, origin, dir, tMax = 1e30, anyHit =
   const lnx = vertices[i0 + 4] * w0 + vertices[i1 + 4] * bestU + vertices[i2 + 4] * bestV;
   const lny = vertices[i0 + 5] * w0 + vertices[i1 + 5] * bestU + vertices[i2 + 5] * bestV;
   const lnz = vertices[i0 + 6] * w0 + vertices[i1 + 6] * bestU + vertices[i2 + 6] * bestV;
-  const inv = instances[bestInst].invMatrix;
+  const hitInst = instances[bestInst];
+  const inv = hitInst.invMatrix;
   // Normal transform = transpose(inverse(M)) * n
   let wnx = inv[0] * lnx + inv[1] * lny + inv[2] * lnz;
   let wny = inv[4] * lnx + inv[5] * lny + inv[6] * lnz;
@@ -1447,6 +1928,56 @@ export function traceSceneRayCpu(packedScene, origin, dir, tMax = 1e30, anyHit =
   wnx /= nl; wny /= nl; wnz /= nl;
   const hitPos = [ox + dx * bestT, oy + dy * bestT, oz + dz * bestT];
   const frontFace = wnx * dx + wny * dy + wnz * dz < 0;
+
+  const uv0x = vertices[i0 + 3] * w0 + vertices[i1 + 3] * bestU + vertices[i2 + 3] * bestV;
+  const uv0y = vertices[i0 + 7] * w0 + vertices[i1 + 7] * bestU + vertices[i2 + 7] * bestV;
+  const u1a = unpackVertexUv1Cpu(verticesU32, i0);
+  const u1b = unpackVertexUv1Cpu(verticesU32, i1);
+  const u1c = unpackVertexUv1Cpu(verticesU32, i2);
+  const uv1x = u1a[0] * w0 + u1b[0] * bestU + u1c[0] * bestV;
+  const uv1y = u1a[1] * w0 + u1b[1] * bestU + u1c[1] * bestV;
+
+  const vc0 = unpackVertexColorCpu(verticesU32, i0);
+  const vc1 = unpackVertexColorCpu(verticesU32, i1);
+  const vc2 = unpackVertexColorCpu(verticesU32, i2);
+  const vCol = [
+    vc0[0] * w0 + vc1[0] * bestU + vc2[0] * bestV,
+    vc0[1] * w0 + vc1[1] * bestU + vc2[1] * bestV,
+    vc0[2] * w0 + vc1[2] * bestU + vc2[2] * bestV,
+    vc0[3] * w0 + vc1[3] * bestU + vc2[3] * bestV,
+  ];
+
+  const matOff = bestMat * SCENE_MATERIAL_STRIDE_FLOATS;
+  const matFlags = Math.round(Math.max(materials[matOff + 15] ?? 0, 0));
+  const texRgba = samplePackedAlbedoCpu(packedScene, matOff, uv0x, uv0y, uv1x, uv1y);
+  const instTint = (hitInst.flags & SCENE_INST_FLAG_TINT) !== 0 && hitInst.tint
+    ? [Math.max(0, hitInst.tint[0]), Math.max(0, hitInst.tint[1]), Math.max(0, hitInst.tint[2])]
+    : [1, 1, 1];
+  const useBvl = (matFlags & SCENE_MAT_FLAG_BAKED_VERTEX_LIGHT) !== 0;
+  const vcR = useBvl ? 1 : Math.max(0, vCol[0]);
+  const vcG = useBvl ? 1 : Math.max(0, vCol[1]);
+  const vcB = useBvl ? 1 : Math.max(0, vCol[2]);
+  const albedo = [
+    Math.max(0, materials[matOff + 0] * texRgba[0] * vcR * instTint[0]),
+    Math.max(0, materials[matOff + 1] * texRgba[1] * vcG * instTint[1]),
+    Math.max(0, materials[matOff + 2] * texRgba[2] * vcB * instTint[2]),
+  ];
+  const roughness = Math.max(0.04, materials[matOff + 3] ?? 0.55);
+  const metallic = Math.max(0, Math.min(1, materials[matOff + 8] ?? 0));
+  const emScale = materials[matOff + 7] ?? 0;
+  const emissive = [
+    (materials[matOff + 4] ?? 0) * emScale,
+    (materials[matOff + 5] ?? 0) * emScale,
+    (materials[matOff + 6] ?? 0) * emScale,
+  ];
+  if (useBvl) {
+    const k = (1 - metallic) * 0.31830988618;
+    emissive[0] += albedo[0] * Math.max(0, vCol[0]) * k;
+    emissive[1] += albedo[1] * Math.max(0, vCol[1]) * k;
+    emissive[2] += albedo[2] * Math.max(0, vCol[2]) * k;
+  }
+  const alpha = Math.max(0, Math.min(1, texRgba[3] * (materials[matOff + 11] ?? 1) * vCol[3]));
+
   return {
     hit: true,
     t: bestT,
@@ -1455,9 +1986,18 @@ export function traceSceneRayCpu(packedScene, origin, dir, tMax = 1e30, anyHit =
     materialId: bestMat,
     u: bestU,
     v: bestV,
+    uv: [uv0x, uv0y],
     frontFace,
     normal: [wnx, wny, wnz],
     pos: hitPos,
+    albedo,
+    alpha,
+    emissive,
+    roughness,
+    metallic,
+    vertexColor: vCol,
+    texColor: texRgba,
+    instanceTint: instTint,
   };
 }
 
@@ -1465,38 +2005,297 @@ export function traceSceneRayCpu(packedScene, origin, dir, tMax = 1e30, anyHit =
 // Unified Scene-to-Buffers Packer
 // ============================================================================
 
+function fieldGraphNeedsWorldSpace(fg) {
+  if (!fg) return false;
+  const used = fg.usedInputs;
+  if (!used) return true;
+  if (Array.isArray(used)) return used.includes('pos') || used.includes('normal');
+  if (typeof used.has === 'function') return used.has('pos') || used.has('normal');
+  return true;
+}
+
+function bakeFieldGraphVerticesCpu(geom, matLook, worldMatrix, invMatrix, rteOrigin, time = 0) {
+  const fg = matLook?.fieldGraph;
+  const evalFn = fg && (typeof fg.cpu === 'function' ? fg.cpu : typeof fg.evalSurfaceCpu === 'function' ? fg.evalSurfaceCpu : null);
+  if (!evalFn) return null;
+
+  const { positions, normals, uvs, uvs1, colors, attributes, tangents, vertexScalar, vertexCount } = geom;
+  const bakedRgba = new Float32Array(vertexCount * 4);
+  const uniforms = matLook.uniforms ?? null;
+  const ox = rteOrigin ? Number(rteOrigin[0]) || 0 : 0;
+  const oy = rteOrigin ? Number(rteOrigin[1]) || 0 : 0;
+  const oz = rteOrigin ? Number(rteOrigin[2]) || 0 : 0;
+  const wm = worldMatrix;
+  const im = invMatrix;
+
+  let roughSum = 0, roughCount = 0;
+  let metalSum = 0, metalCount = 0;
+  let emR = 0, emG = 0, emB = 0, emCount = 0;
+
+  for (let v = 0; v < vertexCount; v++) {
+    const p3 = v * 3;
+    const lx = positions[p3], ly = positions[p3 + 1], lz = positions[p3 + 2];
+    const lnx = normals[p3], lny = normals[p3 + 1], lnz = normals[p3 + 2];
+    let wx = lx, wy = ly, wz = lz;
+    let wnx = lnx, wny = lny, wnz = lnz;
+    if (wm) {
+      wx = wm[0] * lx + wm[4] * ly + wm[8] * lz + wm[12] + ox;
+      wy = wm[1] * lx + wm[5] * ly + wm[9] * lz + wm[13] + oy;
+      wz = wm[2] * lx + wm[6] * ly + wm[10] * lz + wm[14] + oz;
+    } else {
+      wx += ox; wy += oy; wz += oz;
+    }
+    if (im) {
+      wnx = im[0] * lnx + im[1] * lny + im[2] * lnz;
+      wny = im[4] * lnx + im[5] * lny + im[6] * lnz;
+      wnz = im[8] * lnx + im[9] * lny + im[10] * lnz;
+      const nl = Math.hypot(wnx, wny, wnz) || 1;
+      wnx /= nl; wny /= nl; wnz /= nl;
+    }
+    const uv = uvs ? [uvs[v * 2], uvs[v * 2 + 1]] : [0, 0];
+    const uv1 = uvs1 ? [uvs1[v * 2], uvs1[v * 2 + 1]] : uv;
+    const vCol = readVertexColorRgba(colors, vertexCount, v);
+    const ctx = {
+      pos: [wx, wy, wz],
+      localPos: [lx, ly, lz],
+      normal: [wnx, wny, wnz],
+      uv,
+      uv1,
+      tangent: tangents ? [tangents[v * 4], tangents[v * 4 + 1], tangents[v * 4 + 2], tangents[v * 4 + 3]] : [1, 0, 0, 1],
+      curvature: attributes ? (attributes[v * 4] ?? 0) : 0,
+      cavity: attributes ? (attributes[v * 4 + 1] ?? 1) : 1,
+      thickness: attributes ? (attributes[v * 4 + 3] ?? 1) : 1,
+      vCol,
+      vertexScalar: vertexScalar ? (vertexScalar[v] ?? 0) : 0,
+      time,
+      viewDir: [0, 0, 1],
+      cameraPos: [0, 0, 2],
+      uniforms,
+    };
+
+    let res;
+    try {
+      res = evalFn(ctx);
+    } catch {
+      return null;
+    }
+    const col = Array.isArray(res?.color) && res.color.length >= 3 ? res.color : matLook.color;
+    const op = typeof res?.opacity === 'number' && Number.isFinite(res.opacity)
+      ? Math.max(0, Math.min(1, res.opacity))
+      : 1;
+    const o4 = v * 4;
+    bakedRgba[o4 + 0] = Math.max(0, Number(col[0]) || 0) * vCol[0];
+    bakedRgba[o4 + 1] = Math.max(0, Number(col[1]) || 0) * vCol[1];
+    bakedRgba[o4 + 2] = Math.max(0, Number(col[2]) || 0) * vCol[2];
+    bakedRgba[o4 + 3] = Math.max(0, Math.min(1, op * vCol[3]));
+
+    if (typeof res?.roughness === 'number' && Number.isFinite(res.roughness)) {
+      roughSum += Math.max(0.02, Math.min(1, res.roughness));
+      roughCount++;
+    }
+    if (typeof res?.metallic === 'number' && Number.isFinite(res.metallic)) {
+      metalSum += Math.max(0, Math.min(1, res.metallic));
+      metalCount++;
+    }
+    if (Array.isArray(res?.emissive) && res.emissive.length >= 3) {
+      emR += Math.max(0, Number(res.emissive[0]) || 0);
+      emG += Math.max(0, Number(res.emissive[1]) || 0);
+      emB += Math.max(0, Number(res.emissive[2]) || 0);
+      emCount++;
+    }
+  }
+
+  return {
+    bakedRgba,
+    roughnessOverride: roughCount > 0 ? roughSum / roughCount : null,
+    metallicOverride: metalCount > 0 ? metalSum / metalCount : null,
+    emissiveOverride: emCount > 0 ? [emR / emCount, emG / emCount, emB / emCount] : null,
+  };
+}
+
+function resampleTextureLayerRgba(tex, dstW, dstH) {
+  const { rgba, width: sw, height: sh, srgb } = tex;
+  const needEncodeSrgb = srgb === false;
+  if (sw === dstW && sh === dstH && !needEncodeSrgb) {
+    return rgba instanceof Uint8Array ? rgba : new Uint8Array(rgba.buffer, rgba.byteOffset, rgba.byteLength);
+  }
+  const out = new Uint8Array(dstW * dstH * 4);
+  for (let y = 0; y < dstH; y++) {
+    const sy = Math.min(sh - 1, Math.floor(((y + 0.5) * sh) / dstH));
+    for (let x = 0; x < dstW; x++) {
+      const sx = Math.min(sw - 1, Math.floor(((x + 0.5) * sw) / dstW));
+      const so = (sy * sw + sx) * 4;
+      const dOff = (y * dstW + x) * 4;
+      if (needEncodeSrgb) {
+        out[dOff] = Math.round(linearChToSrgb(rgba[so] / 255) * 255);
+        out[dOff + 1] = Math.round(linearChToSrgb(rgba[so + 1] / 255) * 255);
+        out[dOff + 2] = Math.round(linearChToSrgb(rgba[so + 2] / 255) * 255);
+      } else {
+        out[dOff] = rgba[so];
+        out[dOff + 1] = rgba[so + 1];
+        out[dOff + 2] = rgba[so + 2];
+      }
+      out[dOff + 3] = rgba[so + 3];
+    }
+  }
+  return out;
+}
+
+function buildScatterMatrices(px, py, pz, sc, qx, qy, qz, qw) {
+  const xx = qx * qx, yy = qy * qy, zz = qz * qz;
+  const xy = qx * qy, xz = qx * qz, yz = qy * qz;
+  const wx = qw * qx, wy = qw * qy, wz = qw * qz;
+  const r00 = 1 - 2 * (yy + zz), r01 = 2 * (xy - wz), r02 = 2 * (xz + wy);
+  const r10 = 2 * (xy + wz), r11 = 1 - 2 * (xx + zz), r12 = 2 * (yz - wx);
+  const r20 = 2 * (xz - wy), r21 = 2 * (yz + wx), r22 = 1 - 2 * (xx + yy);
+
+  const worldMatrix = new Float32Array([
+    r00 * sc, r10 * sc, r20 * sc, 0,
+    r01 * sc, r11 * sc, r21 * sc, 0,
+    r02 * sc, r12 * sc, r22 * sc, 0,
+    px, py, pz, 1,
+  ]);
+  const invS = 1 / sc;
+  const invMatrix = new Float32Array([
+    r00 * invS, r01 * invS, r02 * invS, 0,
+    r10 * invS, r11 * invS, r12 * invS, 0,
+    r20 * invS, r21 * invS, r22 * invS, 0,
+    -(r00 * px + r10 * py + r20 * pz) * invS,
+    -(r01 * px + r11 * py + r21 * pz) * invS,
+    -(r02 * px + r12 * py + r22 * pz) * invS,
+    1,
+  ]);
+  return { worldMatrix, invMatrix };
+}
+
+function decodeScatterTintWord7(w7) {
+  if ((w7 & 0x80000000) !== 0) {
+    return [
+      srgbChToLinear(((w7 >>> 26) & 31) / 31),
+      srgbChToLinear(((w7 >>> 21) & 31) / 31),
+      srgbChToLinear(((w7 >>> 16) & 31) / 31),
+    ];
+  }
+  const sd = Math.max((w7 & 65535) / 65535, 0.01);
+  return [
+    0.86 + 0.26 * sd,
+    0.92 + 0.14 * sd,
+    0.84 + 0.10 * sd,
+  ];
+}
+
 /**
  * Pack a Gelatin scene into flat unified GPU-ready vertex, index, material, 8-wide CWBVH BLAS,
  * and per-instance TLAS descriptor buffers. Automatically uses `asset.getBlasProxy?.()` for
- * meshlet assets and `buildCwbvhWasm` (with pure-JS fallback when WASM is not loaded).
+ * meshlet assets, preserves vertex colours, base-colour textures, alpha cutouts, multi-material
+ * groups, scattered layers (as shared BLAS instances with RGB555/seed tints), and `defineMaterial()`
+ * procedural colours, and builds CWBVHs via `buildCwbvhWasm` (with pure-JS fallback).
  */
 export function sceneToBuffers(scene, opts = {}) {
   const objects = Array.isArray(scene) ? scene : (scene?.objects ?? []);
   const sceneMaterials = Array.isArray(scene?.materials) ? scene.materials : [];
+  const scatterLayers = Array.isArray(scene?.scatterLayers) ? scene.scatterLayers : [];
   const includeHidden = opts.includeHidden === true;
+  const includeScatter = opts.includeScatter !== false;
+  const maxScatterInstances = Math.max(1, (opts.maxScatterInstances ?? DEFAULT_MAX_SCATTER_INSTANCES) | 0);
   const bins = opts.bins ?? 16;
   const forceJs = opts.forceJs === true;
+  const materialImages = opts.materialImages ?? null;
+  const normalizedMaterials = opts.normalizedMaterials ?? null;
+  const customLayerMap = opts.customLayerMap ?? null;
+  const rteOrigin = opts.rteOrigin ?? null;
+  const fieldTime = Number.isFinite(opts.time) ? opts.time : 0;
+  const toLook = (desc) => (desc && normalizedMaterials?.has(desc) ? desc : normalizeMaterial(desc ?? {}));
 
-  const matMap = new Map();
-  const matDescs = [];
-  const resolveMatId = (obj) => {
-    let desc = null;
-    if (obj?.material && typeof obj.material === 'object') desc = obj.material;
-    else if (typeof obj?.materialIndex === 'number' && sceneMaterials[obj.materialIndex]) desc = sceneMaterials[obj.materialIndex];
-    else if (typeof obj?.material === 'string') desc = sceneMaterials.find((m) => m?.id === obj.material || m?.name === obj.material) ?? null;
-    else if (sceneMaterials[0]) desc = sceneMaterials[0];
-    const key = desc ?? '__default_material__';
-    let id = matMap.get(key);
-    if (id === undefined) {
-      id = matDescs.length;
-      matMap.set(key, id);
-      matDescs.push(desc ?? {});
+  // Standalone CPU-readable baseColor textures deduplicated by source key (used when MaterialTextures isn't supplied)
+  const standaloneTexByKey = new Map();
+  const standaloneTextures = [];
+  const registerStandaloneTexture = (ref) => {
+    if (ref == null) return null;
+    const src = resolveExternalTexSource(ref, scene, () => {});
+    if (!src || !src.rgba || !(src.width > 0 && src.height > 0)) return null;
+    let entry = standaloneTexByKey.get(src.key);
+    if (!entry) {
+      entry = {
+        layer: standaloneTextures.length,
+        key: src.key,
+        width: src.width,
+        height: src.height,
+        rgba: src.rgba,
+        srgb: src.srgb !== false,
+        flipY: Boolean(src.flipY),
+      };
+      standaloneTexByKey.set(src.key, entry);
+      standaloneTextures.push(entry);
     }
-    return id;
+    return entry;
   };
 
-  // Deduplicate unique meshes / meshlet assets and build per-mesh 8-wide CWBVH BLAS
-  const blasBySource = new Map();
+  const resolveMatDesc = (matRef, matIndex) => {
+    if (Array.isArray(matRef)) return resolveMatDesc(matRef[0], matIndex);
+    if (matRef && typeof matRef === 'object') return matRef;
+    if (typeof matIndex === 'number' && sceneMaterials[matIndex]) return sceneMaterials[matIndex];
+    if (typeof matRef === 'string') return sceneMaterials.find((m) => m?.id === matRef || m?.name === matRef) ?? null;
+    if (sceneMaterials[0]) return sceneMaterials[0];
+    return null;
+  };
+
+  const matCache = new Map();
+  const matEntries = [];
+  const registerMaterial = (desc, fieldBakedMeta = null) => {
+    const baseDesc = desc ?? {};
+    const images = materialImages?.get(baseDesc) ?? null;
+    const key = fieldBakedMeta ? Symbol('field_mat') : (desc ?? '__default_material__');
+    let entry = matCache.get(key);
+    if (!entry) {
+      const look = toLook(baseDesc);
+      let albedoLayer = -1;
+      let useExt = false;
+      let hasEmissiveTex = false;
+      let flipY = false;
+
+      if (images && images.layer >= 0) {
+        albedoLayer = images.layer;
+        useExt = (images.flags & 16) !== 0;
+        hasEmissiveTex = (images.flags & 2) !== 0;
+      } else if (look.baseColorTexture != null) {
+        const st = registerStandaloneTexture(look.baseColorTexture);
+        if (st) {
+          albedoLayer = st.layer;
+          flipY = st.flipY;
+        }
+      } else if (look.texture != null && (materialImages || customLayerMap)) {
+        const builtinLayer = resolveTextureLayer(look.texture, customLayerMap);
+        if (builtinLayer >= 0) albedoLayer = builtinLayer;
+      }
+
+      entry = {
+        id: matEntries.length,
+        desc: baseDesc,
+        look,
+        albedoLayer,
+        useExt,
+        hasEmissiveTex,
+        flipY,
+        fieldBaked: Boolean(fieldBakedMeta),
+        roughnessOverride: fieldBakedMeta?.roughnessOverride ?? null,
+        metallicOverride: fieldBakedMeta?.metallicOverride ?? null,
+        emissiveOverride: fieldBakedMeta?.emissiveOverride ?? null,
+      };
+      matCache.set(key, entry);
+      matEntries.push(entry);
+    }
+    return entry;
+  };
+
+  // Vertex slices (shared across groups & instances unless a material bakes per-vertex fieldGraph colours)
+  const geomBySource = new Map();
+  const baseVertexSliceBySource = new Map();
+  const fieldVertexSliceByMesh = new Map();
+  const vertexSlices = [];
+  const blasByKey = new Map();
+  const subBlasByMesh = new Map();
+  const fieldBlasByMesh = new Map();
   const blasList = [];
   const rawInstances = [];
   let totalVerts = 0;
@@ -1504,108 +2303,381 @@ export function sceneToBuffers(scene, opts = {}) {
   let totalBlasNodes = 0;
   let totalBlasTris = 0;
 
+  const getGeom = (rawMesh) => {
+    let g = geomBySource.get(rawMesh);
+    if (g === undefined) {
+      g = resolveMeshGeometry(rawMesh);
+      geomBySource.set(rawMesh, g);
+    }
+    return g;
+  };
+
+  const allocVertexSlice = (rawMesh, geom, defaultMatId, bakedRgba = null, shareKey = null) => {
+    if (shareKey && baseVertexSliceBySource.has(shareKey)) {
+      return baseVertexSliceBySource.get(shareKey);
+    }
+    const slice = {
+      vertexOffset: totalVerts,
+      vertexCount: geom.vertexCount,
+      geom,
+      defaultMatId,
+      bakedRgba,
+    };
+    vertexSlices.push(slice);
+    totalVerts += geom.vertexCount;
+    if (shareKey) baseVertexSliceBySource.set(shareKey, slice);
+    return slice;
+  };
+
+  const getOrBuildBlas = (rawMesh, geom, sliceStart, sliceCount, vertexSlice, defaultMatId, cacheKey) => {
+    if (cacheKey && blasByKey.has(cacheKey)) {
+      return blasByKey.get(cacheKey);
+    }
+    const isFull = sliceStart === 0 && (sliceCount < 0 || sliceCount >= geom.indexCount);
+    const sliceIndices = isFull
+      ? geom.indices
+      : geom.indices.subarray(sliceStart, Math.min(geom.indexCount, sliceStart + sliceCount));
+    if (sliceIndices.length < 3) return null;
+    const cwbvh = buildCwbvhWasm({ positions: geom.positions, indices: sliceIndices }, { bins, forceJs });
+    const localBounds = isFull ? computeBounds(geom.positions) : computeSliceBounds(geom.positions, sliceIndices);
+    const blasEntry = {
+      blasIndex: blasList.length,
+      mesh: rawMesh,
+      usedProxy: geom.usedProxy,
+      geom,
+      sliceIndices,
+      cwbvh,
+      backend: cwbvh.backend,
+      vertexOffset: vertexSlice.vertexOffset,
+      vertexCount: geom.vertexCount,
+      indexOffset: totalIndices,
+      firstTriangle: (totalIndices / 3) | 0,
+      indexCount: sliceIndices.length,
+      triCount: (sliceIndices.length / 3) | 0,
+      blasNodeOffset: totalBlasNodes,
+      blasNodeCount: cwbvh.nodeCount,
+      blasTriOffset: totalBlasTris,
+      blasTriCount: cwbvh.triIndices.length,
+      defaultMatId,
+      localBounds,
+    };
+    if (cacheKey) blasByKey.set(cacheKey, blasEntry);
+    blasList.push(blasEntry);
+    totalIndices += sliceIndices.length;
+    totalBlasNodes += cwbvh.nodeCount;
+    totalBlasTris += cwbvh.triIndices.length;
+    return blasEntry;
+  };
+
+  // --- 1. Regular scene objects (including multi-material groups & defineMaterial() procedural graphs) ---
   for (let i = 0; i < objects.length; i++) {
     const obj = objects[i];
     if (!obj) continue;
     if (!includeHidden && obj.visible === false) continue;
     const rawMesh = obj.mesh ?? obj.asset ?? null;
     if (!rawMesh) continue;
-
-    const matId = resolveMatId(obj);
-    let blasEntry = blasBySource.get(rawMesh);
-    if (!blasEntry) {
-      const geom = resolveMeshGeometry(rawMesh);
-      if (!geom) continue;
-      const cwbvh = buildCwbvhWasm({ positions: geom.positions, indices: geom.indices }, { bins, forceJs });
-      const localBounds = computeBounds(geom.positions);
-      blasEntry = {
-        blasIndex: blasList.length,
-        mesh: rawMesh,
-        usedProxy: geom.usedProxy,
-        geom,
-        cwbvh,
-        backend: cwbvh.backend,
-        vertexOffset: totalVerts,
-        vertexCount: geom.vertexCount,
-        indexOffset: totalIndices,
-        firstTriangle: (totalIndices / 3) | 0,
-        indexCount: geom.indexCount,
-        triCount: (geom.indexCount / 3) | 0,
-        blasNodeOffset: totalBlasNodes,
-        blasNodeCount: cwbvh.nodeCount,
-        blasTriOffset: totalBlasTris,
-        blasTriCount: cwbvh.triIndices.length,
-        defaultMatId: matId,
-        localBounds,
-      };
-      blasBySource.set(rawMesh, blasEntry);
-      blasList.push(blasEntry);
-      totalVerts += geom.vertexCount;
-      totalIndices += geom.indexCount;
-      totalBlasNodes += cwbvh.nodeCount;
-      totalBlasTris += cwbvh.triIndices.length;
-    }
+    const geom = getGeom(rawMesh);
+    if (!geom) continue;
 
     let worldMatrix;
     try {
       worldMatrix = entryTransform(obj, `sceneToBuffers("${obj.id ?? i}")`).matrix;
     } catch {
-      // Fallback to identity matrix for plain non-standard objects missing valid transform fields.
       worldMatrix = mat4.identity();
     }
     const invMatrix = mat4.invert(worldMatrix);
-    const wb = transformBounds(blasEntry.localBounds, worldMatrix);
-    const flags = (obj.visible !== false ? 1 : 0) | (obj.castShadow !== false ? 2 : 0) | (obj.receiveShadow !== false ? 4 : 0);
+    const baseFlags = (obj.visible !== false ? SCENE_INST_FLAG_VISIBLE : 0)
+      | (obj.castShadow !== false ? SCENE_INST_FLAG_CAST_SHADOW : 0)
+      | (obj.receiveShadow !== false ? SCENE_INST_FLAG_RECEIVE_SHADOW : 0);
 
-    rawInstances.push({
-      instanceId: rawInstances.length,
-      objectId: obj.id ?? `inst_${rawInstances.length}`,
-      blasIndex: blasEntry.blasIndex,
-      blasOffset: blasEntry.blasNodeOffset,
-      blasTriOffset: blasEntry.blasTriOffset,
-      vertexOffset: blasEntry.vertexOffset,
-      materialId: matId,
-      flags,
-      worldMin: wb.min,
-      worldMax: wb.max,
-      worldMatrix,
-      invMatrix,
-    });
+    // Resolve multi-material groups (matching LiveScene.insert() rules 1:1)
+    const subItems = [];
+    if (obj.sliceStart != null && obj.sliceCount > 0) {
+      subItems.push({
+        sliceStart: obj.sliceStart | 0,
+        sliceCount: obj.sliceCount | 0,
+        matDesc: resolveMatDesc(obj.material, obj.materialIndex),
+        idSuffix: '',
+      });
+    } else {
+      const rawGroups = obj.groups?.length
+        ? obj.groups
+        : (rawMesh?.groups?.length && (Array.isArray(obj.material) || rawMesh.groups.some((g) => g?.material != null || g?.materialIndex != null || g?.id != null || g?.pickId != null))
+          ? rawMesh.groups
+          : null);
+      if (rawGroups) {
+        const baseMatDesc = resolveMatDesc(obj.material, obj.materialIndex);
+        for (let k = 0; k < rawGroups.length; k++) {
+          const g = rawGroups[k];
+          const start = (g?.firstIndex ?? g?.start ?? 0) | 0;
+          const cnt = (g?.count ?? 0) | 0;
+          if (cnt <= 0 || start >= geom.indexCount) continue;
+          let gMatDesc = baseMatDesc;
+          if (g.material != null) gMatDesc = resolveMatDesc(g.material, null);
+          else if (Array.isArray(obj.material)) gMatDesc = resolveMatDesc(obj.material[g.materialIndex ?? 0], null);
+          else if (g.materialIndex != null) gMatDesc = resolveMatDesc(null, g.materialIndex);
+          subItems.push({ sliceStart: start, sliceCount: cnt, matDesc: gMatDesc, idSuffix: `:g${k}` });
+        }
+      }
+      if (subItems.length === 0) {
+        subItems.push({
+          sliceStart: 0,
+          sliceCount: -1,
+          matDesc: resolveMatDesc(obj.material, obj.materialIndex),
+          idSuffix: '',
+        });
+      }
+    }
+
+    for (let si = 0; si < subItems.length; si++) {
+      const sub = subItems[si];
+      const isFull = sub.sliceStart === 0 && (sub.sliceCount < 0 || sub.sliceCount >= geom.indexCount);
+      const rawMat = sub.matDesc ?? {};
+      const fg = rawMat?.fieldGraph ?? null;
+      const hasFieldCpu = Boolean(fg && (typeof fg.cpu === 'function' || typeof fg.evalSurfaceCpu === 'function'));
+
+      let matEntry;
+      let vSlice;
+      let blasEntry;
+
+      if (hasFieldCpu) {
+        const look = toLook(rawMat);
+        const worldDep = fieldGraphNeedsWorldSpace(fg);
+        const uSig = look.uniforms ? JSON.stringify(look.uniforms) : '';
+        const fgKey = `${fg.hash ?? ''}:${uSig}`;
+        const baked = bakeFieldGraphVerticesCpu(
+          geom,
+          look,
+          worldDep ? worldMatrix : null,
+          worldDep ? invMatrix : null,
+          worldDep ? rteOrigin : null,
+          fieldTime,
+        );
+        if (baked) {
+          matEntry = registerMaterial(rawMat, baked);
+          if (!worldDep) {
+            let mMap = fieldVertexSliceByMesh.get(rawMesh);
+            if (!mMap) { mMap = new Map(); fieldVertexSliceByMesh.set(rawMesh, mMap); }
+            vSlice = mMap.get(fgKey) ?? null;
+            if (!vSlice) {
+              vSlice = allocVertexSlice(rawMesh, geom, matEntry.id, baked.bakedRgba, null);
+              mMap.set(fgKey, vSlice);
+            }
+            let bMap = fieldBlasByMesh.get(rawMesh);
+            if (!bMap) { bMap = new Map(); fieldBlasByMesh.set(rawMesh, bMap); }
+            const bKey = `${fgKey}:${sub.sliceStart}:${sub.sliceCount}`;
+            blasEntry = bMap.get(bKey) ?? null;
+            if (!blasEntry) {
+              blasEntry = getOrBuildBlas(rawMesh, geom, sub.sliceStart, sub.sliceCount, vSlice, matEntry.id, null);
+              if (blasEntry) bMap.set(bKey, blasEntry);
+            }
+          } else {
+            vSlice = allocVertexSlice(rawMesh, geom, matEntry.id, baked.bakedRgba, null);
+            blasEntry = getOrBuildBlas(rawMesh, geom, sub.sliceStart, sub.sliceCount, vSlice, matEntry.id, null);
+          }
+        }
+      }
+
+      if (!blasEntry) {
+        matEntry = registerMaterial(rawMat, null);
+        vSlice = allocVertexSlice(rawMesh, geom, matEntry.id, null, rawMesh);
+        if (!isFull) {
+          let subMap = subBlasByMesh.get(rawMesh);
+          if (!subMap) { subMap = new Map(); subBlasByMesh.set(rawMesh, subMap); }
+          const sKey = `${sub.sliceStart}:${sub.sliceCount}`;
+          blasEntry = subMap.get(sKey) ?? null;
+          if (!blasEntry) {
+            blasEntry = getOrBuildBlas(rawMesh, geom, sub.sliceStart, sub.sliceCount, vSlice, matEntry.id, null);
+            if (blasEntry) subMap.set(sKey, blasEntry);
+          }
+        } else {
+          blasEntry = getOrBuildBlas(rawMesh, geom, 0, -1, vSlice, matEntry.id, rawMesh);
+        }
+      }
+      if (!blasEntry) continue;
+
+      const wb = transformBounds(blasEntry.localBounds, worldMatrix);
+      rawInstances.push({
+        instanceId: rawInstances.length,
+        objectId: `${obj.id ?? `inst_${rawInstances.length}`}${sub.idSuffix}`,
+        blasIndex: blasEntry.blasIndex,
+        blasOffset: blasEntry.blasNodeOffset,
+        blasTriOffset: blasEntry.blasTriOffset,
+        vertexOffset: blasEntry.vertexOffset,
+        materialId: matEntry.id,
+        flags: baseFlags,
+        tint: null,
+        worldMin: wb.min,
+        worldMax: wb.max,
+        worldMatrix: new Float32Array(worldMatrix),
+        invMatrix: new Float32Array(invMatrix),
+      });
+    }
+  }
+
+  // --- 2. Scattered layers as shared instanced BLAS shapes (respecting pos, quat, scale & RGB555/seed tint) ---
+  if (includeScatter && scatterLayers.length > 0) {
+    let totalScatterRecords = 0;
+    const validLayers = [];
+    for (let li = 0; li < scatterLayers.length; li++) {
+      const ly = scatterLayers[li];
+      if (!ly || (!includeHidden && ly.visible === false)) continue;
+      const rawRecs = ly.records;
+      const count = Math.floor((rawRecs?.byteLength ?? 0) / COMPACT_SCATTER_BYTES);
+      if (!ly.mesh || count <= 0) continue;
+      const geom = getGeom(ly.mesh);
+      if (!geom) continue;
+      validLayers.push({ ly, rawRecs, count, geom });
+      totalScatterRecords += count;
+    }
+
+    const stride = totalScatterRecords > maxScatterInstances
+      ? Math.ceil(totalScatterRecords / maxScatterInstances)
+      : 1;
+    const rteX = rteOrigin ? Number(rteOrigin[0]) || 0 : 0;
+    const rteY = rteOrigin ? Number(rteOrigin[1]) || 0 : 0;
+    const rteZ = rteOrigin ? Number(rteOrigin[2]) || 0 : 0;
+
+    for (let li = 0; li < validLayers.length; li++) {
+      const { ly, rawRecs, count, geom } = validLayers[li];
+      const rawMesh = ly.mesh;
+      const defaultMatDesc = ly._namedMaterials?.get(0) ?? resolveMatDesc(ly.material, ly.materialIndex);
+      const fg = defaultMatDesc?.fieldGraph ?? null;
+      const hasFieldCpu = Boolean(fg && (typeof fg.cpu === 'function' || typeof fg.evalSurfaceCpu === 'function'));
+
+      let defaultMatEntry;
+      let blasEntry = null;
+      if (hasFieldCpu) {
+        const look = toLook(defaultMatDesc);
+        const baked = bakeFieldGraphVerticesCpu(geom, look, null, null, null, fieldTime);
+        if (baked) {
+          defaultMatEntry = registerMaterial(defaultMatDesc, baked);
+          const vSlice = allocVertexSlice(rawMesh, geom, defaultMatEntry.id, baked.bakedRgba, null);
+          blasEntry = getOrBuildBlas(rawMesh, geom, 0, -1, vSlice, defaultMatEntry.id, null);
+        }
+      }
+      if (!blasEntry) {
+        defaultMatEntry = registerMaterial(defaultMatDesc, null);
+        const vSlice = allocVertexSlice(rawMesh, geom, defaultMatEntry.id, null, rawMesh);
+        blasEntry = getOrBuildBlas(rawMesh, geom, 0, -1, vSlice, defaultMatEntry.id, rawMesh);
+      }
+      if (!blasEntry) continue;
+
+      const buf = ArrayBuffer.isView(rawRecs) ? rawRecs.buffer : rawRecs;
+      const byteOff = ArrayBuffer.isView(rawRecs) ? rawRecs.byteOffset : 0;
+      const dv = new DataView(buf, byteOff, count * COMPACT_SCATTER_BYTES);
+      const layerFlags = SCENE_INST_FLAG_VISIBLE
+        | (ly.castShadow !== false ? SCENE_INST_FLAG_CAST_SHADOW : 0)
+        | SCENE_INST_FLAG_RECEIVE_SHADOW
+        | SCENE_INST_FLAG_SCATTER
+        | SCENE_INST_FLAG_TINT;
+      const layerId = String(ly.id ?? ly.name ?? `scatter_${li}`);
+
+      for (let k = 0; k < count; k += stride) {
+        const at = k * COMPACT_SCATTER_BYTES;
+        const px = dv.getFloat32(at + 0, true) - rteX;
+        const py = dv.getFloat32(at + 4, true) - rteY;
+        const pz = dv.getFloat32(at + 8, true) - rteZ;
+        const sc = dv.getFloat32(at + 12, true);
+        if (!Number.isFinite(px + py + pz + sc) || Math.abs(sc) <= 1e-5) continue;
+
+        let qx = dv.getInt16(at + 16, true) / 32767;
+        let qy = dv.getInt16(at + 18, true) / 32767;
+        let qz = dv.getInt16(at + 20, true) / 32767;
+        let qw = dv.getInt16(at + 22, true) / 32767;
+        const qLen = Math.hypot(qx, qy, qz, qw);
+        if (qLen > 1e-8) {
+          qx /= qLen; qy /= qLen; qz /= qLen; qw /= qLen;
+        } else {
+          qx = 0; qy = 0; qz = 0; qw = 1;
+        }
+
+        const w6 = dv.getUint32(at + 24, true);
+        const w7 = dv.getUint32(at + 28, true);
+        const recMatIdx = w6 >>> 16;
+        let matId = defaultMatEntry.id;
+        if (recMatIdx > 0) {
+          const namedDesc = ly._namedMaterials?.get(recMatIdx) ?? sceneMaterials[recMatIdx] ?? null;
+          if (namedDesc) matId = registerMaterial(namedDesc, null).id;
+        }
+
+        const tint = decodeScatterTintWord7(w7);
+        const { worldMatrix, invMatrix } = buildScatterMatrices(px, py, pz, sc, qx, qy, qz, qw);
+        const wb = transformBounds(blasEntry.localBounds, worldMatrix);
+
+        rawInstances.push({
+          instanceId: rawInstances.length,
+          objectId: `${layerId}#${k}`,
+          isScatter: true,
+          blasIndex: blasEntry.blasIndex,
+          blasOffset: blasEntry.blasNodeOffset,
+          blasTriOffset: blasEntry.blasTriOffset,
+          vertexOffset: blasEntry.vertexOffset,
+          materialId: matId,
+          flags: layerFlags,
+          tint,
+          worldMin: wb.min,
+          worldMax: wb.max,
+          worldMatrix,
+          invMatrix,
+        });
+      }
+    }
   }
 
   // Ensure at least 1 default material
-  if (matDescs.length === 0) matDescs.push({});
-  const materials = new Float32Array(matDescs.length * SCENE_MATERIAL_STRIDE_FLOATS);
-  const materialList = new Array(matDescs.length);
-  for (let i = 0; i < matDescs.length; i++) {
-    materialList[i] = packMaterialForScene(matDescs[i], materials, i * SCENE_MATERIAL_STRIDE_FLOATS);
+  if (matEntries.length === 0) registerMaterial({}, null);
+  const materials = new Float32Array(matEntries.length * SCENE_MATERIAL_STRIDE_FLOATS);
+  const materialList = new Array(matEntries.length);
+  for (let i = 0; i < matEntries.length; i++) {
+    materialList[i] = packMaterialForScene(matEntries[i], materials, i * SCENE_MATERIAL_STRIDE_FLOATS);
   }
 
-  // Pack unified vertex, index, and rebased CWBVH BLAS buffers
+  // Pack unified vertex buffer (with per-vertex RGBA colour + uv1)
   const vertices = new Float32Array(Math.max(1, totalVerts) * SCENE_VERTEX_STRIDE_WORDS);
   const verticesU32 = new Uint32Array(vertices.buffer);
   const indices = new Uint32Array(Math.max(3, totalIndices));
   const blasNodes = new Uint32Array(Math.max(1, totalBlasNodes) * CWBVH_NODE_WORDS);
   const blasTriIndices = new Uint32Array(Math.max(1, totalBlasTris));
 
-  for (const b of blasList) {
-    const { positions, normals, uvs, indices: locIdx, vertexCount, indexCount } = b.geom;
+  for (const vs of vertexSlices) {
+    const { positions, normals, uvs, uvs1, colors, vertexCount } = vs.geom;
+    const baked = vs.bakedRgba;
     for (let v = 0; v < vertexCount; v++) {
-      const dst = (b.vertexOffset + v) * SCENE_VERTEX_STRIDE_WORDS;
+      const dst = (vs.vertexOffset + v) * SCENE_VERTEX_STRIDE_WORDS;
       const p3 = v * 3;
+      const u0 = uvs ? uvs[v * 2] : 0;
+      const v0 = uvs ? uvs[v * 2 + 1] : 0;
       vertices[dst] = positions[p3];
       vertices[dst + 1] = positions[p3 + 1];
       vertices[dst + 2] = positions[p3 + 2];
-      vertices[dst + 3] = uvs ? uvs[v * 2] : 0;
+      vertices[dst + 3] = u0;
       vertices[dst + 4] = normals[p3];
       vertices[dst + 5] = normals[p3 + 1];
       vertices[dst + 6] = normals[p3 + 2];
-      vertices[dst + 7] = uvs ? uvs[v * 2 + 1] : 0;
-      verticesU32[dst + 8] = b.defaultMatId >>> 0;
-      verticesU32[dst + 9] = 0;
-      verticesU32[dst + 10] = 0;
-      verticesU32[dst + 11] = 0;
+      vertices[dst + 7] = v0;
+      verticesU32[dst + 8] = vs.defaultMatId >>> 0;
+      if (baked) {
+        const o4 = v * 4;
+        verticesU32[dst + 9] = packF16x2(baked[o4], baked[o4 + 1]);
+        verticesU32[dst + 10] = packF16x2(baked[o4 + 2], baked[o4 + 3]);
+      } else if (colors) {
+        const vc = readVertexColorRgba(colors, vertexCount, v);
+        verticesU32[dst + 9] = packF16x2(vc[0], vc[1]);
+        verticesU32[dst + 10] = packF16x2(vc[2], vc[3]);
+      } else {
+        verticesU32[dst + 9] = F16_ONE_PAIR;
+        verticesU32[dst + 10] = F16_ONE_PAIR;
+      }
+      const u1 = uvs1 ? uvs1[v * 2] : u0;
+      const v1 = uvs1 ? uvs1[v * 2 + 1] : v0;
+      verticesU32[dst + 11] = packF16x2(u1, v1);
     }
+  }
+
+  // Pack unified index and rebased CWBVH BLAS buffers
+  for (const b of blasList) {
+    const { sliceIndices: locIdx, indexCount } = b;
     for (let k = 0; k < indexCount; k++) {
       indices[b.indexOffset + k] = (locIdx[k] + b.vertexOffset) >>> 0;
     }
@@ -1651,9 +2723,10 @@ export function sceneToBuffers(scene, opts = {}) {
     indices,
     materials,
     materialList,
+    textures: standaloneTextures,
     blasNodes,
     blasTriIndices,
-    blasList: blasList.map(({ geom, ...rest }) => rest),
+    blasList: blasList.map(({ geom, sliceIndices, ...rest }) => rest),
     instances: rawInstances,
     instancesU32,
     instancesF32,
@@ -1661,7 +2734,7 @@ export function sceneToBuffers(scene, opts = {}) {
     vertexCount: totalVerts,
     indexCount: totalIndices,
     triangleCount: (totalIndices / 3) | 0,
-    materialCount: matDescs.length,
+    materialCount: matEntries.length,
     blasNodeCount: totalBlasNodes,
     instanceCount: rawInstances.length,
     boundsMin: sceneMin,
@@ -1677,6 +2750,43 @@ export function sceneToBuffers(scene, opts = {}) {
         return buf;
       };
       const tlasSrc = this.tlas?.nodesU32?.length ? this.tlas.nodesU32 : new Uint32Array(TLAS_NODE_STRIDE_WORDS);
+      let albedoTexture = null;
+      let albedoView = null;
+      let texSampler = null;
+      if (this.textures.length > 0 && typeof device.createTexture === 'function') {
+        const maxDim = Math.min(2048, device.limits?.maxTextureDimension2D ?? 2048);
+        let texW = 1, texH = 1;
+        for (const t of this.textures) {
+          if (t.width > texW) texW = t.width;
+          if (t.height > texH) texH = t.height;
+        }
+        texW = Math.min(maxDim, texW);
+        texH = Math.min(maxDim, texH);
+        const layers = this.textures.length;
+        albedoTexture = device.createTexture({
+          label: 'ray-scene-albedo-array',
+          size: [texW, texH, layers],
+          format: 'rgba8unorm-srgb',
+          usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+        });
+        for (let li = 0; li < layers; li++) {
+          const pixels = resampleTextureLayerRgba(this.textures[li], texW, texH);
+          device.queue.writeTexture(
+            { texture: albedoTexture, origin: [0, 0, li] },
+            pixels,
+            { bytesPerRow: texW * 4, rowsPerImage: texH },
+            [texW, texH, 1],
+          );
+        }
+        albedoView = albedoTexture.createView({ dimension: '2d-array', baseArrayLayer: 0, arrayLayerCount: layers });
+        texSampler = device.createSampler?.({
+          label: 'ray-scene-albedo-sampler',
+          magFilter: 'linear',
+          minFilter: 'linear',
+          addressModeU: 'repeat',
+          addressModeV: 'repeat',
+        }) ?? null;
+      }
       const gpuObj = {
         device,
         disposed: false,
@@ -1687,15 +2797,24 @@ export function sceneToBuffers(scene, opts = {}) {
         blasTriIndicesBuffer: mk(this.blasTriIndices),
         instancesBuffer: mk(this.instancesU32),
         tlasNodesBuffer: mk(tlasSrc),
+        albedoTexture,
+        albedoView,
+        extAlbedoView: albedoView,
+        texSampler,
         destroy() {
           if (this.disposed) return;
           this.disposed = true;
           for (const b of [
             this.vertexBuffer, this.indexBuffer, this.materialBuffer,
             this.blasNodesBuffer, this.blasTriIndicesBuffer, this.instancesBuffer, this.tlasNodesBuffer,
+            this.albedoTexture,
           ]) {
             try { b?.destroy(); } catch { /* resource already freed with device */ }
           }
+          this.albedoTexture = null;
+          this.albedoView = null;
+          this.extAlbedoView = null;
+          this.texSampler = null;
         },
       };
       this.gpu = gpuObj;

@@ -7,7 +7,7 @@
 // - Fixes all 3 PATHTRACE_PROBES_WGSL bugs: scheduled probe list, relocated origins, and trace/blend Fibonacci rayRotation parity
 //
 // 100% Baseline WebGPU 1.0 & Naga 31.0.1 Legal:
-// - DDGI_TRACE_CASCADE_WGSL: 7 CWBVH + 1 outRay = 8/8 storage buffers, 5/16 sampled textures, 4/12 uniform buffers, 0 B LDS
+// - DDGI_TRACE_CASCADE_WGSL: 7 CWBVH + 1 outRay = 8/8 storage buffers, 7/16 sampled textures, 4/12 uniform buffers, 4/16 samplers, 0 B LDS
 // - DDGI_BLEND_CASCADE_WGSL: 1 storage buffer, 2 sampled snapshot textures, 2 rgba16float write storage textures, <= 3.1 KiB LDS
 // - DDGI_SAMPLE_INCLUDE_WGSL: 0 storage buffers, 2 sampled texture arrays (@binding(23, 24)) + 1 uniform (@binding(25))
 
@@ -431,9 +431,15 @@ fn sampleDdgiCascades(worldPos: vec3f, N: vec3f, V: vec3f, skyFallbackIrr: vec3f
 
 // ============================================================================
 // 2. Pass 1: 1-Ray CWBVH + VSM + Scene Lamps + HDRI Sky + Infinite-Bounce DDGI Trace Kernel
-//    Storage buffers: 7 (Group 0 CWBVH) + 1 (outRayRadianceDist) = 8/8 <= 8!
-//    Sampled textures: 5/16 (ddgiIrr, ddgiDist, shadowMap, vsmPageTable, hdriEnvTex),
-//    Uniform buffers: 4/12 (u_trace, u_ddgi, u_vsm, u_lights), LDS: 0 B!
+//    Explicit Compute Stage Slot Table (WebGPU 1.0 Baseline):
+//    - Group 0 (7/8 storage): b1 vertices, b2 indices, b3 materials, b4 blasNodes, b5 blasTriIndices, b6 tlasNodes, b7 tlasInstances
+//    - Group 1 (1/8 storage, 4/12 uniform, 7/16 sampled tex, 4/16 samplers):
+//        b0 u_trace (U1), b1 u_ddgi (U2), b2 u_vsm (U3), b3 outRayRadianceDist (S8),
+//        b4 ddgiIrrArray (T1), b5 ddgiDistStateArray (T2), b6 ddgiSampler (P1),
+//        b7 shadowMap (T3), b8 shadowSampler (P2), b9 vsmPageTable (T4),
+//        b10 hdriEnvTex (T5), b11 hdriSampler (P3), b12 u_lights (U4),
+//        b13 sceneAlbedoTex (T6), b14 sceneExtAlbedoTex (T7), b15 sceneTexSampler (P4)
+//    - Workgroup LDS: 0 B / 16,384 B, Storage textures: 0 / 4, Bind groups: 2 / 4
 // ============================================================================
 
 const DDGI_TRACE_UNIFORM_STRUCT_WGSL = `
@@ -497,7 +503,7 @@ struct DdgiLightUniform {
 @group(0) @binding(6) var<storage, read> tlasNodes: array<TlasNode>;
 @group(0) @binding(7) var<storage, read> tlasInstances: array<TlasInstance>;
 
-// Group 1: 1 storage buffer (total 8/8 <= 8!), 5 sampled textures (<= 16!), 4 uniforms (<= 12!)
+// Group 1: 1 storage buffer (total 8/8 <= 8!), 7 sampled textures (<= 16!), 4 uniforms (<= 12!), 4 samplers (<= 16!)
 @group(1) @binding(0) var<uniform> u_trace: DdgiTraceUniform;
 @group(1) @binding(1) var<uniform> u_ddgi: DdgiCascadeUniform;
 @group(1) @binding(2) var<uniform> u_vsm: VsmUniforms;
@@ -511,6 +517,9 @@ struct DdgiLightUniform {
 @group(1) @binding(10) var hdriEnvTex: texture_2d<f32>;
 @group(1) @binding(11) var hdriSampler: sampler;
 @group(1) @binding(12) var<uniform> u_lights: DdgiLightUniform;
+@group(1) @binding(13) var sceneAlbedoTex: texture_2d_array<f32>;
+@group(1) @binding(14) var sceneExtAlbedoTex: texture_2d_array<f32>;
+@group(1) @binding(15) var sceneTexSampler: sampler;
 
 fn ddgiSafeNorm(v: vec3f, fb: vec3f) -> vec3f {
   let d = dot(v, v);
@@ -671,7 +680,7 @@ fn cs_ddgi_trace_cascade(@builtin(global_invocation_id) gid: vec3u) {
   let ln = normalize(v0.normal * w0 + v1.normal * hit.u + v2.normal * hit.v);
   let gnLocal = normalize(cross(v1.pos - v0.pos, v2.pos - v0.pos));
   let inst = tlasInstances[hit.instanceIndex];
-  let worldN = normalize(vec3f(
+  var worldN = normalize(vec3f(
     inst.invRow0.x * ln.x + inst.invRow1.x * ln.y + inst.invRow2.x * ln.z,
     inst.invRow0.y * ln.x + inst.invRow1.y * ln.y + inst.invRow2.y * ln.z,
     inst.invRow0.z * ln.x + inst.invRow1.z * ln.y + inst.invRow2.z * ln.z,
@@ -682,16 +691,23 @@ fn cs_ddgi_trace_cascade(@builtin(global_invocation_id) gid: vec3u) {
     inst.invRow0.z * gnLocal.x + inst.invRow1.z * gnLocal.y + inst.invRow2.z * gnLocal.z,
   ));
 
-  // Backface hit -> store negative distance so blend pass relocates probe out of solid walls!
+  let mat = materials[min(hit.materialId, max(arrayLength(&materials), 1u) - 1u)];
+  let matFlags = u32(round(max(mat.clearcoatFlags.w, 0.0)));
+
+  // Backface hit: single-sided solids store negative distance so blend pass relocates probes out of walls;
+  // double-sided cards/foliage/cutout grilles flip normal and shade normally from both sides.
   if (dot(geoN, dir) > 0.0) {
-    outRayRadianceDist[gid.x] = vec4f(0.0, 0.0, 0.0, -hit.t * 0.2);
-    return;
+    if ((matFlags & 2u) == 0u) {
+      outRayRadianceDist[gid.x] = vec4f(0.0, 0.0, 0.0, -hit.t * 0.2);
+      return;
+    }
+    worldN = -worldN;
   }
 
   let hitPos = origin + dir * hit.t;
-  let mat = materials[min(hit.materialId, max(arrayLength(&materials), 1u) - 1u)];
-  let albedo = max(mat.baseColorRoughness.rgb, vec3f(0.0)) * (1.0 - clamp(mat.metalIorTransOpacity.x, 0.0, 1.0));
-  let emissive = mat.emissiveIntensity.rgb * mat.emissiveIntensity.w;
+  let surf = cwbvh_eval_hit_surface(hit);
+  let albedo = max(surf.albedo, vec3f(0.0)) * (1.0 - clamp(surf.metallic, 0.0, 1.0));
+  let emissive = surf.emissive;
   let sunDir = ddgiSafeNorm(u_trace.sunDirPower.xyz, vec3f(0.4, 0.8, 0.45));
   let nl = max(dot(worldN, sunDir), 0.0);
 
@@ -1054,6 +1070,9 @@ export class CascadedDdgiSystem {
     this._dummyHdriTex = null;
     this._dummyHdriView = null;
     this._dummyHdriSamp = null;
+    this._dummyAlbedoTex = null;
+    this._dummyAlbedoView = null;
+    this._dummyAlbedoSamp = null;
     this._hwTracePipe = null;
     this._hwTraceBgl = null;
     const rq = typeof globalThis !== 'undefined' ? globalThis.gelatinNative?.rayQuery : null;
@@ -1237,6 +1256,9 @@ export class CascadedDdgiSystem {
         { binding: 10, visibility: C, texture: { sampleType: 'float', viewDimension: '2d' } },
         { binding: 11, visibility: C, sampler: { type: 'filtering' } },
         { binding: 12, visibility: C, buffer: { type: 'uniform' } },
+        { binding: 13, visibility: C, texture: { sampleType: 'float', viewDimension: '2d-array' } },
+        { binding: 14, visibility: C, texture: { sampleType: 'float', viewDimension: '2d-array' } },
+        { binding: 15, visibility: C, sampler: { type: 'filtering' } },
       ],
     });
     const traceMod = dev.createShaderModule({ label: 'ddgi-trace-cascade', code: DDGI_TRACE_CASCADE_WGSL });
@@ -1261,14 +1283,25 @@ export class CascadedDdgiSystem {
       minFilter: 'linear',
       mipmapFilter: 'linear',
     }) ?? null;
+    this._dummyAlbedoTex = dev.createTexture({ label: 'ddgi-dummy-albedo', size: [1, 1, 1], format: 'rgba8unorm', usage: TEX_SAMPLED | TEX_COPY_DST });
+    dev.queue?.writeTexture?.({ texture: this._dummyAlbedoTex }, new Uint8Array([255, 255, 255, 255]), { bytesPerRow: 4, rowsPerImage: 1 }, [1, 1, 1]);
+    this._dummyAlbedoView = this._dummyAlbedoTex.createView({ dimension: '2d-array', baseArrayLayer: 0, arrayLayerCount: 1 });
+    this._dummyAlbedoSamp = dev.createSampler?.({
+      label: 'ddgi-dummy-albedo-samp',
+      addressModeU: 'repeat',
+      addressModeV: 'repeat',
+      magFilter: 'linear',
+      minFilter: 'linear',
+    }) ?? null;
     this._traceReady = true;
   }
 
   /**
-   * Dispatch 1-ray CWBVH + VSM/shadow-ray + scene lamps + HDRI sky + multi-bounce DDGI probe trace pass into `this.rayResultsBuf`.
+   * Dispatch 1-ray CWBVH + VSM/shadow-ray + scene lamps + HDRI sky + scene albedo/cutout textures
+   * + multi-bounce DDGI probe trace pass into `this.rayResultsBuf`.
    * Must be encoded BEFORE `encodeUpdatePass()` so `ddgiIrrTex`/`ddgiDistTex` stay read-only in this pass.
    */
-  encodeTracePass(encoder, cwbvhGpu, vsm = null, env = null) {
+  encodeTracePass(encoder, cwbvhGpu, vsm = null, env = null, matTex = null) {
     if (this._disposed || !this.device || !cwbvhGpu || this.scheduledProbes.length === 0) return false;
     this._ensureTracePipeline();
     const dev = this.device;
@@ -1285,6 +1318,9 @@ export class CascadedDdgiSystem {
         { binding: 7, resource: { buffer: cwbvhGpu.instancesBuffer } },
       ],
     });
+    const albedoView = matTex?.albedoView ?? cwbvhGpu.albedoView ?? this._dummyAlbedoView;
+    const extAlbedoView = matTex?.extAlbedoView ?? cwbvhGpu.extAlbedoView ?? albedoView ?? this._dummyAlbedoView;
+    const texSampler = matTex?.sampler ?? cwbvhGpu.texSampler ?? this._dummyAlbedoSamp;
     const sysBg = dev.createBindGroup({
       label: 'ddgi-trace-sys-bg',
       layout: this._traceSysBgl,
@@ -1302,6 +1338,9 @@ export class CascadedDdgiSystem {
         { binding: 10, resource: env?.envView ?? this._dummyHdriView },
         { binding: 11, resource: env?.sampler ?? this._dummyHdriSamp },
         { binding: 12, resource: { buffer: this.lightUniformBuf } },
+        { binding: 13, resource: albedoView },
+        { binding: 14, resource: extAlbedoView },
+        { binding: 15, resource: texSampler },
       ],
     });
     const totalRays = this.scheduledProbes.length * DDGI_RAYS_PER_PROBE;
@@ -1779,6 +1818,7 @@ export class CascadedDdgiSystem {
     this._dummyShadowTex?.destroy?.();
     this._dummyVsmPageTex?.destroy?.();
     this._dummyHdriTex?.destroy?.();
+    this._dummyAlbedoTex?.destroy?.();
     this.ddgiIrrTex = null;
     this.ddgiDistTex = null;
     this.ddgiIrrSnapTex = null;
@@ -1793,5 +1833,8 @@ export class CascadedDdgiSystem {
     this._dummyHdriTex = null;
     this._dummyHdriView = null;
     this._dummyHdriSamp = null;
+    this._dummyAlbedoTex = null;
+    this._dummyAlbedoView = null;
+    this._dummyAlbedoSamp = null;
   }
 }
