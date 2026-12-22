@@ -2,14 +2,16 @@
 import { applyCameraRoll, clamp, computeBounds, ENV_MODES, mat4, vec3, warnOnce } from '../core/index.mjs';
 import { R1_FEATURES, buildGpuDeviceDesc } from '../core/names.mjs';
 import { extractReversedZFrustumPlanes } from './frustum.mjs';
-import { shadowSphere, sunAreas, sunMatrix } from './sun-shadow.mjs';
+import { shadowSphere, sunAreas, sunMatrix, sunShadowBias } from './sun-shadow.mjs';
 import { traitBits, traitConstants, filterStageConstants, rememberShaderCode, clipShadowPipe, hasFieldVertex } from './pbr-include.mjs';
 import { hasLightExt, MAX_LOCAL_SHADOWS, MAX_UNIFORM_LIGHTS, packLights } from './light-pack.mjs';
-import { bindPipelineGroups23, hasCustomRenderState } from './pipelines.mjs';
+import { bindPipelineGroups23, hasCustomRenderState, SHADOW_DEPTH_STENCIL } from './pipelines.mjs';
 import { CLUSTER_COUNT, CLUSTER_MAX_LIGHTS, FRAME_UNIFORM_BYTES, MAX_CLUSTER_LIGHTS } from './shaders-core.mjs';
 import { bakeReflectionProbesOp, runMrtRtt, runRenderToCubemapOp } from './cubemap-probes.mjs';
 
 const DEFAULT_BACKOFF_MS = [200, 600, 1500];
+const DEFAULT_SUN_BIAS = /* @__PURE__ */ Object.freeze({ normalBias: 0.001, depthBias: 1 / 65535 });
+const DEFAULT_SUN_BIAS_FAR = /* @__PURE__ */ Object.freeze({ normalBias: 0.0015, depthBias: 1.5 / 65535 });
 const HALTON_X = [0.5, 0.25, 0.75, 0.125, 0.625, 0.375, 0.875, 0.0625, 0.5625, 0.3125, 0.8125, 0.1875, 0.6875, 0.4375, 0.9375, 0.03125];
 const HALTON_Y = [0.333333, 0.666667, 0.111111, 0.444444, 0.777778, 0.222222, 0.555556, 0.888889, 0.037037, 0.37037, 0.703704, 0.148148, 0.481481, 0.814815, 0.259259, 0.592593];
 
@@ -357,17 +359,26 @@ export function updateSunShadows(r, e, sun, eyeRel, targetRel, useRte, ox, oy, o
       !r._sunShadowInvalid && r._staticSunCount > 0 && r._lastShadowSize === r._shadowSize &&
       dt >= 0 && dt < reuseMs && !r._working('compute').some((c) => c.deformsShadowCasters)) {
     sun0.set(r._lastSunMat0); sun1.set(r._lastSunMat1);
-    return { singleCascade: r._activeSunCascades === 1, sharpRadius: r._lastSharpR || 1, sharpAhead: r._lastSharpA || 1, wideRadius: r._lastWideR || 1, sunDirty: false };
+    return {
+      singleCascade: r._activeSunCascades === 1, sharpRadius: r._lastSharpR || 1, sharpAhead: r._lastSharpA || 1, wideRadius: r._lastWideR || 1,
+      sharpBias: r._lastSharpBias ?? DEFAULT_SUN_BIAS, wideBias: r._lastWideBias ?? DEFAULT_SUN_BIAS_FAR, sunDirty: false,
+    };
   }
   if (r._aside && !cfgChanged && !r._rteShifted && r._staticSunCount > 0 && !r._sunShadowInvalid && !windMoved && r._lastShadowVer === r._world.shadowVersion && r._lastShadowSize === r._shadowSize && !sunMoved) {
     sun0.set(r._lastSunMat0); sun1.set(r._lastSunMat1);
-    return { singleCascade: r._activeSunCascades === 1, sharpRadius: r._lastSharpR || 1, sharpAhead: r._lastSharpA || 1, wideRadius: r._lastWideR || 1, sunDirty: false };
+    return {
+      singleCascade: r._activeSunCascades === 1, sharpRadius: r._lastSharpR || 1, sharpAhead: r._lastSharpA || 1, wideRadius: r._lastWideR || 1,
+      sharpBias: r._lastSharpBias ?? DEFAULT_SUN_BIAS, wideBias: r._lastWideBias ?? DEFAULT_SUN_BIAS_FAR, sunDirty: false,
+    };
   }
   const hasDeformer = r._working('compute').some((c) => c.deformsShadowCasters);
   if (e.shadowAutoUpdate === false && !e.shadowBounds && !cfgChanged && r._staticSunCount > 0 && !r._sunShadowInvalid && !hasDeformer
     && r._lastShadowVer === r._world.shadowVersion && r._lastShadowSize === r._shadowSize && !sunMoved) {
     sun0.set(r._lastSunMat0); sun1.set(r._lastSunMat1);
-    return { singleCascade: r._activeSunCascades === 1, sharpRadius: r._lastSharpR || 1, sharpAhead: r._lastSharpA || 1, wideRadius: r._lastWideR || 1, sunDirty: false };
+    return {
+      singleCascade: r._activeSunCascades === 1, sharpRadius: r._lastSharpR || 1, sharpAhead: r._lastSharpA || 1, wideRadius: r._lastWideR || 1,
+      sharpBias: r._lastSharpBias ?? DEFAULT_SUN_BIAS, wideBias: r._lastWideBias ?? DEFAULT_SUN_BIAS_FAR, sunDirty: false,
+    };
   }
   r._lastShadowBounds = e.shadowBounds; r._lastShadowRange = e.shadowRange;
   let sharp, wide;
@@ -401,6 +412,8 @@ export function updateSunShadows(r, e, sun, eyeRel, targetRel, useRte, ox, oy, o
   const singleCascade = Boolean(sharp.singleCascade);
   r._activeSunCascades = singleCascade ? 1 : 2;
   const sharpRadius = (r._lastSharpR = sharp.radius), sharpAhead = (r._lastSharpA = sharp.ahead), wideRadius = (r._lastWideR = wide.radius);
+  const sharpBias = (r._lastSharpBias = sunShadowBias(sharp, r._shadowSize, false));
+  const wideBias = (r._lastWideBias = sunShadowBias(wide, r._shadowSize, true));
   r._shadowArea = { center: [wide.center[0] + ox, wide.center[1] + oy, wide.center[2] + oz], radius: wide.radius };
   sunMatrix(sharp, sun, r._shadowSize, mat4.ortho01, sun0);
   extractReversedZFrustumPlanes(sun0, r._sunPlanes[0]);
@@ -430,7 +443,7 @@ export function updateSunShadows(r, e, sun, eyeRel, targetRel, useRte, ox, oy, o
   const hasDynShadow = Boolean(hasDeformer || windMoved);
   const latch = (e.shadowAutoUpdate === false || Boolean(e.shadowBounds)) ? 1 : 8;
   const sunDirty = (changed || hasDynShadow) ? (r._staticSunCount = 0, true) : r._staticSunCount < latch;
-  return { singleCascade, sharpRadius, sharpAhead, wideRadius, sunDirty };
+  return { singleCascade, sharpRadius, sharpAhead, wideRadius, sharpBias, wideBias, sunDirty };
 }
 
 /** Tiny inline 1x1 black HDRI fallback so minimal 1-ball scenes never fetch hdri.mjs. */
@@ -1019,7 +1032,7 @@ export function runAddPass(r, kind, idOrDesc, opts, BLEND, shaderProblem) {
   if ((kind === 'render' && !supportsDirect) || (kind === 'compute' && !supportsDirect && (stage === 'postOpaque' || stage === 'postProcess' || desc.needsOpaqueColor || desc.needsVelocity))) r._ensureOptionalTargets(true);
   const all = Boolean(desc.includeMainSceneBindGroup), frame = !all && (kind === 'pick' ? desc.includeFrameBindGroup !== false : Boolean(desc.includeFrameBindGroup));
   const first = kind === 'shadow' ? l.sh : kind === 'compute' ? null : all ? l.mainScene : frame ? l.frameOnly : null;
-  const depthFmt = kind === 'shadow' ? 'depth16unorm' : kind === 'render' ? (r._depthFormat ?? (r._stencilActive ? 'depth24plus-stencil8' : 'depth32float')) : 'depth32float';
+  const depthFmt = kind === 'shadow' ? SHADOW_DEPTH_STENCIL.format : kind === 'render' ? (r._depthFormat ?? (r._stencilActive ? 'depth24plus-stencil8' : 'depth32float')) : 'depth32float';
   const stCfg = kind === 'render' && depthFmt === 'depth24plus-stencil8' ? resolveCustomStencil(desc.stencil) : null;
   let pipeline = desc.pipeline ?? null, directPipeline = desc.directPipeline ?? null, directDescribed = null, describedFn = null, directDescribedFn = null, own = null, directOwn = null, module = null, problem = null, described = null, autoDirectConflict = false;
   if (desc.wgsl && !pipeline) {
@@ -1038,7 +1051,7 @@ export function runAddPass(r, kind, idOrDesc, opts, BLEND, shaderProblem) {
       const topo = desc.topology ?? 'triangle-list', tri = topo.startsWith('triangle');
       const bias = kind === 'render' && tri ? (desc.depthBias ?? (desc.polygonOffset ? -Math.round(desc.polygonOffsetUnits || 0) : 0)) : 0;
       const slope = kind === 'render' && tri ? (desc.depthBiasSlopeScale ?? (desc.polygonOffset ? -(desc.polygonOffsetFactor || 0) : 0)) : 0;
-      const depth = kind === 'shadow' ? { depthWriteEnabled: true, depthCompare: 'less-equal', depthBias: 2, depthBiasSlopeScale: 1.5 }
+      const depth = kind === 'shadow' ? SHADOW_DEPTH_STENCIL
         : {
           depthWriteEnabled: kind === 'pick' || Boolean(desc.depthWrite),
           depthCompare: (kind === 'render' && desc.depthCompare) || 'greater-equal',
@@ -3948,9 +3961,9 @@ export function writeFrameOp(r, cam, time, viewport, rttTarget) {
   }
 
   const [sun0, sun1] = r._sunMatrices;
-  let sharpRadius = 1, sharpAhead = 1, wideRadius = 1, singleCascade = false, sunDirty = false;
+  let sharpRadius = 1, sharpAhead = 1, wideRadius = 1, sharpBias = DEFAULT_SUN_BIAS, wideBias = DEFAULT_SUN_BIAS_FAR, singleCascade = false, sunDirty = false;
   if (shadow > 0.001) {
-    ({ singleCascade, sharpRadius, sharpAhead, wideRadius, sunDirty } = updateSunShadows(r, e, sun, eyeRel, targetRel, useRte, ox, oy, oz));
+    ({ singleCascade, sharpRadius, sharpAhead, wideRadius, sharpBias, wideBias, sunDirty } = updateSunShadows(r, e, sun, eyeRel, targetRel, useRte, ox, oy, oz));
   } else {
     r._shadowArea = null;
     r._activeSunCascades = 0;
@@ -3985,7 +3998,7 @@ export function writeFrameOp(r, cam, time, viewport, rttTarget) {
   if (!isStudio && bgCol) f.set(bgCol, 120);
   const hasSunCasters = Boolean(r._shadowArea && r._world && (r._world.lists.shadow.length + r._working('shadow').length > 0 || r._world.scatter.some((sc) => !sc.hidden && sc.castShadow)));
   r._hasSunCasters = hasSunCasters;
-  f.set([r._shadowSize, e.shadowNormalBias ?? clamp(sharpRadius * 0.0018, 0.00012, 0.036), 0.00055, hasSunCasters ? shadow : 0], 124);
+  f.set([r._shadowSize, e.shadowNormalBias ?? sharpBias.normalBias, sharpBias.depthBias, hasSunCasters ? shadow : 0], 124);
   const ld = r._lightsDirty;
   if (ld) { r._writeLights(); r._hadLights = s.lights.length > 0; }
   if (ld || r._hadLights) f.set(r._lightData.subarray(0, MAX_UNIFORM_LIGHTS * 16), 128);
@@ -3995,7 +4008,7 @@ export function writeFrameOp(r, cam, time, viewport, rttTarget) {
   // ssaoParams.x: 0 = off, 1 = AO in .r (r8unorm AO-only targets), 2 = AO in .a (rgba16float AO+GI targets) — independent of the GI add gain in .z.
   const aoOn = (s.ssao || s.ssgi || Boolean(xe)) && smooth, aoInA = xe ? !xe.aoOnly : (s.ssgi || r._rt.sA?.format !== 'r8unorm');
   f.set([
-    singleCascade ? 1e9 : sharpAhead + sharpRadius * 0.85, e.shadowNormalBias ?? clamp(wideRadius * 0.002, 0.00015, 0.068), 0.00075, singleCascade ? 1.0 : sharpRadius * 0.3,
+    singleCascade ? 1e9 : sharpAhead + sharpRadius * 0.85, e.shadowNormalBias ?? wideBias.normalBias, wideBias.depthBias, singleCascade ? 1.0 : sharpRadius * 0.3,
     aoOn ? (aoInA ? 2 : 1) : 0, xe ? (e.ssaoStrength || 1.0) : (s.ssao ? e.ssaoStrength : 0), xe ? (xe.aoOnly ? 0 : (xe.giGain ?? 1.0)) : (s.ssgi ? e.ssgiStrength : 0), e.ssaoRadius,
   ], 288);
   // A negative split encodes the landscape radius. The horizontal focus
