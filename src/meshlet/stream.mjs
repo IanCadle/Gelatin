@@ -254,11 +254,13 @@ async function decompressContainer(bytes, codecId, maxOutputBytes, opts = {}) {
 // Lossless Meshopt-Style Planar Delta/ZigZag Page Codec
 // ============================================================================
 
-function encodeFilteredPayload(quantVerts, meshletVerts, meshletTris, descriptors) {
+function encodeFilteredPayload(quantVerts, meshletVerts, meshletTris, descriptors, lodSpheres = null) {
   const vertCount = quantVerts.length >>> 2;
   const meshletVertCount = meshletVerts.length;
   const triCount = meshletTris.length;
   const clusterCount = (descriptors.length / DESC_WORDS) | 0;
+  const hasLodSpheres = Boolean(lodSpheres && lodSpheres.length === clusterCount * 4);
+  const lodU32 = hasLodSpheres ? new Uint32Array(lodSpheres.buffer, lodSpheres.byteOffset, lodSpheres.length) : null;
 
   let hasTriByte3 = false;
   for (let i = 0; i < triCount; i++) {
@@ -268,8 +270,9 @@ function encodeFilteredPayload(quantVerts, meshletVerts, meshletTris, descriptor
   const vertBytes = vertCount * 16;
   const triBytes = triCount * (hasTriByte3 ? 4 : 3);
   const descBytes = clusterCount * DESC_WORDS * 4;
+  const lodBytes = hasLodSpheres ? clusterCount * 16 : 0;
   // Worst-case LEB128 is 5 bytes per uint32
-  const out = new Uint8Array(vertBytes + triBytes + descBytes + meshletVertCount * 5);
+  const out = new Uint8Array(vertBytes + triBytes + descBytes + lodBytes + meshletVertCount * 5);
 
   // 1. Quantized vertices: 8 u16 lanes -> signed 16-bit delta -> ZigZag16 -> lo/hi byte planes
   for (let lane = 0; lane < 8; lane++) {
@@ -332,8 +335,30 @@ function encodeFilteredPayload(quantVerts, meshletVerts, meshletTris, descriptor
     }
   }
 
+  // 3b. Optional per-cluster group LOD spheres: 4 f32 words planar-XOR'd into 4 byte planes
+  if (hasLodSpheres) {
+    const lodBase = descBase + descBytes;
+    for (let w = 0; w < 4; w++) {
+      const wBase = lodBase + w * 4 * clusterCount;
+      const b0 = wBase;
+      const b1 = wBase + clusterCount;
+      const b2 = wBase + clusterCount * 2;
+      const b3 = wBase + clusterCount * 3;
+      let prev = 0;
+      for (let c = 0; c < clusterCount; c++) {
+        const cur = lodU32[c * 4 + w];
+        const enc = (cur ^ prev) >>> 0;
+        prev = cur;
+        out[b0 + c] = enc & 0xff;
+        out[b1 + c] = (enc >>> 8) & 0xff;
+        out[b2 + c] = (enc >>> 16) & 0xff;
+        out[b3 + c] = (enc >>> 24) & 0xff;
+      }
+    }
+  }
+
   // 4. Meshlet vertex indirection: predict prev+1 -> signed delta -> ZigZag32 -> LEB128 varints
-  let pos = descBase + descBytes;
+  let pos = descBase + descBytes + lodBytes;
   let prevV = 0xffffffff;
   for (let i = 0; i < meshletVertCount; i++) {
     const cur = meshletVerts[i];
@@ -348,15 +373,17 @@ function encodeFilteredPayload(quantVerts, meshletVerts, meshletTris, descriptor
     out[pos++] = zz;
   }
 
-  return { payload: out.subarray(0, pos), flags: hasTriByte3 ? 1 : 0 };
+  return { payload: out.subarray(0, pos), flags: (hasTriByte3 ? 1 : 0) | (hasLodSpheres ? 2 : 0) };
 }
 
 function decodeFilteredPayload(buf, vertCount, meshletVertCount, triCount, clusterCount, flags) {
   const hasTriByte3 = (flags & 1) !== 0;
+  const hasLodSpheres = (flags & 2) !== 0;
   const vertBytes = vertCount * 16;
   const triBytes = triCount * (hasTriByte3 ? 4 : 3);
   const descBytes = clusterCount * DESC_WORDS * 4;
-  const fixedBytes = vertBytes + triBytes + descBytes;
+  const lodBytes = hasLodSpheres ? clusterCount * 16 : 0;
+  const fixedBytes = vertBytes + triBytes + descBytes + lodBytes;
 
   if (buf.byteLength < fixedBytes) {
     throw new Error(`decodeDagPage: truncated filtered payload (${buf.byteLength} < ${fixedBytes} fixed bytes)`);
@@ -418,6 +445,27 @@ function decodeFilteredPayload(buf, vertCount, meshletVertCount, triCount, clust
     }
   }
 
+  // 3b. Optional per-cluster group LOD spheres
+  let lodSpheres = null;
+  if (hasLodSpheres) {
+    const lodU32 = new Uint32Array(clusterCount * 4);
+    const lodBase = descBase + descBytes;
+    for (let w = 0; w < 4; w++) {
+      const wBase = lodBase + w * 4 * clusterCount;
+      const b0 = wBase;
+      const b1 = wBase + clusterCount;
+      const b2 = wBase + clusterCount * 2;
+      const b3 = wBase + clusterCount * 3;
+      let prev = 0;
+      for (let c = 0; c < clusterCount; c++) {
+        const enc = (buf[b0 + c] | (buf[b1 + c] << 8) | (buf[b2 + c] << 16) | (buf[b3 + c] << 24)) >>> 0;
+        prev = (prev ^ enc) >>> 0;
+        lodU32[c * 4 + w] = prev;
+      }
+    }
+    lodSpheres = new Float32Array(lodU32.buffer);
+  }
+
   // 4. Reconstruct meshletVerts from LEB128 varints
   const meshletVerts = new Uint32Array(meshletVertCount);
   let pos = fixedBytes;
@@ -470,17 +518,19 @@ function decodeFilteredPayload(buf, vertCount, meshletVertCount, triCount, clust
     }
   }
 
-  return { quantVerts, meshletVerts, meshletTris, descriptors };
+  return hasLodSpheres
+    ? { quantVerts, meshletVerts, meshletTris, descriptors, lodSpheres }
+    : { quantVerts, meshletVerts, meshletTris, descriptors };
 }
 
 async function encodeDagPageChunk(pageId, pageData, codecInfo, opts) {
-  const { quantVerts, meshletVerts, meshletTris, descriptors } = pageData;
+  const { quantVerts, meshletVerts, meshletTris, descriptors, lodSpheres = null } = pageData;
   const vertCount = quantVerts.length >>> 2;
   const meshletVertCount = meshletVerts.length;
   const triCount = meshletTris.length;
   const clusterCount = (descriptors.length / DESC_WORDS) | 0;
 
-  const { payload: filtered, flags } = encodeFilteredPayload(quantVerts, meshletVerts, meshletTris, descriptors);
+  const { payload: filtered, flags } = encodeFilteredPayload(quantVerts, meshletVerts, meshletTris, descriptors, lodSpheres);
   const compressed = await compressContainer(filtered, codecInfo.codecId, opts);
   const checksum = fnv1a32Bytes(compressed, 0, compressed.byteLength);
 
@@ -532,7 +582,7 @@ export async function decodeDagPage(compressedBytes, pageMeta = null, opts = {})
   }
   const flags = dv.getUint8(6);
   const reserved = dv.getUint8(7);
-  if (reserved !== 0 || (flags & ~1) !== 0) {
+  if (reserved !== 0 || (flags & ~3) !== 0) {
     throw new Error(`decodeDagPage: invalid header flags=0x${flags.toString(16)} reserved=0x${reserved.toString(16)}`);
   }
 
@@ -563,7 +613,7 @@ export async function decodeDagPage(compressedBytes, pageMeta = null, opts = {})
   }
 
   const maxDecompressed = opts.maxDecompressedBytes ?? DEFAULT_MAX_DECOMPRESSED_BYTES;
-  const fixedMinBytes = vertCount * 16 + triCount * ((flags & 1) ? 4 : 3) + clusterCount * DESC_WORDS * 4;
+  const fixedMinBytes = vertCount * 16 + triCount * ((flags & 1) ? 4 : 3) + clusterCount * DESC_WORDS * 4 + ((flags & 2) ? clusterCount * 16 : 0);
   if (!Number.isSafeInteger(fixedMinBytes) || fixedMinBytes > maxDecompressed || expectedFilteredBytes > maxDecompressed) {
     throw new RangeError(`decodeDagPage: declared payload size exceeds maxDecompressedBytes (${maxDecompressed})`);
   }
@@ -726,8 +776,12 @@ function normalizeAssetGroups(asset, descriptors, descF32, clusterCount) {
       );
       let errBonus = 1;
       for (let k = 0; k < cand.clusterIndices.length; k++) {
-        const b = cand.clusterIndices[k] * DESC_WORDS;
-        const cd = Math.hypot(descF32[b] - targetSp[0], descF32[b + 1] - targetSp[1], descF32[b + 2] - targetSp[2]);
+        const ci = cand.clusterIndices[k];
+        const b = ci * DESC_WORDS;
+        const lx = asset.lodSpheres?.length >= clusterCount * 4 ? asset.lodSpheres[ci * 4] : descF32[b];
+        const ly = asset.lodSpheres?.length >= clusterCount * 4 ? asset.lodSpheres[ci * 4 + 1] : descF32[b + 1];
+        const lz = asset.lodSpheres?.length >= clusterCount * 4 ? asset.lodSpheres[ci * 4 + 2] : descF32[b + 2];
+        const cd = Math.hypot(lx - targetSp[0], ly - targetSp[1], lz - targetSp[2]);
         const ce = descF32[b + 12];
         const errMatch = Math.abs(ce - targetErr) <= Math.max(1e-5, Math.abs(targetErr) * 1e-4);
         if (cd < minDist) minDist = cd;
@@ -778,7 +832,7 @@ function findPageLca(pagesMeta, a, b) {
   return 0;
 }
 
-function packPageGeometry(pageId, pageGroups, quantVerts, meshletVerts, meshletTris, descriptors) {
+function packPageGeometry(pageId, pageGroups, quantVerts, meshletVerts, meshletTris, descriptors, lodSpheres = null) {
   const globalToLocal = new Map();
   let pageMeshletVertCount = 0;
   let pageTriCount = 0;
@@ -816,6 +870,7 @@ function packPageGeometry(pageId, pageGroups, quantVerts, meshletVerts, meshletT
   const pageMeshletVerts = new Uint32Array(pageMeshletVertCount);
   const pageMeshletTris = new Uint32Array(pageTriCount);
   const pageDescriptors = new Uint32Array(pageClusterCount * DESC_WORDS);
+  const pageLodSpheres = lodSpheres ? new Float32Array(pageClusterCount * 4) : null;
 
   let mvCursor = 0;
   let triCursor = 0;
@@ -845,17 +900,20 @@ function packPageGeometry(pageId, pageGroups, quantVerts, meshletVerts, meshletT
       pageDescriptors[dstBase + 14] = localVOff >>> 0;
       pageDescriptors[dstBase + 15] = localTOff >>> 0;
       pageDescriptors[dstBase + 18] = pageId >>> 0;
+      if (pageLodSpheres) {
+        const lsSrc = cList[ci] * 4, lsDst = localCluster * 4;
+        pageLodSpheres[lsDst] = lodSpheres[lsSrc];
+        pageLodSpheres[lsDst + 1] = lodSpheres[lsSrc + 1];
+        pageLodSpheres[lsDst + 2] = lodSpheres[lsSrc + 2];
+        pageLodSpheres[lsDst + 3] = lodSpheres[lsSrc + 3];
+      }
       localCluster++;
     }
   }
 
-  return {
-    pageId,
-    quantVerts: pageQuantVerts,
-    meshletVerts: pageMeshletVerts,
-    meshletTris: pageMeshletTris,
-    descriptors: pageDescriptors,
-  };
+  return pageLodSpheres
+    ? { pageId, quantVerts: pageQuantVerts, meshletVerts: pageMeshletVerts, meshletTris: pageMeshletTris, descriptors: pageDescriptors, lodSpheres: pageLodSpheres }
+    : { pageId, quantVerts: pageQuantVerts, meshletVerts: pageMeshletVerts, meshletTris: pageMeshletTris, descriptors: pageDescriptors };
 }
 
 /**
@@ -993,13 +1051,16 @@ export async function buildDagPages(asset, opts = {}) {
   let totalRawBytes = 0;
   let totalCompressedBytes = 0;
 
+  const assetLodSpheres = asset.lodSpheres?.length === clusterCount * 4
+    ? (asset.lodSpheres instanceof Float32Array ? asset.lodSpheres : new Float32Array(asset.lodSpheres))
+    : null;
   for (let pid = 0; pid < pageAssignments.length; pid++) {
     const { groups: pGroups, lodLevel, parentPageId } = pageAssignments[pid];
-    const pageData = packPageGeometry(pid, pGroups, quantVerts, meshletVerts, meshletTris, descriptors);
+    const pageData = packPageGeometry(pid, pGroups, quantVerts, meshletVerts, meshletTris, descriptors, assetLodSpheres);
     if (pid === 0) rootPageData = pageData;
 
     const rawBytes = pageData.quantVerts.byteLength + pageData.meshletVerts.byteLength +
-      pageData.meshletTris.byteLength + pageData.descriptors.byteLength;
+      pageData.meshletTris.byteLength + pageData.descriptors.byteLength + (pageData.lodSpheres?.byteLength ?? 0);
     const chunk = await encodeDagPageChunk(pid, pageData, codecInfo, opts);
     encodedChunks[pid] = chunk;
 

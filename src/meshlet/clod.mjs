@@ -379,6 +379,8 @@ export function finalizeClodAsset(dag, sanitized, opts, contentHash, buildMs) {
   const compatDescBuf = new ArrayBuffer(totalClusters * MESHLET_DESC_BYTES);
   const compatF32 = new Float32Array(compatDescBuf);
   const compatU32 = new Uint32Array(compatDescBuf);
+  const rawLodSpheres = dag.lodSpheres?.length === rawCount * 4 ? dag.lodSpheres : null;
+  const lodSpheres = rawLodSpheres ? new Float32Array(totalClusters * 4) : null;
 
   const perLodMeshlets = [];
   const perLodTriangles = [];
@@ -440,12 +442,13 @@ export function finalizeClodAsset(dag, sanitized, opts, contentHash, buildMs) {
         ? ROOT_PARENT_ERROR
         : (rawParent * PEAK_TO_RMS_ERROR_SCALE + nextShift);
 
-      // Copy bounds, parentBounds, cone
+      // Copy bounds, parentBounds, cone (and optional group LOD sphere kept apart from tight selfSphere)
       for (let k = 0; k < 12; k++) {
         const val = rawF[ob + k];
         clodF32[nb + k] = val;
         compatF32[nb + k] = val;
       }
+      if (lodSpheres) lodSpheres.set(rawLodSpheres.subarray(oldC * 4, oldC * 4 + 4), writeC * 4);
       if (rawF[ob + 11] < 0.999) coneCullable++;
 
       // Write CLOD descriptor (quantized vertex/tri offsets + packed counts + groupId + pageId)
@@ -488,6 +491,7 @@ export function finalizeClodAsset(dag, sanitized, opts, contentHash, buildMs) {
       }
       grp.clusterCount++;
       grp.sp.push([rawF[ob], rawF[ob + 1], rawF[ob + 2], rawF[ob + 3]]);
+      if (rawLodSpheres) grp.sp.push(rawLodSpheres.subarray(oldC * 4, oldC * 4 + 4));
       if (rawF[ob + 7] > 0) grp.sp.push([rawF[ob + 4], rawF[ob + 5], rawF[ob + 6], rawF[ob + 7]]);
       if (selfErr < grp.minError) grp.minError = selfErr;
       if (parentErr > grp.maxParentError) grp.maxParentError = parentErr;
@@ -565,6 +569,7 @@ export function finalizeClodAsset(dag, sanitized, opts, contentHash, buildMs) {
     clodDescriptorBuffer: clodDescBuf,
     clodDescriptors: clodU32,
     clodDescriptorsF32: clodF32,
+    lodSpheres,
     bvhNodes,
     bvhNodeCount: (bvhNodes.length / MESHLET_BVH_WORDS) | 0,
     groups,
@@ -848,9 +853,36 @@ export function packMultiSlabAssets(assets, opts = {}) {
     }
   }
 
+  // Pack optional per-cluster group LOD spheres (2 vec4f per 32 B BN slot) after pure BVH nodes
+  const assetLodOff = new Int32Array(assets.length).fill(-1);
+  let lodBn = 0, lsF = 0;
+  assets.forEach((a, k) => {
+    const ls = a.lodSpheres;
+    if (ls?.length === a.stats.totalMeshlets * 4 && ls.length) {
+      assetLodOff[k] = lodBn;
+      lodBn += (a.stats.totalMeshlets + 1) >>> 1;
+      lsF += ls.length;
+    }
+  });
+  const bvhBaseNodes = bvhNodes.length / MESHLET_BVH_WORDS;
+  let lodSpheres = null, bvhLodData = bvhNodes;
+  if (lodBn) {
+    lodSpheres = new Float32Array(lsF);
+    bvhLodData = new Uint32Array((bvhBaseNodes + lodBn) * MESHLET_BVH_WORDS);
+    bvhLodData.set(bvhNodes);
+    const f = new Float32Array(bvhLodData.buffer, bvhLodData.byteOffset, bvhLodData.length);
+    for (let k = 0, c = 0; k < assets.length; k++) {
+      if (assetLodOff[k] < 0) continue;
+      const ls = assets[k].lodSpheres;
+      lodSpheres.set(ls, c);
+      c += ls.length;
+      f.set(ls, (bvhBaseNodes + assetLodOff[k]) * MESHLET_BVH_WORDS);
+    }
+  }
+
   // Per-asset GPU info buffer: 48 floats (192 B) per asset:
   // [0..3] bounds(cx,cy,cz,r), [4..7] u32(lodCount, totalMeshlets, clusterBase, bvhBase),
-  // [8..11] quantBounds(minX, minY, minZ, extent), [12..15] u32(bvhNodeCount, slabIndex, 0, 0),
+  // [8..11] quantBounds(minX, minY, minZ, extent), [12..15] u32(bvhNodeCount, slabIndex, lodBnBasePlus1, 0),
   // [16..47] lods[0..7] (start, count, minErr, maxParentErr)
   const assetInfo = new Float32Array(Math.max(1, assets.length) * 48), assetInfoU32 = new Uint32Array(assetInfo.buffer);
   assets.forEach((a, k) => {
@@ -859,7 +891,7 @@ export function packMultiSlabAssets(assets, opts = {}) {
     assetInfo.set([...a.bounds.center, a.bounds.radius], o);
     assetInfoU32.set([lods.length, a.stats.totalMeshlets, p.clusterBase, p.bvhBase], o + 4);
     assetInfo.set([...p.boundsMin, p.boundsExtent], o + 8);
-    assetInfoU32.set([a.bvhNodeCount, p.slabIndex, 0, 0], o + 12);
+    assetInfoU32.set([a.bvhNodeCount, p.slabIndex, assetLodOff[k] >= 0 ? bvhBaseNodes + assetLodOff[k] + 1 : 0, 0], o + 12);
     lods.forEach((l, n) => assetInfo.set([p.clusterBase + l.start, l.count, l.minErr, l.maxParentErr], o + 16 + n * 4));
   });
 
@@ -869,7 +901,9 @@ export function packMultiSlabAssets(assets, opts = {}) {
     placements,
     descriptors,
     descriptorsF32,
+    lodSpheres,
     bvhNodes,
+    bvhLodData,
     bvhNodeCount: globalBvhCursor,
     totalClusters: globalClusterCursor,
     assetInfo,

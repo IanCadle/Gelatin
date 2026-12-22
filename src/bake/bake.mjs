@@ -693,6 +693,7 @@ export async function bakeSceneSnapshot(sceneOrIr, opts = {}) {
       );
       meshletCount += dag.clusterCount | 0;
       meshletBackend = dag.backend ?? meshletBackend;
+      const hasLodSpheres = Boolean(dag.lodSpheres && dag.lodSpheres.length === (dag.clusterCount | 0) * 4);
       clodManifest.push({
         meshIndex: mi,
         objectIds: meshObjectIds[mi],
@@ -703,6 +704,7 @@ export async function bakeSceneSnapshot(sceneOrIr, opts = {}) {
         meshletTris: meshletSlab.appendTyped(dag.meshletTris, 'u32'),
         descriptors: meshletSlab.appendTyped(dag.descriptors, 'u32'),
         bvhNodes: meshletSlab.appendTyped(dag.bvhNodes, 'u32'),
+        ...(hasLodSpheres ? { lodSpheres: meshletSlab.appendTyped(dag.lodSpheres, 'f32') } : null),
       });
     }
 
