@@ -41,7 +41,16 @@ export function planBootPipesOp(r, direct, lists, directPipeRe, directScatterRe,
     if (s.taa) plainNeed.push('taa', 'taaComp');
     if (e.bloomStrength > 0.001) plainNeed.push('bCsDn', 'bCsUp');
     if (s.lights.length > maxUniformLights || (s.msaa <= 1 && lists.main.length >= 24 && r._world.triangles >= 40000)) {
-      for (const it of lists.main) if (!it.sk && !it.uniforms && !it.back && zpreMap[it.pipe]) plainNeed.push(zpreMap[it.pipe]);
+      const hasGlobalClip = (r._clipPlanes?.length ?? 0) > 0;
+      for (const it of lists.main) {
+        if (it.sk || it.uniforms || it.back) continue;
+        const look = it.r?.material?.look;
+        if (look?.depthWrite === false || look?.depthTest === false) continue;
+        const zk = zpreMap[it.pipe];
+        if (!zk) continue;
+        const clip = hasGlobalClip || Boolean(look?.clipPlanes?.length > 0 || (it.n > 1 && it.r?.group?.records?.some((rec) => rec.material?.look?.clipPlanes?.length > 0)));
+        plainNeed.push(clip ? `${zk}Clip` : zk);
+      }
     }
   }
   return { trimNeed, plainNeed };
@@ -2477,8 +2486,10 @@ export function runSetClipPlanes(r, planes) {
     if (!(len > 1e-8)) continue;
     normalized.push([nx / len, ny / len, nz / len, d / len]);
   }
+  const hadClip = Boolean(r._clipPlanes?.length);
   r._clipPlanes = normalized.length ? normalized : null;
   if (r._live) r._live.clipPlanes = r._clipPlanes ? r._clipPlanes.map((p) => [...p]) : null;
+  if (Boolean(r._clipPlanes?.length) !== hadClip) r._invalidateBundles?.();
   const clipBit = traitBits({ CLIP: 1 });
   if (clipBit > 0 && clipBit < 0x40000000 && r._world && r._pipes) {
     if (r._clipPlanes) r._world.traits |= clipBit;

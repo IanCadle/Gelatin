@@ -3,8 +3,8 @@
 ## Unreleased
 
 =======
->>>>>>> 3d4f5c2 (fix(gpu): preserve live effects and rebuild swapchain pipelines across settings switches)
->>>>>>> 74b2f81 (fix(gpu): preserve live effects and rebuild swapchain pipelines across settings switches)
+>>>>>>> c572286 (fix(gpu): filter hidden/non-depth objects, clip depth shaders, and key zPre bundles per layerMask)
+>>>>>>> 504fe1a (fix(gpu): filter hidden/non-depth objects, clip depth shaders, and key zPre bundles per layerMask)
 
 ## v1.7.4 — Full Safari 26 / iOS 26 WebGPU Compatibility & Engine Hardening
 

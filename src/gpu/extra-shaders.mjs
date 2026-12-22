@@ -381,6 +381,14 @@ let n=instances[ii];if((n.ids.z&1u)==0u){return vec4f(2.0,2.0,2.0,1.0);}
 let m=materials[n.ids.y];let wp=wSway(xPos(n,v.position),v.attr.z,m.windFlags.x,m.windFlags.y,f32(n.ids.w&1023u)*0.0009765625,u_frame);
 return u_frame.viewProj*vec4f(wp,1.0);}`;
 
+export const DEPTH_PREPASS_CLIP_WGSL = `${SHD_OPAQUE_COMMON_WGSL}${EVAL_CLIP_WGSL}${G0_FM}${G1_I}${V_COL}
+struct ZpCO{@builtin(position)clip:vec4f,@location(0)wp:vec3f,@location(1)@interpolate(flat)mid:u32};
+@vertex fn vs_depth_prepass_clip(v:VertexInCol,@builtin(instance_index)ii:u32)->ZpCO{
+let n=instances[ii];if((n.ids.z&1u)==0u){return ZpCO(vec4f(2.0,2.0,2.0,1.0),vec3f(0.0),0u);}
+let m=materials[n.ids.y];let wp=wSway(xPos(n,v.position),v.attr.z,m.windFlags.x,m.windFlags.y,f32(n.ids.w&1023u)*0.0009765625,u_frame);
+return ZpCO(u_frame.viewProj*vec4f(wp,1.0),wp,n.ids.y);}
+@fragment fn fs_depth_prepass_clip(i:ZpCO){let m=materials[i.mid];if(evalClip(i.wp,u32(round(max(m.windFlags.z,0.0))),u_frame)){discard;}}`;
+
 export const CLUSTER_LIGHTS_WGSL = `${COMMON_WGSL}${G0_F}@group(0)@binding(1)var<storage,read>clusterLights:array<PointLightGpu>;@group(0)@binding(2)var<storage,read_write>clusterGrid:array<vec2u>;@group(0)@binding(3)var<storage,read_write>clusterIndices:array<u32>;
 var<workgroup>wgSp:array<vec4f,64>;var<workgroup>wgPw:array<f32,64>;
 @compute @workgroup_size(64,1,1)fn cs_cluster_lights(@builtin(global_invocation_id)g:vec3u,@builtin(local_invocation_id)lid:vec3u){
@@ -681,6 +689,9 @@ export function registerExtraDescribed(described, args) {
     zPreO: rp(plP, DEPTH_PREPASS_WGSL, 'vs_depth_prepass', null, { vb: vbC, c: 'back', ds: dsM, m: 1 }),
     zPreOCW: rp(plP, DEPTH_PREPASS_WGSL, 'vs_depth_prepass', null, { vb: vbC, c: 'back', ff: 'cw', ds: dsM, m: 1 }),
     zPreD: rp(plP, DEPTH_PREPASS_WGSL, 'vs_depth_prepass', null, { vb: vbC, ds: dsM, m: 1 }),
+    zPreOClip: rp(plP, DEPTH_PREPASS_CLIP_WGSL, 'vs_depth_prepass_clip', 'fs_depth_prepass_clip', { vb: vbC, c: 'back', t: [], ds: dsM, m: 1 }),
+    zPreOCWClip: rp(plP, DEPTH_PREPASS_CLIP_WGSL, 'vs_depth_prepass_clip', 'fs_depth_prepass_clip', { vb: vbC, c: 'back', ff: 'cw', t: [], ds: dsM, m: 1 }),
+    zPreDClip: rp(plP, DEPTH_PREPASS_CLIP_WGSL, 'vs_depth_prepass_clip', 'fs_depth_prepass_clip', { vb: vbC, t: [], ds: dsM, m: 1 }),
     pk: rp(plPk, PICK_MESH_WGSL, 'vs_pick_mesh', 'fs_pick', { vb: vbC, c: 'back', t: pkT, ds: dsM32 }),
     pkCW: rp(plPk, PICK_MESH_WGSL, 'vs_pick_mesh', 'fs_pick', { vb: vbC, c: 'back', ff: 'cw', t: pkT, ds: dsM32 }),
     pkC: rp(plPk, PICK_MESH_WGSL, 'vs_pick_mesh', 'fs_pick_cutout', { vb: vbC, t: pkT, ds: dsM32 }),
