@@ -192,6 +192,7 @@ export class HugeWorldPasses {
     this._ddgiTopoRecs = [];
     this._ddgiObjScratch = [];
     this._ddgiTlasBuilder = null;
+    this._ddgiLastHdri = undefined;
     this.ddgiBvhRebuilds = 0;
     this.ddgiTlasRefits = 0;
 
@@ -245,6 +246,7 @@ export class HugeWorldPasses {
     this._ddgiObjScratch = [];
     this._ddgiTlasBuilder?.destroy?.();
     this._ddgiTlasBuilder = null;
+    this._ddgiLastHdri = undefined;
   }
 
   _freeVsmExtras() {
@@ -854,6 +856,13 @@ export class HugeWorldPasses {
 
     if (this.ddgiActive && this.ddgi && !this.ddgi._disposed) {
       const bvh = this._ensureDdgiBvh(rte64, enc);
+      const hdri = r._hdri?.isActive ? r._hdri : null;
+      const skyBaked = !hdri && e.preset !== 'studio' && e.cloudCoverage > 0.01 && Boolean(r._skyBaker);
+      const envSrc = hdri ?? (skyBaked ? r._skyBaker : r._hdriFallback);
+      if (this._ddgiLastHdri !== undefined && this._ddgiLastHdri !== hdri) {
+        this.ddgi.invalidateAllProbes?.();
+      }
+      this._ddgiLastHdri = hdri;
       this.ddgi.updateOrigin64(eye64, rte64, {
         sunDir: e.sunDir,
         sunColor: e.sunColor,
@@ -862,9 +871,15 @@ export class HugeWorldPasses {
         skyZenith: e.skyZenith,
         skyHorizon: e.skyHorizon,
         tlasInstanceCount: bvh?.instanceCount ?? 0,
+        hdriIntensity: hdri ? e.hdriIntensity : (skyBaked ? 1.0 : 0),
+        hdriRotation: hdri ? e.hdriRotation : 0,
+        hdriMaxMip: hdri ? Math.max(0, (hdri.mipCount || 6) - 1) : (skyBaked ? Math.max(0, (r._skyBaker.mipCount || 6) - 1) : 0),
+        hdriMode: hdri ? (e.hdriBackground ? 2 : 1) : (skyBaked ? 0.5 : 0),
+        packedLights: r._lightData,
+        packedLightCount: r._settings.lights.length,
       });
       if (bvh?.gpu) {
-        this.ddgi.encodeTracePass(enc, bvh.gpu, this.vsmActive ? this.vsm : null);
+        this.ddgi.encodeTracePass(enc, bvh.gpu, this.vsmActive ? this.vsm : null, envSrc);
       }
       this.ddgi.encodeUpdatePass(enc);
     }

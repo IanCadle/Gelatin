@@ -601,6 +601,7 @@ export interface WebGpuCinemaRendererOptions {
   xegtao?: boolean | Record<string, unknown>;
   /** Volumetric froxel fog options (`WebGPU` only; CSM sun shadows + nearby lamps + smooth distance-haze join at `maxDistance`). */
   froxelFog?: boolean | FroxelFogOptions | Record<string, unknown>;
+  /** Live toroidal cascaded DDGI global illumination (`'ddgi'` | `'off'` | options, WebGPU-only; samples loaded HDRI sky on ray miss, up to 64 active scene lamps, and energy-conserving multi-bounce with `multiBounceGain` default `1.0`, clamped `<= 1.0`). */
   gi?: 'ddgi' | 'off' | boolean | Record<string, unknown>;
   /** Experimental Runtime Virtual Texturing (RVT) overlay (warns once: repaints upward-facing surfaces without a per-object mask and wipes out normal shadows/lamp light; prefer standard PBR or `defineMaterial()`). */
   rvt?: boolean | Record<string, unknown>;
@@ -1501,6 +1502,7 @@ export declare class WebGpuCinemaRenderer {
   /** Add or update a first-class camera-facing billboard sprite (`SpriteDrawer`). */
   addSprite(id: string, opts?: AddSpriteOptions): string;
   setStyle(style: SceneStyleInput | null): Promise<unknown>;
+  /** Toggle toroidal cascaded DDGI global illumination (`'ddgi'` | `'off'` | options, WebGPU-only; samples loaded HDRI sky on miss, up to 64 active scene lamps, and energy-conserving multi-bounce with `multiBounceGain` default `1.0`, clamped `<= 1.0`). */
   setGI(mode?: 'ddgi' | 'off' | boolean | Record<string, unknown> | null, opts?: Record<string, unknown>): Promise<unknown>;
   /** Toggle Virtual Shadow Maps (`true`/`false` or VSM config). */
   setVsm(opts?: boolean | Record<string, unknown> | null): Promise<unknown>;

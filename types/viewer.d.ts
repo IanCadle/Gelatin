@@ -390,7 +390,7 @@ export interface MountViewerOptions {
   taa?: boolean;
   /** Shadow rendering mode (`true`/`false` for standard CSM, or experimental `'vsm'` / VSM config which warns once; prefer `shadows: true` with optional `shadowBounds`). */
   shadows?: boolean | 'vsm' | Record<string, unknown>;
-  /** Global illumination mode (`'ddgi'` for toroidal cascaded DDGI, `'off'` to disable). */
+  /** Global illumination mode (`'ddgi'` for toroidal cascaded DDGI on WebGPU, `'off'` to disable; WebGPU-only, no-op on WebGL 2/Software). */
   gi?: 'ddgi' | 'off' | boolean | Record<string, unknown>;
   /** Experimental Runtime Virtual Texturing (RVT) overlay (warns once: wipes out normal shadows and lamp light on upward-facing surfaces; prefer standard PBR or `defineMaterial()`). */
   rvt?: boolean | Record<string, unknown>;
@@ -628,7 +628,7 @@ export interface ViewerHandle extends SceneEdits {
   setTimeOfDay(hour: number, opts?: TimeOfDayOptions | null): ResolvedEnvironment | null;
   /** Configure live 3-cascade GPU JONSWAP/TMA iFFT ocean simulation (WebGPU; resolves `null` on fallback backends). */
   setOceanIfft(opts?: OceanIfftOptions | boolean | null): Promise<OceanIfftSimulation | null>;
-  /** Toggle toroidal cascaded DDGI global illumination (`'ddgi'` | `'off'` | options, WebGPU). */
+  /** Toggle toroidal cascaded DDGI global illumination (`'ddgi'` | `'off'` | options; WebGPU-only, resolves `null` on WebGL 2/Software). */
   setGI(mode?: 'ddgi' | 'off' | boolean | Record<string, unknown> | null, opts?: Record<string, unknown>): Promise<unknown>;
   /** Toggle Virtual Shadow Maps (`true`/`false` or VSM config, WebGPU). */
   setVsm(opts?: boolean | Record<string, unknown> | null): Promise<unknown>;
