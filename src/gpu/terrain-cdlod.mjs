@@ -2,13 +2,41 @@
 // Strict WebGPU 1.0 baseline (`r32float` height atlas with manual bilinear + analytic gradients,
 // zero T-junctions via Strugar continuous vertex morphing, CSM shadow reception, RVT/VSM depth write,
 // and direct-to-swapchain fast path). `0 B` in eager `/gpu` and `/world` bundles.
-import { COMMON_WGSL, G0_F, SHD_OPAQUE_COMMON_WGSL } from './pbr-include.mjs';
+import { warnOnce } from '../core/index.mjs';
+import { COMMON_WGSL, G0_F, SHD_OPAQUE_COMMON_WGSL, PBR_GROUP0_BINDINGS_WGSL, traitBits } from './pbr-include.mjs';
+import { PBR_FS_CORE } from './shaders-core.mjs';
+import { bindPipelineGroups23 } from './pipelines.mjs';
+import {
+  buildCustomFieldPbrWgsl,
+  extractFieldUniforms,
+  getFieldGroup2Layout,
+  resolveExtTexSpecs,
+  withLiveUniforms,
+} from './extra-shaders.mjs';
 
 export const CDLOD_HOLE_SENTINEL = -1e30;
 export const CDLOD_PATCH_STRIDE_FLOATS = 12; // 48 bytes (3 x vec4f, 16-byte aligned)
 export const CDLOD_PATCH_STRIDE_BYTES = CDLOD_PATCH_STRIDE_FLOATS * 4;
-export const CDLOD_UNIFORM_BYTES = 64; // 4 x vec4f
+export const CDLOD_UNIFORM_BYTES = 80; // 5 x vec4f
 const ZERO_ORIGIN64 = new Float64Array(3);
+const LIGHT_EXT_BIT = /* @__PURE__ */ traitBits({ LIGHT_EXT: true });
+const LIGHTMAP_BIT = /* @__PURE__ */ traitBits({ LIGHTMAP: true });
+const PICTURES_BIT = /* @__PURE__ */ traitBits({ PICTURES: true });
+const BIOME_ONLY_KEYS = /* @__PURE__ */ new Set(['lowColor', 'rockColor', 'snowColor', 'roughness', 'slopeThreshold', 'snowAltitude']);
+
+/** Classify a terrain `material` input as legacy 3-colour `'biome'`, ordinary `'pbr'`, or `defineMaterial()` `'field'`. */
+export function classifyTerrainMaterial(mat) {
+  if (mat == null) return 'biome';
+  if (typeof mat === 'string' || typeof mat === 'number') return 'pbr';
+  if (typeof mat !== 'object') return 'biome';
+  if (mat.fieldGraph?.wgsl || mat.kind === 'MaterialDesc') return 'field';
+  const keys = Object.keys(mat);
+  if (keys.length === 0) return 'biome';
+  for (let i = 0; i < keys.length; i++) {
+    if (!BIOME_ONLY_KEYS.has(keys[i])) return 'pbr';
+  }
+  return 'biome';
+}
 
 const TERRAIN_SAMPLE_WGSL = /* wgsl */ `
 const CDLOD_HOLE_THRESHOLD: f32 = -1e19;
@@ -18,6 +46,7 @@ struct TerrainUniforms {
   biomeLow: vec4f,    // (r, g, b, roughness)
   biomeRock: vec4f,   // (r, g, b, slopeThreshold)
   biomeSnow: vec4f,   // (r, g, b, snowAltitudeRte)
+  worldMat: vec4f,    // (rteOriginX - worldOriginX, rteOriginZ - worldOriginZ, invWorldSize, materialSlotF32)
 };
 
 struct TerrainPatchGpu {
@@ -256,6 +285,79 @@ ${TERRAIN_SAMPLE_WGSL}
 }
 `;
 
+const TERRAIN_PBR_VS_WGSL = /* wgsl */ `
+@vertex fn vs_terrain(@location(0) gridPos: vec2f, @builtin(instance_index) ii: u32) -> MeshVsOut {
+  let tp = patches[ii];
+  let ev = evalTerrainVertex(gridPos, tp);
+  let wp = ev[0].xyz;
+  let wn = ev[1].xyz;
+  let wAbs = wp + u_frame.rteOrigin.xyz;
+  let uv1 = (wp.xz + u_terrain.worldMat.xy) * u_terrain.worldMat.z;
+  let mid = u32(round(max(u_terrain.worldMat.w, 0.0)));
+  let wt = vec4f(safeNormalize(vec3f(wn.y, -wn.x, 0.0), vec3f(1.0, 0.0, 0.0)), -1.0);
+  return MeshVsOut(
+    u_frame.viewProj * vec4f(wp, 1.0),
+    wp,
+    wn,
+    wAbs.xz,
+    vec4f(0.0, 1.0, 0.0, 1.0),
+    vec3f(0.0),
+    mid,
+    0u,
+    0.0,
+    vec4f(1.0, 1.0, 1.0, 1.0 - ev[1].w),
+    uv1,
+    wt
+  );
+}
+`;
+
+export const CDLOD_TERRAIN_PBR_WGSL = `${COMMON_WGSL}
+${PBR_GROUP0_BINDINGS_WGSL}
+${TERRAIN_SAMPLE_WGSL}
+${PBR_FS_CORE}
+${TERRAIN_PBR_VS_WGSL}
+@fragment fn fs_pbr(i: MeshVsOut, @builtin(front_facing) ff: bool) -> @location(0) vec4f {
+  var j = i;
+  j.vCol = vec4f(1.0);
+  let r = evalPbrCore(j, ff, false, false);
+  if (i.vCol.a < 0.5) { discard; }
+  return r;
+}
+@fragment fn fs_pbr_direct(i: MeshVsOut, @builtin(front_facing) ff: bool) -> @location(0) vec4f {
+  var j = i;
+  j.vCol = vec4f(1.0);
+  let r = evalPbrCore(j, ff, false, false);
+  if (i.vCol.a < 0.5) { discard; }
+  let ul = r.a < -0.5;
+  return vec4f(directTm(r.rgb, i.clip.xy, u_frame.viewport.zw, select(u_frame.renderParams.x, 1.0, ul), select(u_frame.renderParams.w, 0.0, ul), (u_frame.modeParams.w >> 24u) & 3u), 1.0);
+}
+`;
+
+/** Build a full-lighting WebGPU 1.0 WGSL module for a `defineMaterial()` field shader on CDLOD streaming terrain. */
+export function buildCdlodTerrainFieldWgsl(fieldGraphOrMat, opts = {}) {
+  const graph = fieldGraphOrMat?.fieldGraph ?? fieldGraphOrMat;
+  if (!graph?.wgsl) throw new TypeError('[Gelatin] buildCdlodTerrainFieldWgsl requires a defineMaterial() material or fieldGraph with WGSL.');
+  const fields = extractFieldUniforms(graph);
+  const liveWgsl = withLiveUniforms(graph.wgsl, fields);
+  return buildCustomFieldPbrWgsl(liveWgsl, 'terrain', {
+    ast: graph.ast,
+    uniforms: graph.uniforms,
+    hasAnalyticalHeightGrad: graph.hasAnalyticalHeightGrad,
+    heightGradFn: graph.heightGradFn,
+    displacementSpace: graph.vertexCompiled?.displacementSpace,
+    hasThickness: graph.hasThickness,
+    hasClearcoatIor: graph.hasClearcoatIor,
+    hasClearcoatNormal: graph.hasClearcoatNormal,
+    normalSpace: graph.normalSpace,
+    heightUnits: fieldGraphOrMat?.heightUnits ?? graph.heightUnits,
+    textures: graph.textures,
+    texturesUsed: graph.texturesUsed,
+    ...(opts ?? null),
+    terrainG1: TERRAIN_SAMPLE_WGSL,
+  });
+}
+
 /**
  * Build the shared unit CDLOD grid vertex (`vec2f(ix, iz)`) & uniform-diagonal index buffer.
  * Uniform diagonal `(v00, v01, v11) + (v00, v11, v10)` guarantees exact crack-free collapse
@@ -312,21 +414,36 @@ export class CdlodTerrainGpuPass {
     this.maxPatches = Math.max(64, opts.maxPatches ?? 512);
     this.castShadow = opts.castShadow !== false;
     this._onBeforeRender = typeof opts.onBeforeRender === 'function' ? opts.onBeforeRender : null;
+    this._worldOriginX = Number(opts.worldOriginX ?? 0);
+    this._worldOriginZ = Number(opts.worldOriginZ ?? 0);
+    this._worldSize = Math.max(1e-4, Number(opts.worldSize ?? 4096));
     this.patchCount = 0;
     this._disposed = false;
 
-    const mat = opts.material ?? {};
-    const low = mat.lowColor ?? [0.22, 0.30, 0.16];
-    const rock = mat.rockColor ?? [0.36, 0.34, 0.31];
-    const snow = mat.snowColor ?? [0.88, 0.90, 0.94];
-    this._uniF32 = new Float32Array(16);
+    this._rawMaterial = opts.material ?? {};
+    this._materialMode = classifyTerrainMaterial(this._rawMaterial);
+    this._materialSource = null;
+    this._materialId = null;
+    this._boundWorld = null;
+    this._worldMat = null;
+    this._worldMatOwnedRef = false;
+    this._needsGroup2 = false;
+    this._registeredMode = null;
+    this._registeredGroup2Layout = null;
+    this._registeredFieldHash = null;
+    this._registeredDoubleSided = false;
+    this._syncWait = null;
+
+    this._uniF32 = new Float32Array(20);
     this._uniF32[0] = this.tileResolution - 1;
     this._uniF32[1] = 1 / (this.tileResolution - 1);
     this._uniF32[2] = this.tileResolution;
     this._uniF32[3] = Number(opts.heightScale ?? 1.0);
-    this._uniF32[4] = low[0] ?? 0.22; this._uniF32[5] = low[1] ?? 0.30; this._uniF32[6] = low[2] ?? 0.16; this._uniF32[7] = Number(mat.roughness ?? 0.84);
-    this._uniF32[8] = rock[0] ?? 0.36; this._uniF32[9] = rock[1] ?? 0.34; this._uniF32[10] = rock[2] ?? 0.31; this._uniF32[11] = Number(mat.slopeThreshold ?? 0.35);
-    this._uniF32[12] = snow[0] ?? 0.88; this._uniF32[13] = snow[1] ?? 0.90; this._uniF32[14] = snow[2] ?? 0.94; this._uniF32[15] = Number(mat.snowAltitude ?? 180.0);
+    this._writeBiomeDefaults(this._materialMode === 'biome' ? this._rawMaterial : {});
+    this._uniF32[16] = -this._worldOriginX;
+    this._uniF32[17] = -this._worldOriginZ;
+    this._uniF32[18] = 1 / this._worldSize;
+    this._uniF32[19] = 0;
 
     this._grid = buildCdlodGridBuffers(this.tileResolution);
     this._vb = null;
@@ -344,6 +461,28 @@ export class CdlodTerrainGpuPass {
     if (this.device) this._initGpu();
   }
 
+  _writeBiomeDefaults(mat = {}) {
+    const low = mat?.lowColor ?? [0.22, 0.30, 0.16];
+    const rock = mat?.rockColor ?? [0.36, 0.34, 0.31];
+    const snow = mat?.snowColor ?? [0.88, 0.90, 0.94];
+    this._uniF32[4] = low[0] ?? 0.22; this._uniF32[5] = low[1] ?? 0.30; this._uniF32[6] = low[2] ?? 0.16; this._uniF32[7] = Number(mat?.roughness ?? 0.84);
+    this._uniF32[8] = rock[0] ?? 0.36; this._uniF32[9] = rock[1] ?? 0.34; this._uniF32[10] = rock[2] ?? 0.31; this._uniF32[11] = Number(mat?.slopeThreshold ?? 0.35);
+    this._uniF32[12] = snow[0] ?? 0.88; this._uniF32[13] = snow[1] ?? 0.90; this._uniF32[14] = snow[2] ?? 0.94; this._uniF32[15] = Number(mat?.snowAltitude ?? 180.0);
+  }
+
+  /** Active terrain material mode (`'biome' | 'pbr' | 'field'`). */
+  getMaterialMode() {
+    return this._materialMode;
+  }
+
+  /** Resolves once initial material sync (e.g. `defineMaterial` uniforms/textures) and trimmed pipelines complete. */
+  whenReady() {
+    const sync = this._syncWait;
+    const pipesIdle = this.renderer?._pipes?.idle?.();
+    if (!sync && !pipesIdle) return Promise.resolve(this);
+    return Promise.all([sync, pipesIdle]).then(() => this);
+  }
+
   /** Read the renderer's active RTE origin (`[0, 0, 0]` when RTE is inactive). */
   getActiveOrigin64() {
     const r = this.renderer;
@@ -352,49 +491,165 @@ export class CdlodTerrainGpuPass {
     return r.getFloatingOrigin?.()?.rteOrigin64 ?? ZERO_ORIGIN64;
   }
 
-  _initGpu() {
-    const d = this.device;
-    const VF = GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT;
-    const V = GPUShaderStage.VERTEX;
+  _syncWorldMatUniform(origin64) {
+    const rx = (origin64?.[0] ?? 0) - this._worldOriginX;
+    const rz = (origin64?.[2] ?? 0) - this._worldOriginZ;
+    const invS = 1 / this._worldSize;
+    const slot = this._worldMat ? this._worldMat.slot : 0;
+    if (this._uniF32[16] !== rx || this._uniF32[17] !== rz || this._uniF32[18] !== invS || this._uniF32[19] !== slot) {
+      this._uniF32[16] = rx;
+      this._uniF32[17] = rz;
+      this._uniF32[18] = invS;
+      this._uniF32[19] = slot;
+      if (this.device && this._uniBuf && !this._disposed) {
+        this.device.queue.writeBuffer(this._uniBuf, 64, this._uniF32, 16, 4);
+      }
+    }
+  }
 
-    this._vb = d.createBuffer({ label: `${this.id}-grid-vb`, size: this._grid.vertices.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
-    d.queue.writeBuffer(this._vb, 0, this._grid.vertices);
+  _releaseWorldMaterial() {
+    const w = this._boundWorld, m = this._worldMat;
+    if (w && m && this._worldMatOwnedRef && !w.disposed) {
+      m.users = Math.max(0, (m.users | 0) - 1);
+      w.freeMaterial?.(m);
+    }
+    this._boundWorld = null;
+    this._worldMat = null;
+    this._worldMatOwnedRef = false;
+  }
 
-    const ibSize = Math.ceil(this._grid.indices.byteLength / 4) * 4;
-    this._ib = d.createBuffer({ label: `${this.id}-grid-ib`, size: ibSize, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST });
-    if (this._grid.indices.byteLength === ibSize) {
-      d.queue.writeBuffer(this._ib, 0, this._grid.indices);
-    } else {
-      const padded = new Uint8Array(ibSize);
-      padded.set(new Uint8Array(this._grid.indices.buffer, this._grid.indices.byteOffset, this._grid.indices.byteLength));
-      d.queue.writeBuffer(this._ib, 0, padded);
+  _getMaterialTraits() {
+    const m = this._worldMat;
+    if (!m) return 0;
+    let bits = m.localTraits ?? 0;
+    if (m.textures || m.look?.texture !== null) bits |= PICTURES_BIT;
+    if (m.look?.lightmapTexture != null) bits |= LIGHTMAP_BIT;
+    return bits;
+  }
+
+  _bindMaterialToWorld(explicitWorld = null, flushSync = true) {
+    if (this._disposed) return;
+    this._releaseWorldMaterial();
+    const rawMode = classifyTerrainMaterial(this._rawMaterial);
+    if (rawMode === 'biome') {
+      this._materialMode = 'biome';
+      this._needsGroup2 = false;
+      this._materialId = null;
+      this._writeBiomeDefaults(this._rawMaterial);
+      this._uniF32[19] = 0;
+      if (this.device && this._uniBuf) this.device.queue.writeBuffer(this._uniBuf, 0, this._uniF32);
+      return;
     }
 
-    this._uniBuf = d.createBuffer({ label: `${this.id}-uni`, size: CDLOD_UNIFORM_BYTES, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-    d.queue.writeBuffer(this._uniBuf, 0, this._uniF32);
+    const r = this.renderer;
+    let w = explicitWorld ?? r?._world ?? null;
+    if (!w && typeof r?._ensureWorld === 'function') {
+      r._ensureWorld();
+      w = r._world;
+    }
+    if (!w || typeof w.materialOf !== 'function') {
+      warnOnce(`CDLOD terrain "${this.id}": full PBR/defineMaterial shading requires a full WebGpuCinemaRenderer scene; falling back to biome mode.`);
+      this._materialMode = 'biome';
+      this._needsGroup2 = false;
+      return;
+    }
 
-    this._patchBuf = d.createBuffer({ label: `${this.id}-patches`, size: this.maxPatches * CDLOD_PATCH_STRIDE_BYTES, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-    this._heightAtlas = d.createTexture({
-      label: `${this.id}-height-atlas`,
-      size: [this.tileResolution, this.tileResolution, this.atlasCapacity],
-      format: 'r32float',
-      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
-    });
-    this._heightAtlasView = this._heightAtlas.createView({ dimension: '2d-array' });
+    this._boundWorld = w;
+    let m = null;
+    if (typeof this._rawMaterial === 'string' || typeof this._rawMaterial === 'number') {
+      this._materialId = this._rawMaterial;
+      m = w.findMaterial?.(this._rawMaterial) ?? null;
+      if (!m) {
+        // Scene material not declared yet (e.g. createCdlodTerrain called before setScene); wait for onSceneChanged.
+        this._materialMode = 'pbr';
+        this._needsGroup2 = false;
+        this._uniF32[19] = 0;
+        if (this.device && this._uniBuf) this.device.queue.writeBuffer(this._uniBuf, 64, this._uniF32, 16, 4);
+        return;
+      }
+      m.users++;
+      this._worldMatOwnedRef = true;
+    } else {
+      if (!this._materialSource) {
+        this._materialSource = this._rawMaterial.id != null
+          ? this._rawMaterial
+          : { ...this._rawMaterial, id: `__g4_terrain_mat_${this.id}__` };
+      }
+      m = w.materialOf(this._materialSource);
+      m.users++;
+      this._worldMatOwnedRef = true;
+      this._materialId = m.id ?? m.label;
+    }
 
-    const bglEntries = [
-      { binding: 0, visibility: VF, buffer: { type: 'uniform' } },
-      { binding: 1, visibility: V, buffer: { type: 'read-only-storage' } },
-      { binding: 2, visibility: VF, texture: { sampleType: 'unfilterable-float', viewDimension: '2d-array' } },
-    ];
+    this._worldMat = m;
+    const graph = m.look?.fieldGraph?.wgsl ? m.look.fieldGraph : null;
+    this._materialMode = graph ? 'field' : 'pbr';
+    if (graph) {
+      const fields = extractFieldUniforms(graph);
+      const extSpecs = resolveExtTexSpecs(w, graph, m.label);
+      this._needsGroup2 = fields.length > 0 || extSpecs.length > 0;
+    } else {
+      this._needsGroup2 = false;
+    }
+
+    this._syncWorldMatUniform(this.getActiveOrigin64());
+    if (flushSync && typeof r?._sync === 'function') {
+      this._syncWait = r._sync();
+    }
+  }
+
+  _onSceneChanged(world) {
+    if (this._disposed || !world) return;
+    if (classifyTerrainMaterial(this._rawMaterial) === 'biome') return;
+    const prevMode = this._registeredMode;
+    const prevHash = this._registeredFieldHash;
+    const prevDs = this._registeredDoubleSided;
+    const prevG2 = this._registeredGroup2Layout;
+    this._bindMaterialToWorld(world, false);
+    const curGraph = this._worldMat?.look?.fieldGraph?.wgsl ? this._worldMat.look.fieldGraph : null;
+    const curHash = curGraph ? (curGraph.hash ?? curGraph.wgsl) : null;
+    const curDs = Boolean(this._worldMat?.look?.doubleSided);
+    const curG2 = this._resolveFieldGroup2Layout(world, curGraph);
+    if (this._materialMode !== prevMode || curHash !== prevHash || curDs !== prevDs || curG2 !== prevG2) {
+      this._registerRenderPass();
+    }
+  }
+
+  _resolveFieldGroup2Layout(world, graph) {
+    if (!graph?.wgsl || !this.device || !this.renderer?._pipes?.layouts) return null;
+    const fields = extractFieldUniforms(graph);
+    const extSpecs = resolveExtTexSpecs(world ?? this.renderer?._world, graph, this._worldMat?.label ?? this.id);
+    if (!fields.length && !extSpecs.length) return null;
+    return getFieldGroup2Layout(this.device, this.renderer._pipes.layouts, extSpecs);
+  }
+
+  _registerRenderPass() {
+    if (this._disposed || !this.device || typeof this.renderer?.addRenderPass !== 'function') return;
+    const V = GPUShaderStage.VERTEX;
+    const VF = GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT;
     const vbLayout = [{
       arrayStride: 8,
       stepMode: 'vertex',
       attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x2' }],
     }];
 
-    if (typeof this.renderer?.addRenderPass === 'function') {
-      this.renderer.addRenderPass({
+    const mode = this._materialMode;
+    const r = this.renderer;
+    const w = this._boundWorld ?? r?._world ?? null;
+    const pipes = r?._pipes ?? null;
+
+    if (mode === 'biome') {
+      // heightAtlas is vertex-only (saves 1 FS texture slot: 12/16 total).
+      const bglEntries = [
+        { binding: 0, visibility: VF, buffer: { type: 'uniform' } },
+        { binding: 1, visibility: V, buffer: { type: 'read-only-storage' } },
+        { binding: 2, visibility: V, texture: { sampleType: 'unfilterable-float', viewDimension: '2d-array' } },
+      ];
+      this._registeredMode = 'biome';
+      this._registeredGroup2Layout = null;
+      this._registeredFieldHash = null;
+      this._registeredDoubleSided = false;
+      r.addRenderPass({
         id: this._renderPassId,
         stage: 'postOpaque',
         wgsl: CDLOD_TERRAIN_WGSL,
@@ -430,7 +685,160 @@ export class CdlodTerrainGpuPass {
           pass.drawIndexed(this._grid.indexCount, this.patchCount, 0, 0, 0);
         },
       });
+      return;
     }
+
+    // Full ordinary PBR or defineMaterial() pass: @group(1) bindings are strictly vertex-only
+    // -> 0 extra fragment textures/storage/uniforms (identical 12/5/3 slot budget to ordinary meshes!).
+    const fullBglEntries = [
+      { binding: 0, visibility: V, buffer: { type: 'uniform' } },
+      { binding: 1, visibility: V, buffer: { type: 'read-only-storage' } },
+      { binding: 2, visibility: V, texture: { sampleType: 'unfilterable-float', viewDimension: '2d-array' } },
+    ];
+    const doubleSided = Boolean(this._worldMat?.look?.doubleSided);
+    let wgsl = CDLOD_TERRAIN_PBR_WGSL;
+    let group2Layout = null;
+    let fieldHash = null;
+    let fieldBroken = false;
+
+    if (mode === 'field' && this._worldMat?.look?.fieldGraph?.wgsl) {
+      const graph = this._worldMat.look.fieldGraph;
+      const lightExtActive = Boolean(w?._lightExtActive || (pipes?.traits >= 0 && (pipes.traits & LIGHT_EXT_BIT)));
+      const sunVisActive = Boolean(pipes?._sunVisActive);
+      const extSpecs = resolveExtTexSpecs(w ?? pipes, graph, this._worldMat.label);
+      const ov = extSpecs._overflow;
+      if (ov) {
+        const sampledDropped = ov.dropped.filter((raw) => {
+          const wn = String(raw).replace(/[^A-Za-z0-9_]/g, '_');
+          return (Array.isArray(graph.texturesUsed) && graph.texturesUsed.some((u) => u?.texture === wn))
+            || new RegExp(`\\b${wn}\\b`).test(graph.wgsl || '');
+        });
+        if (sampledDropped.length) {
+          warnOnce(`CDLOD terrain "${this.id}": defineMaterial external texture(s) [${sampledDropped.join(', ')}] exceed WebGPU 1.0 per-stage limit (${ov.maxTex}); falling back to PBR shading.`);
+          fieldBroken = true;
+        }
+      }
+      if (!fieldBroken) {
+        group2Layout = this._resolveFieldGroup2Layout(w, graph);
+        const hu = this._worldMat.look.heightUnits ?? graph.heightUnits;
+        fieldHash = `${graph.hash ?? graph.wgsl}|${hu ?? ''}`;
+        wgsl = buildCdlodTerrainFieldWgsl(graph, { extTextures: extSpecs, lightExtActive, sunVisActive, heightUnits: hu });
+      }
+    }
+
+    this._registeredMode = fieldBroken ? 'pbr' : mode;
+    this._registeredGroup2Layout = group2Layout;
+    this._registeredFieldHash = fieldHash;
+    this._registeredDoubleSided = doubleSided;
+
+    r.addRenderPass({
+      id: this._renderPassId,
+      stage: 'postOpaque',
+      wgsl,
+      vertexEntry: 'vs_terrain',
+      fragmentEntry: 'fs_pbr',
+      directFragmentEntry: 'fs_pbr_direct',
+      includeMainSceneBindGroup: true,
+      bindGroupLayoutEntries: fullBglEntries,
+      ...(group2Layout ? { extraBindGroupLayouts: [group2Layout] } : null),
+      vertexBuffers: vbLayout,
+      cullMode: doubleSided ? 'none' : 'back',
+      frontFace: 'ccw',
+      depthWrite: true,
+      depthCompare: 'greater-equal',
+      traits: () => this._getMaterialTraits(),
+      onSceneChanged: (newWorld) => this._onSceneChanged(newWorld),
+      onDdgiChanged: () => this._registerRenderPass(),
+      createResources: ({ device, bindGroupLayout }) => {
+        this._bg = device.createBindGroup({
+          layout: bindGroupLayout,
+          entries: [
+            { binding: 0, resource: { buffer: this._uniBuf } },
+            { binding: 1, resource: { buffer: this._patchBuf } },
+            { binding: 2, resource: this._heightAtlasView },
+          ],
+        });
+        return { bindGroup: this._bg };
+      },
+      updateUniforms: () => {
+        const origin64 = this.getActiveOrigin64();
+        this._onBeforeRender?.(origin64);
+        if (this.renderer?._world && this._boundWorld !== this.renderer._world) {
+          this._onSceneChanged(this.renderer._world);
+        }
+        this._syncWorldMatUniform(origin64);
+      },
+      draw: (pass, ctx) => {
+        if (this._disposed || this.patchCount <= 0 || !this._bg) return;
+        const activePipes = this.renderer?._pipes;
+        const activeBg = this.renderer?._bg;
+        const g2Bg = this._registeredMode === 'field' ? (this._worldMat?.uniformGroup ?? null) : null;
+        if (this._registeredMode === 'field' && this._needsGroup2) {
+          if (!g2Bg) return;
+          if (this._registeredGroup2Layout && g2Bg.layout && g2Bg.layout !== this._registeredGroup2Layout) {
+            this._registerRenderPass();
+            this.renderer?.opts?.onNeedsFrame?.();
+            return;
+          }
+        }
+        if (activePipes && ctx?.pipeline) {
+          const ok = bindPipelineGroups23(
+            pass,
+            activePipes,
+            ctx.pipeline,
+            g2Bg,
+            activeBg?.empty ?? null,
+            (layout) => this.renderer._getGroup3ForLayout(layout),
+          );
+          if (!ok) return;
+        } else if (g2Bg) {
+          pass.setBindGroup(2, g2Bg);
+        }
+        pass.setBindGroup(1, this._bg);
+        pass.setVertexBuffer(0, this._vb);
+        pass.setIndexBuffer(this._ib, this._grid.indexFormat);
+        pass.drawIndexed(this._grid.indexCount, this.patchCount, 0, 0, 0);
+      },
+    });
+  }
+
+  _initGpu() {
+    const d = this.device;
+    const V = GPUShaderStage.VERTEX;
+
+    this._vb = d.createBuffer({ label: `${this.id}-grid-vb`, size: this._grid.vertices.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+    d.queue.writeBuffer(this._vb, 0, this._grid.vertices);
+
+    const ibSize = Math.ceil(this._grid.indices.byteLength / 4) * 4;
+    this._ib = d.createBuffer({ label: `${this.id}-grid-ib`, size: ibSize, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST });
+    if (this._grid.indices.byteLength === ibSize) {
+      d.queue.writeBuffer(this._ib, 0, this._grid.indices);
+    } else {
+      const padded = new Uint8Array(ibSize);
+      padded.set(new Uint8Array(this._grid.indices.buffer, this._grid.indices.byteOffset, this._grid.indices.byteLength));
+      d.queue.writeBuffer(this._ib, 0, padded);
+    }
+
+    this._uniBuf = d.createBuffer({ label: `${this.id}-uni`, size: CDLOD_UNIFORM_BYTES, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    d.queue.writeBuffer(this._uniBuf, 0, this._uniF32);
+
+    this._patchBuf = d.createBuffer({ label: `${this.id}-patches`, size: this.maxPatches * CDLOD_PATCH_STRIDE_BYTES, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    this._heightAtlas = d.createTexture({
+      label: `${this.id}-height-atlas`,
+      size: [this.tileResolution, this.tileResolution, this.atlasCapacity],
+      format: 'r32float',
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+    });
+    this._heightAtlasView = this._heightAtlas.createView({ dimension: '2d-array' });
+
+    const vbLayout = [{
+      arrayStride: 8,
+      stepMode: 'vertex',
+      attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x2' }],
+    }];
+
+    this._bindMaterialToWorld(null, true);
+    this._registerRenderPass();
 
     if (this.castShadow && typeof this.renderer?.addShadowPass === 'function') {
       const shBglEntries = [
@@ -527,11 +935,70 @@ export class CdlodTerrainGpuPass {
     }
   }
 
+  /** Swap the terrain material at runtime between legacy biome, ordinary PBR, and `defineMaterial()`. */
+  setMaterial(material = {}) {
+    if (this._disposed) return false;
+    this._rawMaterial = material ?? {};
+    this._materialSource = null;
+    this._bindMaterialToWorld(null, true);
+    this._registerRenderPass();
+    this.renderer?.opts?.onNeedsFrame?.();
+    return true;
+  }
+
+  /** Update properties on the active terrain material live (biome params or PBR material patch). */
+  updateMaterial(patch = {}) {
+    if (this._disposed || !patch || typeof patch !== 'object') return false;
+    if (this._materialMode === 'biome') {
+      this.setMaterialParams(patch);
+      this.renderer?.opts?.onNeedsFrame?.();
+      return true;
+    }
+    if (this.renderer?._world && this._boundWorld !== this.renderer._world) {
+      this._onSceneChanged(this.renderer._world);
+    }
+    if (this._materialId == null || typeof this.renderer?.updateMaterial !== 'function') return false;
+    const prevDs = Boolean(this._worldMat?.look?.doubleSided);
+    const ok = this.renderer.updateMaterial(this._materialId, patch);
+    if (ok) {
+      if (this._worldMat?.source) this._materialSource = this._worldMat.source;
+      this.renderer._sync?.();
+      if (Boolean(this._worldMat?.look?.doubleSided) !== prevDs) this._registerRenderPass();
+      this.renderer.opts?.onNeedsFrame?.();
+    }
+    return ok;
+  }
+
+  /** Update a live `defineMaterial()` uniform on the terrain in O(1). */
+  setUniform(name, value) {
+    if (this._disposed || this._materialMode !== 'field' || this._materialId == null) return false;
+    if (this.renderer?._world && this._boundWorld !== this.renderer._world) {
+      this._onSceneChanged(this.renderer._world);
+    }
+    if (typeof this.renderer?.setUniform !== 'function') return false;
+    const ok = this.renderer.setUniform(this._materialId, name, value);
+    if (ok) this.renderer.opts?.onNeedsFrame?.();
+    return ok;
+  }
+
+  /** Bind or hot-swap external 2D/3D/cube `GPUTextureView`s for a `defineMaterial({ textures })` terrain material. */
+  setMaterialTextures(viewsMap) {
+    if (this._disposed || this._materialMode !== 'field' || this._materialId == null) return false;
+    if (this.renderer?._world && this._boundWorld !== this.renderer._world) {
+      this._onSceneChanged(this.renderer._world);
+    }
+    if (typeof this.renderer?.setMaterialTextures !== 'function') return false;
+    const ok = this.renderer.setMaterialTextures(this._materialId, viewsMap);
+    if (ok) this.renderer.opts?.onNeedsFrame?.();
+    return ok;
+  }
+
   dispose() {
     if (this._disposed) return;
     this._disposed = true;
     this._onBeforeRender = null;
     this.patchCount = 0;
+    this._releaseWorldMaterial();
     this.renderer?.removeCustomPass?.(this._renderPassId);
     this.renderer?.removeCustomPass?.(this._shadowPassId);
     for (const r of [this._vb, this._ib, this._uniBuf, this._patchBuf, this._heightAtlas]) {

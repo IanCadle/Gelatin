@@ -666,7 +666,7 @@ export function runPostRenderPasses(r, enc, baseCtx, applyViewport = null) {
     }
     const p = enc.beginRenderPass({ ...(tsW ?? {}), colorAttachments: [{ view: rt.hv, loadOp: 'load', storeOp: 'store' }], ...(dsAtt ? { depthStencilAttachment: dsAtt } : null) });
     applyViewport?.(p);
-    const pipe = c.desc?.traits ? pipes.trimmed(`pass ${c.serial}`, c.pipeline, () => c.described) : c.pipeline;
+    const pipe = c.desc?.traits ? pipes.trimmed(`pass ${c.serial}`, c.pipeline, c.describedFn ?? (() => c.described)) : c.pipeline;
     p.setPipeline(pipe);
     if (c.stencilRef != null && r._stencilActive) p.setStencilReference?.(c.stencilRef);
     if (c.includeMainSceneBindGroup) p.setBindGroup(0, bg.mainScene);
@@ -1021,12 +1021,17 @@ export function runAddPass(r, kind, idOrDesc, opts, BLEND, shaderProblem) {
   const first = kind === 'shadow' ? l.sh : kind === 'compute' ? null : all ? l.mainScene : frame ? l.frameOnly : null;
   const depthFmt = kind === 'shadow' ? 'depth16unorm' : kind === 'render' ? (r._depthFormat ?? (r._stencilActive ? 'depth24plus-stencil8' : 'depth32float')) : 'depth32float';
   const stCfg = kind === 'render' && depthFmt === 'depth24plus-stencil8' ? resolveCustomStencil(desc.stencil) : null;
-  let pipeline = desc.pipeline ?? null, directPipeline = desc.directPipeline ?? null, directDescribed = null, own = null, directOwn = null, module = null, problem = null, described = null, autoDirectConflict = false;
+  let pipeline = desc.pipeline ?? null, directPipeline = desc.directPipeline ?? null, directDescribed = null, describedFn = null, directDescribedFn = null, own = null, directOwn = null, module = null, problem = null, described = null, autoDirectConflict = false;
   if (desc.wgsl && !pipeline) {
     d.pushErrorScope?.('validation');
-    module = rememberShaderCode(d.createShaderModule({ code: desc.wgsl }), desc.wgsl);
+    const makeMod = (codeStr) => (kind === 'render' && r._pipes?.ddgiWgsl && codeStr.includes('/*G4_DDGI_FN*/')
+      ? r._pipes._mod(codeStr)
+      : rememberShaderCode(d.createShaderModule({ code: codeStr }), codeStr));
+    module = makeMod(desc.wgsl);
     own = Array.isArray(desc.bindGroupLayoutEntries) ? d.createBindGroupLayout({ entries: desc.bindGroupLayoutEntries }) : null;
-    const groups = [first, own].filter(Boolean), layout = groups.length ? d.createPipelineLayout({ bindGroupLayouts: groups }) : 'auto';
+    const extraBgls = Array.isArray(desc.extraBindGroupLayouts) ? desc.extraBindGroupLayouts.filter(Boolean) : [];
+    const groups = [first, own, ...extraBgls].filter(Boolean), layout = groups.length ? d.createPipelineLayout({ bindGroupLayouts: groups }) : 'auto';
+    if (layout !== 'auto') r._pipes?._plGroups?.set(layout, groups);
     if (kind === 'compute') pipeline = d.createComputePipeline({ layout, compute: { module, entryPoint: desc.entryPoint ?? 'main' } });
     else {
       const blend = typeof desc.blend === 'string' ? BLEND[desc.blend] : desc.blend ?? undefined;
@@ -1043,9 +1048,12 @@ export function runAddPass(r, kind, idOrDesc, opts, BLEND, shaderProblem) {
       const useDepth = !(kind === 'render' && stage === 'postProcess' && !desc.depthCompare && !desc.depthWrite && !desc.stencil);
       const writeMask = kind === 'render' && (desc.colorWrite === false || desc.writeMask != null) ? (desc.writeMask != null ? desc.writeMask : 0) : undefined;
       const targetExtra = { ...(blend ? { blend } : null), ...(writeMask !== undefined ? { writeMask } : null) };
-      const passTraits = kind === 'render' && desc.traits && r._pipes && r._pipes.traits >= 0 ? (r._pipes.traits | (desc.traits() || 0)) : -1;
+      const passTraits = kind === 'render' && desc.traits && r._pipes && r._pipes.traits >= 0 ? (r._pipes.traits | (typeof desc.traits === 'function' ? (desc.traits() || 0) : 0)) : -1;
       const baseConsts = passTraits >= 0 ? traitConstants(passTraits) : null;
       const fc = fragment && baseConsts ? filterStageConstants(module, fragment, baseConsts) : undefined;
+      const mkDescFn = (baseDesc, codeStr) => Object.assign((overrideMod = null) => (overrideMod
+        ? { ...baseDesc, vertex: { ...baseDesc.vertex, module: overrideMod }, ...(baseDesc.fragment ? { fragment: { ...baseDesc.fragment, module: overrideMod } } : null) }
+        : baseDesc), { fs: baseDesc.fragment?.entryPoint ?? null, code: codeStr });
       described = {
         layout, vertex: { module, entryPoint: desc.vertexEntry ?? entry[0], buffers: desc.vertexBuffers ?? [] },
         ...(fragment ? { fragment: { module, entryPoint: fragment, ...(fc ? { constants: fc } : null), targets: kind === 'shadow' ? [] : [{ format: kind === 'pick' ? 'r32uint' : 'rgba16float', ...targetExtra }] } } : {}),
@@ -1053,9 +1061,15 @@ export function runAddPass(r, kind, idOrDesc, opts, BLEND, shaderProblem) {
         ...(useDepth ? { depthStencil: { format: depthFmt, ...depth, ...(stCfg ? { stencilFront: stCfg.stencilFront, stencilBack: stCfg.stencilBack, stencilReadMask: stCfg.stencilReadMask, stencilWriteMask: stCfg.stencilWriteMask } : null) } } : {}),
         ...(kind === 'render' ? { multisample: desc.multisample ?? { count: stage === 'transparent' || stage === 'postProcess' ? 1 : r._settings.msaa } } : {}),
       };
-      pipeline = d.createRenderPipeline(described);
+      if (kind === 'render' && desc.traits) describedFn = mkDescFn(described, desc.wgsl);
+      const initDesc = describedFn && passTraits >= 0 ? r._pipes._desc(describedFn, passTraits) : described;
+      const initFc = initDesc !== described && initDesc.fragment && baseConsts ? filterStageConstants(initDesc.fragment.module, initDesc.fragment.entryPoint, baseConsts) : undefined;
+      const pipeDesc = initFc ? { ...initDesc, fragment: { ...initDesc.fragment, constants: initFc } } : initDesc;
+      pipeline = d.createRenderPipeline(pipeDesc);
+      r._pipes?.tagPipeline?.(pipeline, pipeDesc.layout);
       if (supportsDirect && !directPipeline) {
-        const dMod = desc.directWgsl ? rememberShaderCode(d.createShaderModule({ code: desc.directWgsl }), desc.directWgsl) : module;
+        const dCode = desc.directWgsl ?? desc.wgsl;
+        const dMod = desc.directWgsl ? makeMod(desc.directWgsl) : module;
         const dEp = desc.directFragmentEntry ?? fragment;
         const dfc = dEp && baseConsts ? filterStageConstants(dMod, dEp, baseConsts) : undefined;
         directDescribed = {
@@ -1063,7 +1077,12 @@ export function runAddPass(r, kind, idOrDesc, opts, BLEND, shaderProblem) {
           vertex: { ...described.vertex, module: dMod },
           fragment: { module: dMod, entryPoint: dEp, ...(dfc ? { constants: dfc } : null), targets: [{ format: r.swapFormat, ...targetExtra }] },
         };
-        directPipeline = d.createRenderPipeline(directDescribed);
+        if (kind === 'render' && desc.traits) directDescribedFn = mkDescFn(directDescribed, dCode);
+        const initDirect = directDescribedFn && passTraits >= 0 ? r._pipes._desc(directDescribedFn, passTraits) : directDescribed;
+        const initDFc = initDirect !== directDescribed && initDirect.fragment && baseConsts ? filterStageConstants(initDirect.fragment.module, initDirect.fragment.entryPoint, baseConsts) : undefined;
+        const dPipeDesc = initDFc ? { ...initDirect, fragment: { ...initDirect.fragment, constants: initDFc } } : initDirect;
+        directPipeline = d.createRenderPipeline(dPipeDesc);
+        r._pipes?.tagPipeline?.(directPipeline, dPipeDesc.layout);
         autoDirectConflict = layout === 'auto' && (/@group\s*\(\s*\d+\s*\)/.test(desc.wgsl) || Boolean(desc.directWgsl && /@group\s*\(\s*\d+\s*\)/.test(desc.directWgsl)));
       }
     }
@@ -1089,7 +1108,7 @@ export function runAddPass(r, kind, idOrDesc, opts, BLEND, shaderProblem) {
     r._ensureOptionalTargets(true);
   }
   const entry = {
-    id: desc.id, kind, desc, pipeline, described, directPipeline, directDescribed, supportsDirect, serial: ++r._passCount, bindGroupLayout: own, directBindGroupLayout: directOwn, broken: false, stage, depthWrite: Boolean(desc.depthWrite),
+    id: desc.id, kind, desc, pipeline, described, describedFn, directPipeline, directDescribed, directDescribedFn, supportsDirect, serial: ++r._passCount, bindGroupLayout: own, directBindGroupLayout: directOwn, broken: false, stage, depthWrite: Boolean(desc.depthWrite),
     stencilRef: stCfg ? stCfg.reference : (desc.stencil?.reference != null ? (desc.stencil.reference & 255) : null),
     stencilWriteMask: stCfg ? stCfg.stencilWriteMask : 0,
     needsOpaqueColor: Boolean(desc.needsOpaqueColor), needsDepth: Boolean(desc.needsDepth), needsVelocity: Boolean(desc.needsVelocity),
@@ -3779,6 +3798,7 @@ export function runSetSceneOp(r, input, { asScene, normalizeEnvironment, loadHdr
   r._resetOrigin(r.opts.floatingOrigin?.update ? r.opts.floatingOrigin : { sectorSize: r._floatingOrigin.sectorSize });
   r._prevViewProj64 = null;
   try { r._world = r._makeWorld(scene); } catch (e) { r._world = r._makeWorld({ objects: [] }); r._sync(); throw e; }
+  for (const c of [...r._passes.render.values()]) c.desc?.onSceneChanged?.(r._world);
   r._world.motionActive = r._motionRequests > 0 || Boolean(r._settings.taa);
   const wantStencil = r._worldNeedsStencil();
   r._ensureStencilFormat(wantStencil);
@@ -3826,7 +3846,15 @@ export function runSetSceneOp(r, input, { asScene, normalizeEnvironment, loadHdr
   const lists = r._world.lists, direct = r._canUseDirectPath(lists, r._working('render'), {}, null);
   const { trimNeed, plainNeed } = planBootPipesOp(r, direct, lists, DIRECT_PIPE_RE, DIRECT_SCATTER_RE, ZPRE_MAP, MAX_UNIFORM_LIGHTS);
   const trimU = [...new Set(trimNeed)];
-  bootWaits.push(syncWait, lxWait ? lxWait.then(() => (!r.disposed && !r.deviceLost && r._pipes && r._world ? r._pipes.ensureTrimmed(trimU, r._world.traits) : undefined)) : r._pipes.ensureTrimmed(trimU, r._world.traits));
+  const warmCustomPasses = () => {
+    if (r.disposed || r.deviceLost || !r._pipes || !r._world) return;
+    for (const c of r._working('render')) {
+      if (!c.desc?.traits) continue;
+      if (direct && c.directPipeline && c.directDescribedFn) r._pipes.trimmed(`passD ${c.serial}`, c.directPipeline, c.directDescribedFn);
+      else if (c.pipeline && c.describedFn) r._pipes.trimmed(`pass ${c.serial}`, c.pipeline, c.describedFn);
+    }
+  };
+  bootWaits.push(syncWait, lxWait ? lxWait.then(() => { warmCustomPasses(); return !r.disposed && !r.deviceLost && r._pipes && r._world ? r._pipes.ensureTrimmed(trimU, r._world.traits) : undefined; }) : (warmCustomPasses(), r._pipes.ensureTrimmed(trimU, r._world.traits)));
   if (!direct || wantStencil) {
     bootWaits.push(loadHdrFrame().then(() => {
       if (!r.disposed && !r.deviceLost && r._pipes) { r._ensureOptionalTargets(!direct); r._bind(); }
