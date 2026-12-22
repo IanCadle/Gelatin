@@ -22,9 +22,10 @@ function scatterData(instances, capacity = 0) {
   instances.forEach(({ matrix: m, seed, bend, tint, slot }, i) => {
     const base = 14 * (capacity ? slot : i);
     for (let r = 0; r < 3; r++) for (let c = 0; c < 4; c++) d[base + r * 4 + c] = m[c * 4 + r];
-    // Negative integers -1..-32768 hold every RGB555 tint exactly.
+    // Negative integers -(1 + rgb555 + bend8 * 32768) hold RGB555 tint + 8-bit bend exactly in float32 (<= 2^23); bend=0 matches -1..-32768.
     d[base + 12] = seed;
-    d[base + 13] = tint ? -1 - Math.round((tint[0] * 1024 + tint[1] * 32 + tint[2]) * 31) : bend;
+    const b8 = bend > 0 ? Math.min(255, Math.round(bend * 255)) : 0;
+    d[base + 13] = tint ? -(1 + Math.round((tint[0] * 1024 + tint[1] * 32 + tint[2]) * 31) + b8 * 32768) : bend;
   });
   return d;
 }
@@ -310,7 +311,8 @@ p=mix(p,aa.xyz,smoothstep(.48*endDistance,endDistance,reach));
 windWeight=0.;
 }
 }
-float bend=max(0.,ix.y);
+uint tWord=ix.y<0.?uint(-ix.y-.5):0u;
+float bend=ix.y<0.?float((tWord>>15u)&255u)/255.:ix.y;
 wp=sway(m*p+o,max(windWeight,bend*clamp(p.y*.25,0.,1.))*max(M[10].z,.14*bend),far.w,ix.x)-scatterOrigin;`;
 
 const vsShadow = (mode, ubo) => `${head(ubo, false)}uniform mat4 VP;uniform vec4 far;
@@ -342,7 +344,7 @@ void main(){vec3 p=ap,n=an,tg=atg.xyz;at=aa;uv0=au;uv1=ab;gl_PointSize=1.;
 ${mode === 'scatter' ? SCATTER_VERTEX + `
 if(detail)at=vec4(0.,1.,0.,1.);
 wn=normalize(m*n);wr=m*(p-n*dot(p,n));vc=ac;sd=max(ix.x,.01);rs=1.;
-if(ix.y<0.){vc.rgb*=scTint(uint(-ix.y-1.));sd=0.;}
+if(ix.y<0.){vc.rgb*=scTint(tWord);sd=0.;}
 wSc=(length(m[0])+length(m[1])+length(m[2]))/3.;vec3 t3=m*tg;wt=vec4(dot(t3,t3)>1e-8?normalize(t3):vec3(0.),atg.w*(dot(m[0],cross(m[1],m[2]))<0.?-1.:1.));`
     : mode === 'batch' ? `wp=(iW*vec4(p,1.)).xyz;mat3 m3=mat3(iW);vec3 c0=cross(m3[1],m3[2]),c1=cross(m3[2],m3[0]),c2=cross(m3[0],m3[1]);float ds=dot(m3[0],c0)<0.?-1.:1.;
 wn=normalize((c0*n.x+c1*n.y+c2*n.z)*ds);wr=m3*(p-n*dot(p,n));vc=ac;sd=0.;rs=shaded;wSc=(length(m3[0])+length(m3[1])+length(m3[2]))/3.;

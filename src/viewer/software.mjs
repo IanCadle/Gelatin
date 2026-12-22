@@ -103,6 +103,7 @@ function placeVertices(item, copy, env, cam, time, height = 240, scene = null) {
   const c = Math.cos(look.uvRotation), s = Math.sin(look.uvRotation), [wx, wz] = env.windDir, sea = item.layer === 'water';
   const beat = time * Math.max(look.windFreq, 0.4) * (0.65 + 0.055 * env.windSpeed), gust = clamp(env.windSpeed * 0.11, 0.15, 2.5);
   const seed = copy ? copy.seed : (item.pickId & 1023) / 1024, windy = copy ? Math.max(look.wind, 0.14 * copy.bend) : look.wind;
+  const tintLin = copy?.tint ? copy.tint.map(srgbToLinear) : null;
   const mw = copy ? null : (entry.morphWeights ?? mesh.morphWeights), mo = mw?.length && mesh.morphOffsets?.length > count && mesh.morphPosDeltas ? mesh.morphOffsets : null;
   const mt = !mo && mw?.length && mesh.morphTargets?.length ? mesh.morphTargets : null, mtN = mt ? Math.min(mw.length, mt.length) : 0;
   const jm = !copy && !entry.cpuSkinned && !mesh.cpuSkinned && (mesh.skinOffsets || mesh.joints) ? skinMat(scene, entry) : null;
@@ -187,7 +188,7 @@ function placeVertices(item, copy, env, cam, time, height = 240, scene = null) {
       out[o + IMAGE_U + 1] = v * c - u * s + look.uvOffset[1];
     } else { out[o + IMAGE_U] = 0; out[o + IMAGE_U + 1] = 0; }
     out[o + CURVATURE] = curvature; out[o + CAVITY] = attr ? attr[i * 4 + 1] : 1; out[o + THICKNESS] = attr ? attr[i * 4 + 3] : 1;
-    for (let k = 0; k < 4; k++) out[o + COLOR + k] = k < channels && !copy ? colors[i * channels + k] * colScale : 1;
+    for (let k = 0; k < 4; k++) { const base = k < channels && !copy ? colors[i * channels + k] * colScale : 1; out[o + COLOR + k] = k < 3 && tintLin ? base * tintLin[k] : base; }
   }
   return { data: out, count };
 }
@@ -557,7 +558,7 @@ export function renderSoftware(input, camera = null, opts = {}) {
       ext = fieldExt;
     } else {
       const worn = clamp(curvature * 1.65, 0, 1) * m.edgeWear, dirt = 1 + (0.45 + 0.55 * cavity - 1) * clamp(m.cavityDarken * 0.55, 0, 0.85), seed = copy ? Math.max(copy.seed, 0.01) : 0;
-      if (copy) { albedo[0] *= 0.86 + 0.26 * seed; albedo[1] *= 0.92 + 0.14 * seed; albedo[2] *= 0.84 + 0.1 * seed; }
+      if (copy && !copy.tint) { albedo[0] *= 0.86 + 0.26 * seed; albedo[1] *= 0.92 + 0.14 * seed; albedo[2] *= 0.84 + 0.1 * seed; }
       const wMix = worn > 0.002 ? worn * 0.72 : 0;
       for (let i = 0; i < 3; i++) { albedo[i] = (albedo[i] + (m.edgeWearColor[i] - albedo[i]) * wMix) * dirt; glowing[i] = m.emissive[i]; }
       if (worn > 0.002) rough = clamp(rough + m.edgeWearRoughDelta * worn, 0.04, 0.98);

@@ -163,9 +163,11 @@ export interface CompactScatterRecord {
   rot?: NumericArray | null;
   materialId?: number;
   archetypeId?: number;
+  /** Optional per-instance wind bend weight in `[0, 1]`. Untinted records default to `0.5` (15-bit); tinted records default to `0` when omitted and pack 8-bit bend alongside tint + seed when provided. */
   bend?: number;
+  /** Optional per-instance random seed: accepts float `[0, 1]` or integer (`0..65535` untinted, `0..255` tinted) without truncating `[0, 1]` floats to `0`. */
   seed?: number;
-  /** Optional per-instance sRGB tint (`[r, g, b]` in `[0, 1]`, `'#rrggbb'`, or `0xRRGGBB`) packed into upper 16 bits (`bit 31 = hasTint`, `bits 16..30 = R5G5B5`). */
+  /** Optional per-instance sRGB tint (`[r, g, b]` in `[0, 1]`, `'#rrggbb'`, or `0xRRGGBB`) packed into upper 16 bits (`bit 31 = hasTint`, `bits 16..30 = R5G5B5`) alongside 8-bit `bend` (`bits 8..15`) and 8-bit `seed` (`bits 0..7`). */
   tint?: Vec3Input | string | number | null;
 }
 

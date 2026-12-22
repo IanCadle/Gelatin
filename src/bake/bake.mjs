@@ -828,6 +828,7 @@ export async function bakeSceneSnapshot(sceneOrIr, opts = {}) {
       instanceTransforms,
       castShadow: sl.castShadow !== false,
       visible: sl.visible !== false,
+      recordLayout: 'tint-bend-seed',
       records: recSlice,
     }));
   }

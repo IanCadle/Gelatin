@@ -45,7 +45,7 @@ for (const [name, entry, limit] of [
   ['@gelatin/engine/meshlet', 'meshlet/public', 60], // Stage 6.6 G-buffer MRT meshlet support (measured ~58.02 KB + ~2 KB per Section 1.6)
   ['@gelatin/engine/world', 'world/index', 55], // v1.4: FloatingOrigin64, WorldStreamer, VSM, RVT, Planetary Atmosphere, Cascaded DDGI, SW Raster, DAG Streamer
   ['@gelatin/engine/sim', 'sim/index', 48], // v4.0: 16-bin SAH BVH, GJK-Ray, DynamicAABBTree, verifyWalkability, XPBD drapeCloth/dropToRest
-  ['@gelatin/engine/bake', 'bake/public', 120], // v4.0: whole entry includes offline IR/meshlet/CWBVH baker (visitor loadSceneSnapshot is measured below)
+  ['@gelatin/engine/bake', 'bake/public', 122], // v4.0 + 7.6 + 7.8: raised 120 -> 122 KB (measured 120.13 KB + ~2 KB) for full .g4pack v1 fidelity + legacy scatter tint-bend-seed migration (visitor loadSceneSnapshot is 20.21/24 KB)
   ['@gelatin/engine/react', 'react/index', 5], // v4.0: SSR-safe React 18/19 StrictMode adapter (zero runtime react dep)
 ]) row(name, await measure(`export * from './src/${entry}.mjs';`), limit);
 row('@gelatin/engine/bake (loadSceneSnapshot only)', await measure(`export { loadSceneSnapshot } from './src/bake/public.mjs';`), 24);

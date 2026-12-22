@@ -248,7 +248,7 @@ export function readScatter(scene, entry, index) {
     if (r.scale === 0) continue;
     if (!groups.has(r.materialId)) groups.set(r.materialId, []);
     const { matrix } = normalizeTransform({ pos: r.pos, scale: r.scale, quat: r.quat }, null, `scatter "${entry.id ?? index}"`);
-    groups.get(r.materialId).push({ matrix, seed: r.seed / 65535, bend: r.bend, tint: r.tint, slot });
+    groups.get(r.materialId).push({ matrix, seed: r.tint ? r.seed / 255 : r.seed / 65535, bend: r.bend, tint: r.tint, slot });
   }
   return [...groups].map(([named, instances]) => ({ ...describe(scene, entry, -1 - index, named), instances, maxDistance: entry.maxDistance ?? 0, minDistance: entry.minDistance ?? 0, rangeFromOrigin: entry.rangeFromOrigin ?? false }));
 }

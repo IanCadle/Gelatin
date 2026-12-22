@@ -150,6 +150,8 @@ let grass=a.x> -32766.5;
 let outer=smoothstep(-select(.48,.69,grass)*a.w,-a.w,d);
 let inner=select(0.,1.-smoothstep(.69*a.y,max(.001,a.y),d),grass&&a.y>0.);
 return vec4f(surface.xy,-max(inner,outer),surface.w);}
+fn scSeed(w:u32)->f32{return select(f32(w&65535u)*(1.0/65535.0),f32(w&255u)*(1.0/255.0),(w&0x80000000u)!=0u);}
+fn scBend(w:u32)->f32{return select(f32((w>>16u)&32767u)*(1.0/32767.0),f32((w>>8u)&255u)*(1.0/255.0),(w&0x80000000u)!=0u);}
 fn scWp(r:CompactScatterRecord,q:vec4f,localPos:vec3f,a:vec4f,m:MaterialGpu,f:FrameUniforms)->vec3f{
 var p=localPos;var az=a.z;
 if(scDetail(a,m)){
@@ -157,7 +159,7 @@ let endDistance=-a.w;
 let d=distance(r.posScale.xyz,f.camPosTime.xyz);
 if(scStationary(a,m)){p=select(p,vec3f(0.0),d>=endDistance);}else{p=mix(p,a.xyz,smoothstep(0.48*endDistance,endDistance,d));}
 az=select(0.,a.z,scStationary(a,m)&&a.x> -32766.5);}
-let sd=f32(r.packed.w&65535u)/65535.0;let bd=select(f32(r.packed.w>>16u)*(1.0/32767.0),0.0,(r.packed.w&0x80000000u)!=0u);return wSway(r.posScale.xyz+qRot(q,p*r.posScale.w),max(az,bd*clamp(p.y*0.25,0.0,1.0)),max(m.windFlags.x,0.14*bd),m.windFlags.y,sd,f);}`;
+let sd=scSeed(r.packed.w);let bd=scBend(r.packed.w);return wSway(r.posScale.xyz+qRot(q,p*r.posScale.w),max(az,bd*clamp(p.y*0.25,0.0,1.0)),max(m.windFlags.x,0.14*bd),m.windFlags.y,sd,f);}`;
 
 const boxArrs = (f) => `var sP=array<vec4f,3>(${f}.studioBox0Pos,${f}.studioBox1Pos,${f}.studioBox2Pos);var sC=array<vec4f,3>(${f}.studioBox0Col,${f}.studioBox1Col,${f}.studioBox2Col);`;
 const STUDIO_BOX_CARDS = `${boxArrs('f')}for(var i=0u;i<3u;i++){let bd=safeNormalize(sP[i].xyz,vec3f(0.0,1.0,0.0));let pw=sP[i].w;if(pw<=0.001){continue;}let bx=normalize(cross(select(vec3f(0.0,1.0,0.0),vec3f(1.0,0.0,0.0),abs(bd.y)>0.94),bd));let by=cross(bd,bx);let ca=dot(d,bd);if(ca>0.05){let pr=d/ca-bd;let px=dot(pr,bx);let py=dot(pr,by);let hw=max(sC[i].w,0.08);let hh=hw*0.55;let re=smoothstep(0.06,-0.02,max(abs(px)-hw,abs(py)-hh));c+=sC[i].rgb*(pw*0.85*re*(1.0-0.25*clamp(length(vec2f(px/hw,py/hh)),0.0,1.0)));}}`;
@@ -341,7 +343,7 @@ ${DTM_OUT('dirRd+indRd')}}`;
   }
   const vsFn = isScatter
     ? `fn scTint(w:u32)->vec3f{if((w&0x80000000u)==0u){return vec3f(1.0);}let c=vec3f(f32((w>>26u)&31u),f32((w>>21u)&31u),f32((w>>16u)&31u))*(1.0/31.0);return select(pow((c+vec3f(0.055))/1.055,vec3f(2.4)),c*(1.0/12.92),c<=vec3f(0.04045));}
-@vertex fn vs_pbr_scatter(v:VertexInCol,@builtin(instance_index)ii:u32)->LeanOut{let ri=visibleIndices[ii];let r=scatterRecords[ri];let q=uScQ(r);let mid=r.packed.z>>16u;let m=materials[mid];let wp=scWp(r,q,v.position,v.attr,m,u_frame);let hasT=(r.packed.w&0x80000000u)!=0u;return LeanOut(u_frame.viewProj*vec4f(wp,1.0),wp,safeNormalize(qRot(q,v.normal),vec3f(0.0,1.0,0.0)),scSurface(v.attr,m),mid,select(max(f32(r.packed.w&65535u)/65535.0,0.01),0.0,hasT),vec4f(v.vCol.rgb*scTint(r.packed.w),v.vCol.a));}`
+@vertex fn vs_pbr_scatter(v:VertexInCol,@builtin(instance_index)ii:u32)->LeanOut{let ri=visibleIndices[ii];let r=scatterRecords[ri];let q=uScQ(r);let mid=r.packed.z>>16u;let m=materials[mid];let wp=scWp(r,q,v.position,v.attr,m,u_frame);let hasT=(r.packed.w&0x80000000u)!=0u;return LeanOut(u_frame.viewProj*vec4f(wp,1.0),wp,safeNormalize(qRot(q,v.normal),vec3f(0.0,1.0,0.0)),scSurface(v.attr,m),mid,select(max(scSeed(r.packed.w),0.01),0.0,hasT),vec4f(v.vCol.rgb*scTint(r.packed.w),v.vCol.a));}`
     : `@vertex fn vs_pbr_mesh(v:VertexInCol,@builtin(instance_index)ii:u32)->LeanOut{let n=instances[ii];if((n.ids.z&1u)==0u){return LeanOut(vec4f(2.0,2.0,2.0,1.0),vec3f(0.0),vec3f(0.0,1.0,0.0),v.attr,0u,0.0,v.vCol);}let m=materials[n.ids.y];let wp=wSway(xPos(n,v.position),v.attr.z,m.windFlags.x,m.windFlags.y,f32(n.ids.w&1023u)*0.0009765625,u_frame);return LeanOut(u_frame.viewProj*vec4f(wp,1.0),wp,xNrm(n,v.normal),v.attr,n.ids.y,select(-2.0,0.0,(n.ids.z&4u)!=0u),v.vCol);}`;
   const seedTint = isScatter ? `let sdAbs=abs(i.instSeed);if(sdAbs>0.001&&sdAbs<1.5){al*=mix(vec3f(0.86,0.92,0.84),vec3f(1.12,1.06,0.94),sdAbs);}` : '';
   const sssTerm = hasSss ? `let ss=m.absorptionSss.w;if(ss>0.005){dirRd+=al*(ss*(max((dot(N,sd)+0.55)/1.55,0.0)*0.25+pow(max(dot(V,-sd),0.0),3.0)*0.65)*INV_PI*(1.0-mt))*(u_frame.sunColorAmb.rgb*(u_frame.sunDirPower.w*sh));}` : '';
