@@ -175,6 +175,7 @@ export interface ChunkCommitRecord<TPayload = unknown, THandle = unknown> {
   handles: THandle | null;
   payload: TPayload;
   uploadBytes: number;
+  /** Origin relative to `floatingOrigin.rteOrigin64`; for `viewer.add()`, pass true world `bounds.origin64` so the renderer rebases objects itself. */
   relOrigin32: Float32Array;
 }
 
@@ -186,6 +187,23 @@ export interface ChunkEvictRecord<THandle = unknown> {
   lod: number;
   bounds: ChunkBounds64;
   handles: THandle;
+}
+
+export interface ChunkErrorRecord {
+  key: string;
+  cx: number;
+  cy: number;
+  cz: number;
+  lod: number;
+  error: unknown;
+  message: string;
+  attempts: number;
+  maxRetries: number;
+  retriesRemaining: number;
+  exhausted: boolean;
+  firstFailedAtMs: number;
+  lastFailedAtMs: number;
+  nextRetryAtMs: number | null;
 }
 
 export interface WorldStreamerOptions<TPayload = unknown, THandle = unknown> {
@@ -201,6 +219,12 @@ export interface WorldStreamerOptions<TPayload = unknown, THandle = unknown> {
   maxCommitMsPerFrame?: number;
   frameCommitBudgetMs?: number;
   maxCollidersPerFrame?: number;
+  /** Maximum exponential-backoff retries after a chunk fails its initial build (default `3`). */
+  maxRetries?: number;
+  /** Initial retry backoff delay in milliseconds, doubling per failed attempt (default `250`). */
+  retryBaseDelayMs?: number;
+  /** Upper clamp on retry backoff delay in milliseconds (default `30000`). */
+  retryMaxDelayMs?: number;
   sectorSize?: number;
   floatingOrigin?: FloatingOrigin64;
   rvt?: RuntimeVirtualTextureSystem | null;
@@ -210,6 +234,8 @@ export interface WorldStreamerOptions<TPayload = unknown, THandle = unknown> {
   onCommitChunk?: (record: ChunkCommitRecord<TPayload, THandle>) => THandle;
   onEvictChunk?: (record: ChunkEvictRecord<THandle>) => void;
   evictChunk?: (record: ChunkEvictRecord<THandle>) => void;
+  /** Called once when a chunk first fails to generate/load (subsequent retries update `getErrors()`). */
+  onChunkError?: (error: ChunkErrorRecord) => void;
 }
 
 export interface WorldStreamerStats {
@@ -254,6 +280,9 @@ export declare class WorldStreamer<TPayload = unknown, THandle = unknown> {
   maxCommitBytesPerFrame: number;
   maxCommitMsPerFrame: number;
   maxCollidersPerFrame: number;
+  maxRetries: number;
+  retryBaseDelayMs: number;
+  retryMaxDelayMs: number;
   floatingOrigin: FloatingOrigin64;
   rvt: RuntimeVirtualTextureSystem | null;
   vsm: VirtualShadowMapSystem | null;
@@ -272,6 +301,7 @@ export declare class WorldStreamer<TPayload = unknown, THandle = unknown> {
     bounds: ChunkBounds64;
     handles: THandle | null;
   }>;
+  getErrors(): ChunkErrorRecord[];
   getStats(): WorldStreamerStats;
   dispose(): void;
 }

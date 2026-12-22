@@ -9,6 +9,28 @@ export const DEFAULT_MAX_COMMIT_BYTES_PER_FRAME = 3 * 1024 * 1024; // 3 MiB/fram
 export const DEFAULT_MAX_COMMIT_MS_PER_FRAME = 0.4;                // 0.4 ms/frame
 export const DEFAULT_HYSTERESIS_CHUNKS = 1.25;
 export const DEFAULT_LOOKAHEAD_SECONDS = 1.5;
+export const DEFAULT_MAX_RETRIES = 3;
+export const DEFAULT_RETRY_BASE_DELAY_MS = 250;
+export const DEFAULT_RETRY_MAX_DELAY_MS = 30_000;
+
+function parentChunkKey(cx, cy, cz, fromLod, toLod, is3d) {
+  const div = Math.pow(2, toLod - fromLod);
+  return chunkKey(Math.floor(cx / div), is3d ? Math.floor(cy / div) : 0, Math.floor(cz / div), toLod);
+}
+
+function isAncestorChunk(anc, desc, is3d) {
+  if (anc.lod <= desc.lod) return false;
+  const div = Math.pow(2, anc.lod - desc.lod);
+  if (Math.floor(desc.cx / div) !== anc.cx || Math.floor(desc.cz / div) !== anc.cz) return false;
+  return !is3d || Math.floor(desc.cy / div) === anc.cy;
+}
+
+function boxDistToPoint(bounds, pt, is3d) {
+  const dx = pt[0] < bounds.min64[0] ? bounds.min64[0] - pt[0] : (pt[0] > bounds.max64[0] ? pt[0] - bounds.max64[0] : 0);
+  const dy = is3d ? (pt[1] < bounds.min64[1] ? bounds.min64[1] - pt[1] : (pt[1] > bounds.max64[1] ? pt[1] - bounds.max64[1] : 0)) : 0;
+  const dz = pt[2] < bounds.min64[2] ? bounds.min64[2] - pt[2] : (pt[2] > bounds.max64[2] ? pt[2] - bounds.max64[2] : 0);
+  return Math.hypot(dx, dy, dz);
+}
 
 function extractStreamerFrustum(vp, out, reversedZ = false) {
   const wp = (i, a, b, c, d) => {
@@ -115,23 +137,39 @@ export class WorldStreamer {
     this.viewer = (opts === viewer) ? null : viewer;
     this.chunkSize = Math.max(1, Number(opts.chunkSize ?? 64));
     this.mode = opts.mode === '3d' ? '3d' : '2.5d';
-    this.rings = (opts.rings ?? DEFAULT_WORLD_RINGS)
-      .map((r) => ({
-        lod: Number(r.lod ?? 0),
+    const ringMap = new Map();
+    for (const r of (opts.rings ?? DEFAULT_WORLD_RINGS)) {
+      const lod = Math.max(0, Math.round(Number(r.lod ?? 0)));
+      const next = {
+        lod,
         radiusChunks: Math.max(1, Number(r.radiusChunks ?? 3)),
         collider: Boolean(r.collider),
         scatter: Boolean(r.scatter),
-        clodErrorPx: Number(r.clodErrorPx ?? (1.0 + (r.lod ?? 0) * 0.5)),
-      }))
-      .sort((a, b) => a.lod - b.lod);
+        clodErrorPx: Number(r.clodErrorPx ?? (1.0 + lod * 0.5)),
+      };
+      const prev = ringMap.get(lod);
+      if (!prev) ringMap.set(lod, next);
+      else {
+        prev.radiusChunks = Math.max(prev.radiusChunks, next.radiusChunks);
+        prev.collider = prev.collider || next.collider;
+        prev.scatter = prev.scatter || next.scatter;
+        prev.clodErrorPx = Math.min(prev.clodErrorPx, next.clodErrorPx);
+      }
+    }
+    this.rings = [...ringMap.values()].sort((a, b) => a.lod - b.lod);
     this.hysteresisChunks = Math.max(0, Number(opts.hysteresisChunks ?? DEFAULT_HYSTERESIS_CHUNKS));
     this.maxConcurrentJobs = Math.max(1, Number(opts.maxConcurrentJobs ?? opts.workerPool ?? 4));
     this.maxCommitBytesPerFrame = Math.max(1, Number(opts.maxCommitBytesPerFrame ?? opts.frameUploadBudgetBytes ?? DEFAULT_MAX_COMMIT_BYTES_PER_FRAME));
     this.maxCommitMsPerFrame = Math.max(0.01, Number(opts.maxCommitMsPerFrame ?? opts.frameCommitBudgetMs ?? DEFAULT_MAX_COMMIT_MS_PER_FRAME));
     this.maxCollidersPerFrame = Math.max(1, Number(opts.maxCollidersPerFrame ?? 2));
+    const rawRetries = opts.maxRetries === undefined ? DEFAULT_MAX_RETRIES : Number(opts.maxRetries);
+    this.maxRetries = Number.isFinite(rawRetries) ? Math.max(0, Math.floor(rawRetries)) : DEFAULT_MAX_RETRIES;
+    this.retryBaseDelayMs = Math.max(1, Number(opts.retryBaseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS));
+    this.retryMaxDelayMs = Math.max(this.retryBaseDelayMs, Number(opts.retryMaxDelayMs ?? DEFAULT_RETRY_MAX_DELAY_MS));
     this.generateChunk = typeof opts.generateChunk === 'function' ? opts.generateChunk : null;
     this.onCommitChunk = typeof opts.onCommitChunk === 'function' ? opts.onCommitChunk : null;
     this.onEvictChunk = typeof (opts.onEvictChunk ?? opts.evictChunk) === 'function' ? (opts.onEvictChunk ?? opts.evictChunk) : null;
+    this.onChunkError = typeof opts.onChunkError === 'function' ? opts.onChunkError : null;
     this.floatingOrigin = opts.floatingOrigin ?? new FloatingOrigin64({ sectorSize: opts.sectorSize ?? 256 });
     this.rvt = opts.rvt ?? null;
     this.vsm = opts.vsm ?? null;
@@ -142,11 +180,16 @@ export class WorldStreamer {
     this._nowFn = typeof opts.nowFn === 'function' ? opts.nowFn : () => performance.now();
 
     // State tables
-    this._active = new Map();     // key -> chunk record (committed & live)
-    this._inFlight = new Map();   // key -> { record, controller, promise }
-    this._pending = new Map();    // key -> { cx, cy, cz, lod, ring, bounds, priority }
-    this._readyQueue = [];        // array of { record, payload, uploadBytes, hasCollider, priority }
-    this._readyKeys = new Set();
+    this._active = new Map();           // key -> chunk record (committed & live)
+    this._activeDescCount = new Map();  // ancestor key -> count of live strict descendants
+    this._inFlight = new Map();         // key -> { record, controller, promise }
+    this._pending = new Map();          // key -> { cx, cy, cz, lod, ring, bounds, priority }
+    this._readyQueue = [];              // array of { record, payload, uploadBytes, hasCollider, priority }
+    this._readyMap = new Map();         // key -> ready entry
+    this._splitNodes = new Set();       // quadtree/octree node keys currently subdivided (hysteresis)
+    this._desired = new Map();          // key -> desired leaf descriptor from latest update()
+    this._desiredDescCount = new Map(); // ancestor key -> count of desired strict descendants
+    this._failures = new Map();         // key -> ChunkErrorRecord (once-reported + exponential backoff)
 
     this._camPos64 = new Float64Array(3);
     this._prevCamPos64 = new Float64Array(3);
@@ -336,86 +379,145 @@ export class WorldStreamer {
     this._updateFrustumFromOpts(opts);
 
     const originUpdate = this.floatingOrigin.update(this._camPos64);
+    if (this.rings.length === 0) return { ...this.getStats(), originShifted: originUpdate.shifted };
     const ringByLod = new Map(this.rings.map((r) => [r.lod, r]));
+    const is3d = this.mode === '3d';
 
-    // 1. Enumerate desired chunks across all rings around camera + velocity look-ahead anchor.
-    const desiredKeys = new Set();
-    const seedRingAround = (ring, anchor64, radiusChunks) => {
-      const sizeMeters = this.chunkSize * Math.pow(2, ring.lod);
+    // 1. Build a single-LOD disjoint quadtree (2.5D) / octree (3D) partition top-down from the coarsest ring.
+    // Every point in the streamed world belongs to EXACTLY ONE desired chunk (fixes multi-LOD overlap F42).
+    const desired = new Map();
+    const desiredDescCount = new Map();
+    const nextSplitNodes = new Set();
+    const seenRoots = new Set();
+    const hasLookAhead = Math.hypot(ldx, ldy, ldz) > 1e-3;
+
+    const visitNode = (cx, cy, cz, lodIdx) => {
+      const ring = this.rings[lodIdx];
+      const key = chunkKey(cx, cy, cz, ring.lod);
+      const bounds = computeChunkBounds64(cx, cy, cz, ring.lod, this.chunkSize, this.mode);
+      if (lodIdx > 0) {
+        const childRing = this.rings[lodIdx - 1];
+        const childSize = this.chunkSize * Math.pow(2, childRing.lod);
+        const dist = boxDistToPoint(bounds, this._camPos64, is3d);
+        const limit = (this._splitNodes.has(key) ? (childRing.radiusChunks + this.hysteresisChunks) : childRing.radiusChunks) * childSize;
+        if (dist <= limit) {
+          nextSplitNodes.add(key);
+          const step = Math.max(1, Math.round(Math.pow(2, ring.lod - childRing.lod)));
+          const yStart = is3d ? cy * step : 0, yEnd = is3d ? (cy + 1) * step : 1;
+          for (let ny = yStart; ny < yEnd; ny++) {
+            for (let nz = cz * step; nz < (cz + 1) * step; nz++) {
+              for (let nx = cx * step; nx < (cx + 1) * step; nx++) {
+                visitNode(nx, ny, nz, lodIdx - 1);
+              }
+            }
+          }
+          return;
+        }
+      }
+      desired.set(key, { key, cx, cy, cz, lod: ring.lod, ring, bounds });
+      this._bumpAncestors(desiredDescCount, cx, cy, cz, ring.lod, 1);
+    };
+
+    const topIdx = this.rings.length - 1;
+    const topRing = this.rings[topIdx];
+    let topRadiusChunks = topRing.radiusChunks;
+    for (const r of this.rings) {
+      topRadiusChunks = Math.max(topRadiusChunks, r.radiusChunks * Math.pow(2, r.lod - topRing.lod));
+    }
+    const seedRootAround = (anchor64) => {
+      const sizeMeters = this.chunkSize * Math.pow(2, topRing.lod);
       const camCx = Math.floor(anchor64[0] / sizeMeters);
-      const camCy = this.mode === '3d' ? Math.floor(anchor64[1] / sizeMeters) : 0;
+      const camCy = is3d ? Math.floor(anchor64[1] / sizeMeters) : 0;
       const camCz = Math.floor(anchor64[2] / sizeMeters);
-      const rInt = Math.ceil(radiusChunks);
-      const yMin = this.mode === '3d' ? camCy - rInt : 0;
-      const yMax = this.mode === '3d' ? camCy + rInt : 0;
-
+      const rInt = Math.ceil(topRadiusChunks);
+      const yMin = is3d ? camCy - rInt : 0;
+      const yMax = is3d ? camCy + rInt : 0;
       for (let cy = yMin; cy <= yMax; cy++) {
         for (let cz = camCz - rInt; cz <= camCz + rInt; cz++) {
           for (let cx = camCx - rInt; cx <= camCx + rInt; cx++) {
-            const distChunks = Math.hypot(cx - camCx, cy - camCy, cz - camCz);
-            if (distChunks > radiusChunks) continue;
-            const key = chunkKey(cx, cy, cz, ring.lod);
-            if (desiredKeys.has(key)) continue;
-            desiredKeys.add(key);
-            if (this._active.has(key) || this._inFlight.has(key) || this._readyKeys.has(key)) continue;
-            const bounds = computeChunkBounds64(cx, cy, cz, ring.lod, this.chunkSize, this.mode);
-            const priority = this._computePriority(bounds, ring.lod);
-            this._pending.set(key, { key, cx, cy, cz, lod: ring.lod, ring, bounds, priority });
+            if (Math.hypot(cx - camCx, cy - camCy, cz - camCz) > topRadiusChunks) continue;
+            const rk = chunkKey(cx, cy, cz, topRing.lod);
+            if (seenRoots.has(rk)) continue;
+            seenRoots.add(rk);
+            visitNode(cx, cy, cz, topIdx);
           }
         }
       }
     };
-    const hasLookAhead = Math.hypot(ldx, ldy, ldz) > 1e-3;
-    for (const ring of this.rings) {
-      seedRingAround(ring, this._camPos64, ring.radiusChunks);
-      if (hasLookAhead) {
-        const sizeMeters = this.chunkSize * Math.pow(2, ring.lod);
-        const c0x = Math.floor(this._camPos64[0] / sizeMeters), p0x = Math.floor(this._predPos64[0] / sizeMeters);
-        const c0y = this.mode === '3d' ? Math.floor(this._camPos64[1] / sizeMeters) : 0;
-        const p0y = this.mode === '3d' ? Math.floor(this._predPos64[1] / sizeMeters) : 0;
-        const c0z = Math.floor(this._camPos64[2] / sizeMeters), p0z = Math.floor(this._predPos64[2] / sizeMeters);
-        if (c0x !== p0x || c0y !== p0y || c0z !== p0z) {
-          seedRingAround(ring, this._predPos64, ring.radiusChunks);
-        }
-      }
+    seedRootAround(this._camPos64);
+    if (hasLookAhead) {
+      const topSize = this.chunkSize * Math.pow(2, topRing.lod);
+      const c0x = Math.floor(this._camPos64[0] / topSize), p0x = Math.floor(this._predPos64[0] / topSize);
+      const c0y = is3d ? Math.floor(this._camPos64[1] / topSize) : 0;
+      const p0y = is3d ? Math.floor(this._predPos64[1] / topSize) : 0;
+      const c0z = Math.floor(this._camPos64[2] / topSize), p0z = Math.floor(this._predPos64[2] / topSize);
+      if (c0x !== p0x || c0y !== p0y || c0z !== p0z) seedRootAround(this._predPos64);
     }
+
+    this._splitNodes = nextSplitNodes;
+    this._desired = desired;
+    this._desiredDescCount = desiredDescCount;
+
+    // Schedule missing desired leaves, respecting exponential backoff & maxRetries for failed chunks.
+    for (const item of desired.values()) {
+      const key = item.key;
+      if (this._active.has(key) || this._inFlight.has(key) || this._readyMap.has(key)) continue;
+      const fail = this._failures.get(key);
+      if (fail && (fail.exhausted || nowMs < fail.nextRetryAtMs)) continue;
+      const priority = this._computePriority(item.bounds, item.lod);
+      this._pending.set(key, { ...item, priority });
+    }
+
+    const isSupersededByOtherLod = (cx, cy, cz, lod) => (
+      this._hasDesiredAncestor(cx, cy, cz, lod)
+      || (desiredDescCount.get(chunkKey(cx, cy, cz, lod)) ?? 0) > 0
+    );
 
     // Helper: returns true when chunk has exited `radiusChunks + hysteresisChunks` of both camera and look-ahead anchor.
     const isOutsideHysteresis = (cx, cy, cz, lod) => {
       const ring = ringByLod.get(lod);
       if (!ring) return true;
       const sizeMeters = this.chunkSize * Math.pow(2, lod);
-      const limit = ring.radiusChunks + this.hysteresisChunks;
+      const effRadius = lod === topRing.lod ? topRadiusChunks : ring.radiusChunks;
+      const limit = effRadius + this.hysteresisChunks;
       if (this._chunkDistUnits(cx, cy, cz, sizeMeters, this._camPos64) <= limit) return false;
       if (hasLookAhead && this._chunkDistUnits(cx, cy, cz, sizeMeters, this._predPos64) <= limit) return false;
       return true;
     };
 
-    // 2a. Prune pending queue entries that left hysteresis band
-    for (const [key, item] of [...this._pending.entries()]) {
-      if (!desiredKeys.has(key) && isOutsideHysteresis(item.cx, item.cy, item.cz, item.lod)) {
+    // 2a. Prune pending queue entries that are no longer desired
+    for (const [key] of [...this._pending.entries()]) {
+      if (!desired.has(key)) {
         this._pending.delete(key);
         this.stats.cancelledCount++;
       }
     }
 
-    // 2b. Abort stale in-flight jobs that left hysteresis band
+    // 2b. Abort stale in-flight jobs that were superseded by another LOD or left hysteresis band
     for (const [key, job] of [...this._inFlight.entries()]) {
       const r = job.record;
-      if (isOutsideHysteresis(r.cx, r.cy, r.cz, r.lod)) {
+      if (!desired.has(key) && (isSupersededByOtherLod(r.cx, r.cy, r.cz, r.lod) || isOutsideHysteresis(r.cx, r.cy, r.cz, r.lod))) {
         job.controller.abort();
         this._inFlight.delete(key);
         this.stats.cancelledCount++;
       }
     }
 
-    // 2c. Drop ready-but-uncommitted chunks that left hysteresis band
+    // 2c. Drop ready-but-uncommitted chunks that were superseded by another LOD, conflict with an active LOD, or left hysteresis band
     if (this._readyQueue.length > 0) {
       const kept = [];
       for (const item of this._readyQueue) {
         const r = item.record;
-        if (isOutsideHysteresis(r.cx, r.cy, r.cz, r.lod)) {
-          this._readyKeys.delete(r.key);
+        if (
+          !desired.has(r.key)
+          && (
+            isSupersededByOtherLod(r.cx, r.cy, r.cz, r.lod)
+            || isOutsideHysteresis(r.cx, r.cy, r.cz, r.lod)
+            || this._findActiveAncestor(r.cx, r.cy, r.cz, r.lod)
+            || (this._activeDescCount.get(r.key) ?? 0) > 0
+          )
+        ) {
+          this._readyMap.delete(r.key);
           this.stats.cancelledCount++;
         } else {
           kept.push(item);
@@ -424,8 +526,10 @@ export class WorldStreamer {
       this._readyQueue = kept;
     }
 
-    // 2d. Evict active chunks strictly past `radiusChunks + hysteresisChunks`
+    // 2d. Evict active chunks that left the world horizon; keep chunks awaiting an atomic LOD swap until replacement is ready.
     for (const [key, rec] of [...this._active.entries()]) {
+      if (desired.has(key)) continue;
+      if (isSupersededByOtherLod(rec.cx, rec.cy, rec.cz, rec.lod)) continue;
       if (isOutsideHysteresis(rec.cx, rec.cy, rec.cz, rec.lod)) {
         this._evictRecord(rec);
       }
@@ -434,10 +538,43 @@ export class WorldStreamer {
     // 3. Dispatch priority-sorted jobs up to `maxConcurrentJobs`
     this._pumpJobQueue();
 
-    // 4. Commit ready chunks within strict per-frame byte & ms budgets
+    // 4. Commit ready chunks & execute atomic parent/child swaps within per-frame byte & ms budgets
     this._pumpCommitQueue();
 
     return { ...this.getStats(), originShifted: originUpdate.shifted };
+  }
+
+  _bumpAncestors(map, cx, cy, cz, lod, delta) {
+    const is3d = this.mode === '3d';
+    for (let i = 0; i < this.rings.length; i++) {
+      const rl = this.rings[i].lod;
+      if (rl <= lod) continue;
+      const pk = parentChunkKey(cx, cy, cz, lod, rl, is3d);
+      const next = (map.get(pk) ?? 0) + delta;
+      if (next > 0) map.set(pk, next);
+      else map.delete(pk);
+    }
+  }
+
+  _findActiveAncestor(cx, cy, cz, lod) {
+    const is3d = this.mode === '3d';
+    for (let i = 0; i < this.rings.length; i++) {
+      const rl = this.rings[i].lod;
+      if (rl <= lod) continue;
+      const anc = this._active.get(parentChunkKey(cx, cy, cz, lod, rl, is3d));
+      if (anc) return anc;
+    }
+    return null;
+  }
+
+  _hasDesiredAncestor(cx, cy, cz, lod) {
+    const is3d = this.mode === '3d';
+    for (let i = 0; i < this.rings.length; i++) {
+      const rl = this.rings[i].lod;
+      if (rl <= lod) continue;
+      if (this._desired.has(parentChunkKey(cx, cy, cz, lod, rl, is3d))) return true;
+    }
+    return false;
   }
 
   _pumpJobQueue() {
@@ -494,30 +631,95 @@ export class WorldStreamer {
           return;
         }
         this._inFlight.delete(item.key);
+        this._failures.delete(item.key);
         this.stats.generatedCount++;
 
         const uploadBytes = estimatePayloadBytes(payload);
-        this._readyKeys.add(item.key);
-        this._readyQueue.push({
+        const readyEntry = {
           record,
           payload,
           uploadBytes,
           hasCollider: Boolean(payload?.collider),
           priority: this._computePriority(item.bounds, item.lod),
-        });
+        };
+        this._readyMap.set(item.key, readyEntry);
+        this._readyQueue.push(readyEntry);
       } catch (err) {
-        if (this._inFlight.get(item.key)?.controller === controller) {
-          this._inFlight.delete(item.key);
-        }
-        if (controller.signal.aborted || err?.name === 'AbortError') {
-          /* cancelled chunk generation is expected during fast camera motion */
+        const isCurrent = this._inFlight.get(item.key)?.controller === controller;
+        if (isCurrent) this._inFlight.delete(item.key);
+        if (this._disposed || controller.signal.aborted || err?.name === 'AbortError' || !isCurrent) {
+          /* cancelled or superseded chunk generation is expected during fast camera motion */
         } else {
           this.stats.failedCount++;
+          const failAt = this._nowFn();
+          const prev = this._failures.get(item.key);
+          const attempts = (prev?.attempts ?? 0) + 1;
+          const exhausted = attempts > this.maxRetries;
+          const delayMs = exhausted
+            ? null
+            : Math.min(this.retryMaxDelayMs, this.retryBaseDelayMs * Math.pow(2, attempts - 1));
+          const message = err?.message ?? String(err);
+          const info = {
+            key: item.key,
+            cx: item.cx,
+            cy: item.cy,
+            cz: item.cz,
+            lod: item.lod,
+            error: err,
+            message,
+            attempts,
+            maxRetries: this.maxRetries,
+            retriesRemaining: Math.max(0, this.maxRetries - attempts + 1),
+            exhausted,
+            firstFailedAtMs: prev?.firstFailedAtMs ?? failAt,
+            lastFailedAtMs: failAt,
+            nextRetryAtMs: exhausted ? null : failAt + delayMs,
+          };
+          this._failures.set(item.key, info);
+          if (!prev) {
+            warnOnce(`WorldStreamer chunk ${item.key} failed: ${message}`);
+            if (this.onChunkError) this.onChunkError({ ...info });
+          }
         }
       }
     };
 
     entry.promise = run();
+  }
+
+  _commitReadyItem(next) {
+    let handles = null;
+    if (this.onCommitChunk) {
+      handles = this.onCommitChunk({
+        ...next.record,
+        payload: next.payload,
+        uploadBytes: next.uploadBytes,
+        relOrigin32: this.floatingOrigin.chunkOriginToRelative(next.record.bounds.origin64),
+      });
+    }
+    next.record.handles = handles ?? next.payload ?? null;
+    this._active.set(next.record.key, next.record);
+    this._bumpAncestors(this._activeDescCount, next.record.cx, next.record.cy, next.record.cz, next.record.lod, 1);
+
+    // Notify attached RVT & VSM systems of newly committed terrain/geometry rect
+    const b = next.record.bounds;
+    if (this.rvt) {
+      if (typeof this.rvt.invalidateWorldRect64 === 'function') {
+        this.rvt.invalidateWorldRect64(b.min64[0], b.min64[2], b.max64[0], b.max64[2]);
+      } else {
+        warnOnce('WorldStreamer: attached rvt lacks invalidateWorldRect64(); streamed chunks will not invalidate cached virtual texture tiles.');
+      }
+    }
+    if (this.vsm) {
+      if (typeof this.vsm.invalidateWorldRect64 === 'function') {
+        this.vsm.invalidateWorldRect64(b.min64[0], b.min64[2], b.max64[0], b.max64[2]);
+      } else {
+        warnOnce('WorldStreamer: attached vsm lacks invalidateWorldRect64(); streamed chunks will not invalidate cached shadow pages.');
+      }
+    }
+
+    this.stats.committedCount++;
+    this.stats.committedBytesTotal += next.uploadBytes;
   }
 
   _pumpCommitQueue() {
@@ -528,70 +730,112 @@ export class WorldStreamer {
     if (this._readyQueue.length === 0) return;
     this._readyQueue.sort((a, b) => a.priority - b.priority);
 
+    const is3d = this.mode === '3d';
     const tStart = this._nowFn();
     let bytesUsed = 0;
     let collidersUsed = 0;
     let committed = 0;
+    const deferred = [];
+    const skippedAncestors = new Set();
+    const consumedKeys = new Set();
 
-    while (this._readyQueue.length > 0) {
-      const next = this._readyQueue[0];
+    for (let idx = 0; idx < this._readyQueue.length; idx++) {
+      const next = this._readyQueue[idx];
+      const key = next.record.key;
+      if (consumedKeys.has(key)) continue;
+
+      // Case A: Active coarser ancestor covers this chunk -> hold until ALL desired leaves inside that ancestor are ready, then swap atomically!
+      const anc = this._findActiveAncestor(next.record.cx, next.record.cy, next.record.cz, next.record.lod);
+      if (anc) {
+        if (skippedAncestors.has(anc.key)) { deferred.push(next); continue; }
+        const group = [];
+        let allReady = true;
+        for (const d of this._desired.values()) {
+          if (!isAncestorChunk(anc, d, is3d)) continue;
+          const readyItem = this._readyMap.get(d.key);
+          if (!readyItem) { allReady = false; break; }
+          group.push(readyItem);
+        }
+        if (!allReady || group.length === 0) {
+          skippedAncestors.add(anc.key);
+          deferred.push(next);
+          continue;
+        }
+        let groupBytes = 0, groupColliders = 0;
+        for (const g of group) { groupBytes += g.uploadBytes; if (g.hasCollider) groupColliders++; }
+        const elapsedMs = this._nowFn() - tStart;
+        if (committed > 0 && (
+          bytesUsed + groupBytes > this.maxCommitBytesPerFrame
+          || elapsedMs >= this.maxCommitMsPerFrame
+          || (groupColliders > 0 && collidersUsed + groupColliders > this.maxCollidersPerFrame)
+        )) {
+          for (let k = idx; k < this._readyQueue.length; k++) {
+            if (!consumedKeys.has(this._readyQueue[k].record.key)) deferred.push(this._readyQueue[k]);
+          }
+          break;
+        }
+        this._evictRecord(anc);
+        for (const g of group) {
+          consumedKeys.add(g.record.key);
+          this._readyMap.delete(g.record.key);
+          this._commitReadyItem(g);
+          bytesUsed += g.uploadBytes;
+          if (g.hasCollider) collidersUsed++;
+          committed++;
+        }
+        if (this._nowFn() - tStart >= this.maxCommitMsPerFrame) {
+          for (let k = idx + 1; k < this._readyQueue.length; k++) {
+            if (!consumedKeys.has(this._readyQueue[k].record.key)) deferred.push(this._readyQueue[k]);
+          }
+          break;
+        }
+        continue;
+      }
+
+      // Case B: Empty ground OR coarsening swap (evict all active descendants inside `next` + commit `next` atomically!)
       const elapsedMs = this._nowFn() - tStart;
-
-      if (committed > 0) {
-        if (bytesUsed + next.uploadBytes > this.maxCommitBytesPerFrame) break;
-        if (elapsedMs >= this.maxCommitMsPerFrame) break;
-        if (next.hasCollider && collidersUsed >= this.maxCollidersPerFrame) break;
+      if (committed > 0 && (
+        bytesUsed + next.uploadBytes > this.maxCommitBytesPerFrame
+        || elapsedMs >= this.maxCommitMsPerFrame
+        || (next.hasCollider && collidersUsed >= this.maxCollidersPerFrame)
+      )) {
+        for (let k = idx; k < this._readyQueue.length; k++) {
+          if (!consumedKeys.has(this._readyQueue[k].record.key)) deferred.push(this._readyQueue[k]);
+        }
+        break;
       }
 
-      this._readyQueue.shift();
-      this._readyKeys.delete(next.record.key);
-
-      let handles = null;
-      if (this.onCommitChunk) {
-        handles = this.onCommitChunk({
-          ...next.record,
-          payload: next.payload,
-          uploadBytes: next.uploadBytes,
-          relOrigin32: this.floatingOrigin.chunkOriginToRelative(next.record.bounds.origin64),
-        });
-      }
-      next.record.handles = handles ?? next.payload ?? null;
-      this._active.set(next.record.key, next.record);
-
-      // Notify attached RVT & VSM systems of newly committed terrain/geometry rect
-      const b = next.record.bounds;
-      if (this.rvt) {
-        if (typeof this.rvt.invalidateWorldRect64 === 'function') {
-          this.rvt.invalidateWorldRect64(b.min64[0], b.min64[2], b.max64[0], b.max64[2]);
-        } else {
-          warnOnce('WorldStreamer: attached rvt lacks invalidateWorldRect64(); streamed chunks will not invalidate cached virtual texture tiles.');
+      if ((this._activeDescCount.get(key) ?? 0) > 0) {
+        for (const rec of [...this._active.values()]) {
+          if (isAncestorChunk(next.record, rec, is3d)) this._evictRecord(rec);
         }
       }
-      if (this.vsm) {
-        if (typeof this.vsm.invalidateWorldRect64 === 'function') {
-          this.vsm.invalidateWorldRect64(b.min64[0], b.min64[2], b.max64[0], b.max64[2]);
-        } else {
-          warnOnce('WorldStreamer: attached vsm lacks invalidateWorldRect64(); streamed chunks will not invalidate cached shadow pages.');
-        }
-      }
-
+      consumedKeys.add(key);
+      this._readyMap.delete(key);
+      this._commitReadyItem(next);
       bytesUsed += next.uploadBytes;
       if (next.hasCollider) collidersUsed++;
       committed++;
-      this.stats.committedCount++;
-      this.stats.committedBytesTotal += next.uploadBytes;
 
       // Enforce ms budget after committing even the first chunk
-      if (this._nowFn() - tStart >= this.maxCommitMsPerFrame) break;
+      if (this._nowFn() - tStart >= this.maxCommitMsPerFrame) {
+        for (let k = idx + 1; k < this._readyQueue.length; k++) {
+          if (!consumedKeys.has(this._readyQueue[k].record.key)) deferred.push(this._readyQueue[k]);
+        }
+        break;
+      }
     }
 
+    this._readyQueue = deferred;
     this.stats.lastFrameCommitBytes = bytesUsed;
     this.stats.lastFrameCommitMs = +(this._nowFn() - tStart).toFixed(4);
     this.stats.lastFrameCommittedChunks = committed;
   }
 
   _evictRecord(rec) {
+    if (!this._active.has(rec.key)) return;
     this._active.delete(rec.key);
+    this._bumpAncestors(this._activeDescCount, rec.cx, rec.cy, rec.cz, rec.lod, -1);
     this.stats.evictedCount++;
     if (this.onEvictChunk) {
       this.onEvictChunk({
@@ -616,6 +860,11 @@ export class WorldStreamer {
   /** Return shallow snapshot of active committed chunk records. */
   getActiveChunks() {
     return [...this._active.values()];
+  }
+
+  /** Return snapshot of recorded chunk generation errors and exponential-backoff retry state. */
+  getErrors() {
+    return [...this._failures.values()].map((e) => ({ ...e }));
   }
 
   /** Return live telemetry counters and floating-origin anchor state. */
@@ -646,10 +895,15 @@ export class WorldStreamer {
     this._inFlight.clear();
     this._pending.clear();
     this._readyQueue.length = 0;
-    this._readyKeys.clear();
+    this._readyMap.clear();
+    this._splitNodes.clear();
+    this._desired.clear();
+    this._desiredDescCount.clear();
+    this._failures.clear();
     for (const rec of [...this._active.values()]) {
       this._evictRecord(rec);
     }
+    this._activeDescCount.clear();
   }
 }
 
