@@ -1,6 +1,6 @@
 // WebGpuCinemaRenderer: the frame graph, lazy code-split features, direct-to-swapchain fast path,
 // RTE Float64 camera-relative transforms, GPU culling, GPURenderBundle caching, and exponential-backoff TDR recovery.
-import { aovName, clamp, MAX_CLUSTER_LIGHTS, normalizeAnisotropy, normalizeEnvironment, TEXTURE_SLOTS, warnOnce, warnUnknownKeys } from '../core/index.mjs';
+import { aovName, applyExtractedHdriSun, clamp, hasExplicitSun, MAX_CLUSTER_LIGHTS, normalizeAnisotropy, normalizeEnvironment, TEXTURE_SLOTS, warnOnce, warnUnknownKeys } from '../core/index.mjs';
 import { visibleBatches } from './batch-cull.mjs';
 import { FrameTimes } from './frame-times.mjs';
 import { GpuScene } from './gpu-scene.mjs';
@@ -88,6 +88,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     this._preferredMsaa = 4;
     this._toneName = 'agx'; this._toneMode = 0; this._hdrCanvas = false; this._isMobileTbdr = false; this._isTbdr = false; this._hadLights = false;
     this.opts = {};
+    this._authorSetSun = false;
     this._readOptions(opts);
     this._passes = Object.fromEntries(KINDS.map((k) => [k, new Map()])); this._passCount = 0;
     this._shadowBounds = new Map();
@@ -178,7 +179,10 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     if (opts.anisotropy !== undefined) s.anisotropy = normalizeAnisotropy(opts.anisotropy);
     if (opts.shadowSize > 0) s.shadowSize = Number(opts.shadowSize);
     if (opts.sunCascades !== undefined) s.sunCascades = normalizeSunCascades(opts.sunCascades);
-    if (opts.environment != null) s.environment = normalizeEnvironment(opts.environment);
+    if (opts.environment != null) {
+      s.environment = normalizeEnvironment(opts.environment);
+      this._authorSetSun = hasExplicitSun(opts.environment);
+    }
   }
 
   capabilities() {
@@ -456,12 +460,21 @@ export class WebGpuCinemaRenderer extends SceneEdits {
 
   // --- settings ---
 
-  setEnvironment(env = {}) { this._applyEnvironment(normalizeEnvironment(env, this._settings.environment)); }
+  setEnvironment(env = {}) {
+    if (hasExplicitSun(env)) this._authorSetSun = true;
+    this._applyEnvironment(normalizeEnvironment(env, this._settings.environment));
+  }
 
   _applyEnvironment(env) {
-    const before = this._settings.environment.hdri;
-    this._settings.environment = env;
-    if (env.hdri !== before) { this._hdriOptions = {}; this._loadHdri(); }
+    const prev = this._settings.environment, before = prev.hdri;
+    let next = env;
+    if (next.hdri === before && this._hdri?.extractedSun && !this._authorSetSun
+      && (next.hdriRotation !== prev.hdriRotation || next.hdriIntensity !== prev.hdriIntensity)) {
+      next = applyExtractedHdriSun(next, this._hdri.extractedSun);
+      this._sunShadowInvalid = true; this._staticSunCount = 0;
+    }
+    this._settings.environment = next;
+    if (next.hdri !== before) { this._hdriOptions = {}; this._loadHdri(); }
     this._skyBaker?.invalidate();
     this._ensureOptionalTargets();
     this._writePost();

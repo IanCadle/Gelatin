@@ -1,6 +1,6 @@
 // @gelatin/engine/viewer/gl-ibl — Lazy WebGL 2 HDRI loader, L2 spherical-harmonics irradiance projector, and mip prefilter.
 // Loaded via dynamic import('./gl-ibl.mjs') only when setHDRI() is called so the base WebGL 2 bundle stays minimal.
-import { float32ToFloat16Array, parseHDR } from '../gpu/hdri.mjs';
+import { downsampleEquirectSolidAngle, extractSunFromEquirect, float32ToFloat16Array, parseHDR } from '../gpu/hdri.mjs';
 
 const PI = Math.PI;
 const TWO_PI = PI * 2;
@@ -11,26 +11,29 @@ const SH_CONV = [1, 2 / 3, 2 / 3, 2 / 3, 0.25, 0.25, 0.25, 0.25, 0.25];
 /** Project an equirectangular RGBA Float32 radiance image into 9 pre-convolved L2 SH irradiance vec4s (36 floats). */
 export function projectEquirectSH(width, height, data) {
   const sh = new Float32Array(36);
-  const sw = Math.min(Math.max(width, 64), 128), shH = Math.min(Math.max(height, 32), 64);
+  const shrunk = downsampleEquirectSolidAngle(width, height, data, 256, 128);
+  const srcW = shrunk.width, srcH = shrunk.height, px = shrunk.data;
+  const sw = Math.max(srcW, 64), shH = Math.max(srcH, 32);
   const dPhi = TWO_PI / sw;
   const b = new Float64Array(9);
   const acc = new Float64Array(27);
   let wTotal = 0;
 
   for (let y = 0; y < shH; y++) {
-    const sy = Math.min(height - 1, Math.floor(((y + 0.5) / shH) * height));
+    const sy = srcH === shH ? y : Math.min(srcH - 1, Math.floor(((y + 0.5) / shH) * srcH));
     const th0 = (y / shH) * PI, th1 = ((y + 1) / shH) * PI, th = 0.5 * (th0 + th1);
     const st = Math.sin(th), ct = Math.cos(th);
     const dOmega = (Math.cos(th0) - Math.cos(th1)) * dPhi;
     wTotal += dOmega * sw;
+    const row = sy * srcW;
     for (let x = 0; x < sw; x++) {
-      const sx = Math.min(width - 1, Math.floor(((x + 0.5) / sw) * width));
+      const sx = srcW === sw ? x : Math.min(srcW - 1, Math.floor(((x + 0.5) / sw) * srcW));
       const phi = ((x + 0.5) / sw - 0.5) * TWO_PI;
       const dx = st * Math.cos(phi), dy = ct, dz = st * Math.sin(phi);
-      const o = (sy * width + sx) * 4;
-      const r = data[o] > 0 && Number.isFinite(data[o]) ? Math.min(data[o], 65000) : 0;
-      const g = data[o + 1] > 0 && Number.isFinite(data[o + 1]) ? Math.min(data[o + 1], 65000) : 0;
-      const bl = data[o + 2] > 0 && Number.isFinite(data[o + 2]) ? Math.min(data[o + 2], 65000) : 0;
+      const o = (row + sx) * 4;
+      const r = px[o] > 0 && Number.isFinite(px[o]) ? px[o] : 0;
+      const g = px[o + 1] > 0 && Number.isFinite(px[o + 1]) ? px[o + 1] : 0;
+      const bl = px[o + 2] > 0 && Number.isFinite(px[o + 2]) ? px[o + 2] : 0;
       b[0] = SH_BASIS[0];
       b[1] = SH_BASIS[1] * dy;
       b[2] = SH_BASIS[2] * dz;
@@ -59,9 +62,10 @@ export function projectEquirectSH(width, height, data) {
   return sh;
 }
 
-/** Downsample an RGBA Float32 equirectangular image into (dstW x dstH) with 2x2 / bilinear area averaging. */
+/** Downsample an RGBA Float32 equirectangular image into (dstW x dstH), using solid-angle area integration when shrinking. */
 function resampleEquirect(src, sw, sh, dw, dh) {
   if (sw === dw && sh === dh) return src;
+  if (dw <= sw && dh <= sh) return downsampleEquirectSolidAngle(sw, sh, src, dw, dh).data;
   const out = new Float32Array(dw * dh * 4);
   for (let y = 0; y < dh; y++) {
     const fy = ((y + 0.5) / dh) * sh - 0.5;
@@ -148,7 +152,13 @@ export async function buildGlHdri(gl, source, opts = {}, unit = 0) {
   const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
   const parsed = await decodeHdriSource(source);
   const srcData = parsed.data instanceof Float32Array ? parsed.data : Float32Array.from(parsed.data);
-  const sh = projectEquirectSH(parsed.width, parsed.height, srcData);
+  let workData = srcData;
+  let extractedSun = null;
+  if (opts.extractSun) {
+    const ext = extractSunFromEquirect(parsed.width, parsed.height, srcData);
+    if (ext.sun) { extractedSun = ext.sun; workData = ext.data; }
+  }
+  const sh = projectEquirectSH(parsed.width, parsed.height, workData);
 
   const sz = opts.size;
   let p2 = 1;
@@ -161,7 +171,7 @@ export async function buildGlHdri(gl, source, opts = {}, unit = 0) {
   gl.activeTexture(gl.TEXTURE0 + unit);
   gl.bindTexture(gl.TEXTURE_2D, tex);
 
-  let cur = resampleEquirect(srcData, parsed.width, parsed.height, envW, envH);
+  let cur = resampleEquirect(workData, parsed.width, parsed.height, envW, envH);
   let w = envW, h = envH, isRgbe = false;
   const useFloat16 = Boolean(gl.RGBA16F && gl.HALF_FLOAT);
 
@@ -190,7 +200,7 @@ export async function buildGlHdri(gl, source, opts = {}, unit = 0) {
   if (gl.TEXTURE_MAX_LEVEL !== undefined) gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAX_LEVEL, mipCount - 1);
 
   return {
-    tex, sh, width: envW, height: envH, mipCount, isRgbe, isActive: true,
+    tex, sh, width: envW, height: envH, mipCount, isRgbe, isActive: true, extractedSun,
     bakeTimeMs: (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0,
     destroy() { if (tex) gl.deleteTexture(tex); },
   };

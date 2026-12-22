@@ -1,6 +1,6 @@
 // What the WebGL 2 and software backends share: the list of what they leave out, how they read a scene, and live editing.
 import {
-  AOV_MODES, aovName, BUILTIN_TEXTURES, entryTransform, ENVIRONMENT_PRESETS, normalizeEnvironment, normalizeMaterial, normalizeTransform, resolveTextureLayer, stablePickId,
+  AOV_MODES, aovName, BUILTIN_TEXTURES, entryTransform, ENVIRONMENT_PRESETS, hasExplicitSun, normalizeEnvironment, normalizeMaterial, normalizeTransform, resolveTextureLayer, stablePickId,
   unpackCompactScatter, vec3, warnOnce, wornMaterial,
 } from '../core/index.mjs';
 import { FrameTimes } from '../gpu/frame-times.mjs';
@@ -335,6 +335,7 @@ export class FallbackRenderer extends SceneEdits {
     this._counts = { cpuSubmitMs: 0, drawCalls: 0, triangles: 0 };
     this._errors = [];
     this._world = new FallbackScene(asScene(null), () => {});
+    this._authorSetSun = hasExplicitSun(opts.environment);
     this.environment = normalizeEnvironment(opts.environment);
     warnEnvironment(backend, opts.environment);
     this._warnOptions(opts);
@@ -354,7 +355,9 @@ export class FallbackRenderer extends SceneEdits {
     const scene = asScene(input);
     this._errors = [];
     this._world = new FallbackScene(scene, (what, x, patch) => this._changed(what, x, patch));
-    this.environment = normalizeEnvironment(scene.environment ?? this.opts.environment);
+    const envInput = scene.environment ?? this.opts.environment;
+    this._authorSetSun = hasExplicitSun(envInput);
+    this.environment = normalizeEnvironment(envInput);
     super.setLights(scene.lights);
     warnScene(this.backend, scene);
     this._changed('scene');
@@ -362,6 +365,7 @@ export class FallbackRenderer extends SceneEdits {
 
   setEnvironment(patch) {
     warnEnvironment(this.backend, patch);
+    if (hasExplicitSun(patch)) this._authorSetSun = true;
     this.environment = normalizeEnvironment(patch, this.environment);
   }
 
