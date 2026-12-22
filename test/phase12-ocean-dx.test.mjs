@@ -697,13 +697,15 @@ test('Wave 9 Battle Test C root fixes: grazing IBL energy conservation, dynamic 
     getMaterialBins: () => [0],
     getDrawParams: () => ({ vizMode: 0, useOwnMat: false, hasOwnTex: false }),
   });
-  const fakeTargets = { colorView: r._rt.hv ?? r.context.getCurrentTexture().createView(), depthView: r._rt.dv, mainSceneBindGroup: r._bg.mainScene, isDirectSwapchain: false, width: 320, height: 180 };
+  const fakeHdr = r._rt.hv ? null : dev.createTexture({ size: [320, 180], format: 'rgba16float', usage: GPUTextureUsage.RENDER_ATTACHMENT });
+  const fakeTargets = { colorView: r._rt.hv ?? fakeHdr.createView(), depthView: r._rt.dv, mainSceneBindGroup: r._bg.mainScene, isDirectSwapchain: false, width: 320, height: 180 };
   vis.prepare({ targets: fakeTargets });
-  vis.resolveShading(dev.createCommandEncoder(), fakeTargets);
+  vis.resolveShading(dev.createCommandEncoder(), { targets: fakeTargets });
   r.setAOVMode('normal');
-  vis.resolveShading(dev.createCommandEncoder(), fakeTargets);
+  vis.resolveShading(dev.createCommandEncoder(), { targets: fakeTargets });
   assert.equal(createdResolveConsts[0]?.G4_VIEWS, 0, 'VisBuffer resolve compiles with G4_VIEWS=0 in beauty mode');
   assert.equal(createdResolveConsts[1]?.G4_VIEWS, 1, 'VisBuffer resolve switches to G4_VIEWS=1 when AOV mode is active');
+  fakeHdr?.destroy();
   vis.destroy();
   r.dispose();
   assert.deepEqual(log.errors, []);
