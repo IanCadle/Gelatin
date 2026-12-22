@@ -33,6 +33,8 @@ struct SpatialState {
     filter_max_h: f32,
     filter_max_slope: f32,
     density_side: usize,
+    even_spread: bool,
+    last_truncated: u32,
 }
 
 impl SpatialState {
@@ -46,6 +48,8 @@ impl SpatialState {
             filter_max_h: f32::INFINITY,
             filter_max_slope: -1.0,
             density_side: 0,
+            even_spread: false,
+            last_truncated: 0,
         }
     }
 }
@@ -174,6 +178,18 @@ pub extern "C" fn set_density_grid(side: usize) {
 }
 
 #[no_mangle]
+pub extern "C" fn set_even_spread(enabled: u32) {
+    unsafe {
+        STATE.get_mut().even_spread = enabled != 0;
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn get_scatter_truncated() -> u32 {
+    unsafe { STATE.get_ref().last_truncated }
+}
+
+#[no_mangle]
 pub extern "C" fn shrink_spatial_arena() {
     unsafe {
         let st = STATE.get_mut();
@@ -182,6 +198,8 @@ pub extern "C" fn shrink_spatial_arena() {
         shrink_vec(&mut st.density_grid);
         st.filter_side = 0;
         st.density_side = 0;
+        st.even_spread = false;
+        st.last_truncated = 0;
     }
 }
 
@@ -242,35 +260,12 @@ pub extern "C" fn poisson_scatter(
         let max_h = st.filter_max_h;
         let max_slope = st.filter_max_slope;
         let density_side = st.density_side;
+        let even_spread = st.even_spread;
+        st.last_truncated = 0;
 
         let half = world_size * 0.5;
-        let ideal_cell = min_dist / SQRT_2;
-        let ideal_gw = ceil_f32(world_size / ideal_cell) as usize;
-        let gw = ideal_gw.clamp(1, 512);
-        let cell = world_size / (gw as f32);
-        let inv_cell = 1.0 / cell;
-        let max_radius_scale = if use_density { 4.0_f32 } else { 1.0_f32 };
-        let search_rad = (ceil_f32((min_dist * max_radius_scale) * inv_cell) as isize).clamp(1, 8);
-
-        let mut head = vec![-1_i32; gw * gw];
-        let mut next: Vec<i32> = Vec::with_capacity(count_max.min(4096));
-        let mut points: Vec<f32> = Vec::with_capacity(count_max.min(4096) * 2);
-        let mut active: Vec<usize> = Vec::with_capacity(count_max.min(4096));
-        let mut rng = Mulberry32::new(seed);
-
         let mask_ref = &st.scatter_mask;
         let dens_ref = &st.density_grid;
-
-        let local_min_dist = |x: f32, z: f32| -> f32 {
-            if !use_density {
-                return min_dist;
-            }
-            let d = sample_grid_bilinear(dens_ref, density_side, world_size, x, z).clamp(0.0, 1.0);
-            if d <= 1e-6 {
-                return f32::INFINITY;
-            }
-            min_dist / sqrt_f32(d.max(0.0625))
-        };
 
         let passes_mask = |x: f32, z: f32| -> bool {
             if use_density {
@@ -293,6 +288,93 @@ pub extern "C" fn poisson_scatter(
                 }
             }
             true
+        };
+
+        // Prefix-sum CDF over mask / density cells so disconnected valid islands are seeded cleanly
+        // and even-spread spacing uses exact usable density-weighted area!
+        let cdf_side: usize = if use_mask {
+            (filter_side - 1).min(128)
+        } else if use_density {
+            (density_side - 1).min(128)
+        } else {
+            0
+        };
+        let mut cdf_prefix: Vec<f32> = Vec::new();
+        let mut cdf_cells: Vec<u32> = Vec::new();
+        let mut cdf_total: f32 = 0.0;
+        let mut eff_area_sum: f32 = 0.0;
+        if cdf_side > 0 {
+            let cell_w = world_size / (cdf_side as f32);
+            cdf_prefix.reserve(cdf_side * cdf_side / 2);
+            cdf_cells.reserve(cdf_side * cdf_side / 2);
+            for rz in 0..cdf_side {
+                let cz = ((rz as f32) + 0.5) * cell_w - half;
+                for rx in 0..cdf_side {
+                    let cx = ((rx as f32) + 0.5) * cell_w - half;
+                    let w = if passes_mask(cx, cz) {
+                        if use_density {
+                            sample_grid_bilinear(dens_ref, density_side, world_size, cx, cz).clamp(0.0, 1.0)
+                        } else {
+                            1.0_f32
+                        }
+                    } else {
+                        0.0_f32
+                    };
+                    if w > 0.0 {
+                        cdf_total += w;
+                        cdf_prefix.push(cdf_total);
+                        cdf_cells.push(((rz as u32) << 16) | (rx as u32));
+                        eff_area_sum += if use_density { w.max(0.0625) } else { 1.0_f32 };
+                    }
+                }
+            }
+        }
+
+        let world_area = world_size * world_size;
+        let area_eff = if cdf_side > 0 {
+            world_area * (eff_area_sum / ((cdf_side * cdf_side) as f32))
+        } else {
+            world_area
+        };
+        let mut base_min_dist = min_dist;
+        if even_spread && area_eff > 0.0 {
+            let target_r = sqrt_f32((0.55_f32 * area_eff) / (count_max as f32));
+            if target_r > base_min_dist {
+                base_min_dist = target_r;
+            }
+        }
+        let gen_cap = if even_spread {
+            count_max
+                .saturating_mul(3)
+                .max(count_max.saturating_add(128))
+                .min(MAX_SCATTER)
+        } else {
+            count_max
+        };
+
+        let ideal_cell = base_min_dist / SQRT_2;
+        let ideal_gw = ceil_f32(world_size / ideal_cell) as usize;
+        let gw = ideal_gw.clamp(1, 512);
+        let cell = world_size / (gw as f32);
+        let inv_cell = 1.0 / cell;
+        let max_radius_scale = if use_density { 4.0_f32 } else { 1.0_f32 };
+        let search_rad = (ceil_f32((base_min_dist * max_radius_scale) * inv_cell) as isize).clamp(1, 8);
+
+        let mut head = vec![-1_i32; gw * gw];
+        let mut next: Vec<i32> = Vec::with_capacity(gen_cap.min(4096));
+        let mut points: Vec<f32> = Vec::with_capacity(gen_cap.min(4096) * 2);
+        let mut active: Vec<usize> = Vec::with_capacity(gen_cap.min(4096));
+        let mut rng = Mulberry32::new(seed);
+
+        let local_min_dist = |x: f32, z: f32| -> f32 {
+            if !use_density {
+                return base_min_dist;
+            }
+            let d = sample_grid_bilinear(dens_ref, density_side, world_size, x, z).clamp(0.0, 1.0);
+            if d <= 1e-6 {
+                return f32::INFINITY;
+            }
+            base_min_dist / sqrt_f32(d.max(0.0625))
         };
 
         let is_clear = |points: &[f32], head: &[i32], next: &[i32], x: f32, z: f32, eff_r: f32| -> bool {
@@ -338,43 +420,6 @@ pub extern "C" fn poisson_scatter(
             true
         };
 
-        // Prefix-sum CDF over mask / density cells so disconnected valid islands are seeded cleanly!
-        let cdf_side: usize = if use_mask {
-            (filter_side - 1).min(128)
-        } else if use_density {
-            (density_side - 1).min(128)
-        } else {
-            0
-        };
-        let mut cdf_prefix: Vec<f32> = Vec::new();
-        let mut cdf_cells: Vec<u32> = Vec::new();
-        let mut cdf_total: f32 = 0.0;
-        if cdf_side > 0 {
-            let cell_w = world_size / (cdf_side as f32);
-            cdf_prefix.reserve(cdf_side * cdf_side / 2);
-            cdf_cells.reserve(cdf_side * cdf_side / 2);
-            for rz in 0..cdf_side {
-                let cz = ((rz as f32) + 0.5) * cell_w - half;
-                for rx in 0..cdf_side {
-                    let cx = ((rx as f32) + 0.5) * cell_w - half;
-                    let w = if passes_mask(cx, cz) {
-                        if use_density {
-                            sample_grid_bilinear(dens_ref, density_side, world_size, cx, cz).clamp(0.0, 1.0)
-                        } else {
-                            1.0_f32
-                        }
-                    } else {
-                        0.0_f32
-                    };
-                    if w > 0.0 {
-                        cdf_total += w;
-                        cdf_prefix.push(cdf_total);
-                        cdf_cells.push(((rz as u32) << 16) | (rx as u32));
-                    }
-                }
-            }
-        }
-
         let insert = |points: &mut Vec<f32>,
                       head: &mut [i32],
                       next: &mut Vec<i32>,
@@ -392,13 +437,19 @@ pub extern "C" fn poisson_scatter(
             active.push(id);
         };
 
-        let max_seeds = if use_mask || use_density { 32 } else { 4 };
+        let max_seeds = if use_mask || use_density {
+            32
+        } else if even_spread {
+            8
+        } else {
+            4
+        };
         // Roberts (2019) improved Bridson: K=28 equiangular steps tightly hugging r * (1 + eps)
         const K_TRIES: usize = 28;
         let d_theta = TAU / (K_TRIES as f32);
 
         for _ in 0..max_seeds {
-            if points.len() / 2 >= count_max {
+            if points.len() / 2 >= gen_cap {
                 break;
             }
             let mut seeded = false;
@@ -442,15 +493,15 @@ pub extern "C" fn poisson_scatter(
                 continue;
             }
 
-            while !active.is_empty() && points.len() / 2 < count_max {
+            while !active.is_empty() && points.len() / 2 < gen_cap {
                 let a_slot = rng.next_index(active.len());
                 let base_id = active[a_slot];
                 let bx = points[base_id * 2];
                 let bz = points[base_id * 2 + 1];
                 let base_r = if use_density {
-                    local_min_dist(bx, bz).min(min_dist * 4.0)
+                    local_min_dist(bx, bz).min(base_min_dist * 4.0)
                 } else {
-                    min_dist
+                    base_min_dist
                 };
                 let theta0 = rng.next_f32() * TAU;
                 let mut accepted = false;
@@ -466,11 +517,11 @@ pub extern "C" fn poisson_scatter(
                     }
                     if passes_mask(cx, cz) {
                         let eff_r = local_min_dist(cx, cz);
-                        let check_r = eff_r.max(min_dist);
+                        let check_r = eff_r.max(base_min_dist);
                         if eff_r.is_finite() && is_clear(&points, &head, &next, cx, cz, check_r) {
                             insert(&mut points, &mut head, &mut next, &mut active, cx, cz);
                             accepted = true;
-                            if points.len() / 2 >= count_max {
+                            if points.len() / 2 >= gen_cap {
                                 break;
                             }
                         }
@@ -481,6 +532,23 @@ pub extern "C" fn poisson_scatter(
                     active.swap_remove(a_slot);
                 }
             }
+        }
+
+        let n = points.len() / 2;
+        if even_spread && n > count_max {
+            for i in 0..count_max {
+                let j = i + rng.next_index(n - i);
+                if j != i {
+                    points.swap(i * 2, j * 2);
+                    points.swap(i * 2 + 1, j * 2 + 1);
+                }
+            }
+            points.truncate(count_max * 2);
+        } else if !even_spread {
+            let truncated = !active.is_empty()
+                && n >= count_max
+                && (0.62_f32 * area_eff) > (count_max as f32) * (min_dist * min_dist);
+            st.last_truncated = if truncated { 1 } else { 0 };
         }
 
         let count = (points.len() / 2) as u32;

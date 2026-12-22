@@ -1193,32 +1193,14 @@ function sampleGridSlope(grid, side, worldSize, x, z) {
   return f(Math.sqrt(f(f(gx * gx) + f(gz * gz))));
 }
 
-function poissonScatterJs(countMax, minDist, worldSize, seed, mask, maskSide, minH, maxH, maxSlope, density, densitySide) {
+const MAX_SCATTER_WASM = 262144;
+
+function poissonScatterJs(countMax, minDist, worldSize, seed, mask, maskSide, minH, maxH, maxSlope, density, densitySide, evenSpread = false) {
   const half = f(worldSize * 0.5);
   const useMask = Boolean(mask && maskSide >= 2);
   const useDensity = Boolean(density && densitySide >= 2);
-  const idealCell = f(minDist / f(Math.SQRT2));
-  const gw = clamp(Math.ceil(f(worldSize / idealCell)), 1, 512);
-  const invCell = f(1 / f(worldSize / gw));
-  const maxRadiusScale = useDensity ? 4 : 1;
-  const searchRad = clamp(Math.ceil(f(f(minDist * maxRadiusScale) * invCell)), 1, 8);
-  const cellOf = (v) => clamp(Math.trunc(f(f(v + half) * invCell)), 0, gw - 1);
-
-  const head = new Int32Array(gw * gw).fill(-1);
-  const next = [];
-  const points = [];
-  const active = [];
-  const rng = createPRNG(seed);
-  const random = () => f(rng.next());
-
   const C_EPS = f(1e-6);
   const C_DMIN = f(0.0625);
-  const localMinDist = (x, z) => {
-    if (!useDensity) return minDist;
-    const d = clamp(sampleGrid(density, densitySide, worldSize, x, z), 0, 1);
-    if (d <= C_EPS) return Infinity;
-    return f(minDist / f(Math.sqrt(Math.max(d, C_DMIN))));
-  };
 
   const passesMask = (x, z) => {
     if (useDensity) {
@@ -1228,6 +1210,67 @@ function poissonScatterJs(countMax, minDist, worldSize, seed, mask, maskSide, mi
     if (!useMask) return true;
     const h = sampleGrid(mask, maskSide, worldSize, x, z);
     return h >= minH && h <= maxH && (maxSlope < 0 || sampleGridSlope(mask, maskSide, worldSize, x, z) <= maxSlope);
+  };
+
+  // Prefix-sum mask / density CDF for O(log N) island seeding & usable-area estimation
+  const cdfSide = useMask ? Math.min(maskSide - 1, 128) : (useDensity ? Math.min(densitySide - 1, 128) : 0);
+  const cdfPrefix = [];
+  const cdfCells = [];
+  let cdfTotal = f(0);
+  let effAreaSum = f(0);
+  if (cdfSide > 0) {
+    const cellW = f(worldSize / cdfSide);
+    for (let rz = 0; rz < cdfSide; rz++) {
+      const cz = f(f(f(rz + 0.5) * cellW) - half);
+      for (let rx = 0; rx < cdfSide; rx++) {
+        const cx = f(f(f(rx + 0.5) * cellW) - half);
+        const w = passesMask(cx, cz)
+          ? (useDensity ? clamp(sampleGrid(density, densitySide, worldSize, cx, cz), 0, 1) : 1)
+          : 0;
+        if (w > 0) {
+          cdfTotal = f(cdfTotal + w);
+          cdfPrefix.push(cdfTotal);
+          cdfCells.push((rz << 16) | rx);
+          effAreaSum = f(effAreaSum + (useDensity ? Math.max(w, C_DMIN) : 1));
+        }
+      }
+    }
+  }
+
+  const worldArea = f(worldSize * worldSize);
+  const areaEff = cdfSide > 0
+    ? f(worldArea * f(effAreaSum / f(cdfSide * cdfSide)))
+    : worldArea;
+  let baseMinDist = minDist;
+  if (evenSpread && areaEff > 0) {
+    const targetR = f(Math.sqrt(f(f(f(0.55) * areaEff) / f(countMax))));
+    if (targetR > baseMinDist) baseMinDist = targetR;
+  }
+  const genCap = evenSpread
+    ? (countMax <= MAX_SCATTER_WASM
+      ? Math.min(MAX_SCATTER_WASM, Math.max(countMax * 3, countMax + 128))
+      : Math.max(countMax * 3, countMax + 128))
+    : countMax;
+
+  const idealCell = f(baseMinDist / f(Math.SQRT2));
+  const gw = clamp(Math.ceil(f(worldSize / idealCell)), 1, 512);
+  const invCell = f(1 / f(worldSize / gw));
+  const maxRadiusScale = useDensity ? 4 : 1;
+  const searchRad = clamp(Math.ceil(f(f(baseMinDist * maxRadiusScale) * invCell)), 1, 8);
+  const cellOf = (v) => clamp(Math.trunc(f(f(v + half) * invCell)), 0, gw - 1);
+
+  const head = new Int32Array(gw * gw).fill(-1);
+  const next = [];
+  const points = [];
+  const active = [];
+  const rng = createPRNG(seed);
+  const random = () => f(rng.next());
+
+  const localMinDist = (x, z) => {
+    if (!useDensity) return baseMinDist;
+    const d = clamp(sampleGrid(density, densitySide, worldSize, x, z), 0, 1);
+    if (d <= C_EPS) return Infinity;
+    return f(baseMinDist / f(Math.sqrt(Math.max(d, C_DMIN))));
   };
 
   const isClear = (x, z, effR) => {
@@ -1245,29 +1288,6 @@ function poissonScatterJs(countMax, minDist, worldSize, seed, mask, maskSide, mi
     return true;
   };
 
-  // Prefix-sum mask / density CDF for O(log N) island seeding
-  const cdfSide = useMask ? Math.min(maskSide - 1, 128) : (useDensity ? Math.min(densitySide - 1, 128) : 0);
-  const cdfPrefix = [];
-  const cdfCells = [];
-  let cdfTotal = 0;
-  if (cdfSide > 0) {
-    const cellW = f(worldSize / cdfSide);
-    for (let rz = 0; rz < cdfSide; rz++) {
-      const cz = f(f(f(rz + 0.5) * cellW) - half);
-      for (let rx = 0; rx < cdfSide; rx++) {
-        const cx = f(f(f(rx + 0.5) * cellW) - half);
-        const w = passesMask(cx, cz)
-          ? (useDensity ? clamp(sampleGrid(density, densitySide, worldSize, cx, cz), 0, 1) : 1)
-          : 0;
-        if (w > 0) {
-          cdfTotal = f(cdfTotal + w);
-          cdfPrefix.push(cdfTotal);
-          cdfCells.push((rz << 16) | rx);
-        }
-      }
-    }
-  }
-
   const insert = (x, z) => {
     const id = next.length;
     const cell = cellOf(z) * gw + cellOf(x);
@@ -1277,13 +1297,13 @@ function poissonScatterJs(countMax, minDist, worldSize, seed, mask, maskSide, mi
     active.push(id);
   };
 
-  const maxSeeds = useMask || useDensity ? 32 : 4;
+  const maxSeeds = useMask || useDensity ? 32 : (evenSpread ? 8 : 4);
   const K_TRIES = 28;
   const TAU = f(Math.PI * 2);
   const dTheta = f(TAU / K_TRIES);
   const C_R0 = f(1.0002), C_R1 = f(0.04);
 
-  for (let start = 0; start < maxSeeds && next.length < countMax; start++) {
+  for (let start = 0; start < maxSeeds && next.length < genCap; start++) {
     let seeded = false;
     for (let attempt = 0; attempt < 64; attempt++) {
       let x, z;
@@ -1314,15 +1334,15 @@ function poissonScatterJs(countMax, minDist, worldSize, seed, mask, maskSide, mi
     }
     if (!seeded) continue;
 
-    while (active.length > 0 && next.length < countMax) {
+    while (active.length > 0 && next.length < genCap) {
       const slot = Math.min(active.length - 1, Math.trunc(f(random() * active.length)));
       const bx = points[active[slot] * 2];
       const bz = points[active[slot] * 2 + 1];
-      const baseR = useDensity ? Math.min(localMinDist(bx, bz), f(minDist * 4)) : minDist;
+      const baseR = useDensity ? Math.min(localMinDist(bx, bz), f(baseMinDist * 4)) : baseMinDist;
       const theta0 = f(random() * TAU);
       let accepted = false;
 
-      for (let k = 0; k < K_TRIES && next.length < countMax; k++) {
+      for (let k = 0; k < K_TRIES && next.length < genCap; k++) {
         const theta = f(theta0 + f(k * dTheta));
         const [s, c] = sinCosF32(theta);
         const rad = f(baseR * f(C_R0 + f(C_R1 * random())));
@@ -1331,7 +1351,7 @@ function poissonScatterJs(countMax, minDist, worldSize, seed, mask, maskSide, mi
         if (cx < -half || cx > half || cz < -half || cz > half) continue;
         if (passesMask(cx, cz)) {
           const effR = localMinDist(cx, cz);
-          const checkR = Math.max(effR, minDist);
+          const checkR = Math.max(effR, baseMinDist);
           if (Number.isFinite(effR) && isClear(cx, cz, checkR)) {
             insert(cx, cz);
             accepted = true;
@@ -1344,18 +1364,34 @@ function poissonScatterJs(countMax, minDist, worldSize, seed, mask, maskSide, mi
       }
     }
   }
-  return new Float32Array(points);
+
+  const n = next.length;
+  let truncated = false;
+  if (evenSpread && n > countMax) {
+    for (let i = 0; i < countMax; i++) {
+      const j = i + Math.min(n - i - 1, Math.trunc(f(random() * (n - i))));
+      if (j !== i) {
+        const tx = points[i * 2], tz = points[i * 2 + 1];
+        points[i * 2] = points[j * 2]; points[i * 2 + 1] = points[j * 2 + 1];
+        points[j * 2] = tx; points[j * 2 + 1] = tz;
+      }
+    }
+    points.length = countMax * 2;
+  } else if (!evenSpread) {
+    truncated = active.length > 0 && n >= countMax && f(f(0.62) * areaEff) > f(f(countMax) * f(minDist * minDist));
+  }
+  return { points: new Float32Array(points), truncated };
 }
 
 const SCATTER_OPTS = new Set([
   'countMax', 'minDist', 'worldSize', 'seed', 'mask', 'maskSide',
-  'minHeight', 'maxHeight', 'maxSlope', 'density', 'densitySide', 'densityFn', 'forceJs',
+  'minHeight', 'maxHeight', 'maxSlope', 'density', 'densitySide', 'densityFn', 'evenSpread', 'forceJs',
 ]);
 
 export function poissonScatterWasm(opts = {}) {
   validateOpts('poissonScatterWasm', opts, SCATTER_OPTS, {}, ['minHeight', 'maxHeight', 'maxSlope']);
   const o = opts ?? {};
-  const { countMax = 256, seed = 42, mask = null, densityFn = null, forceJs = false } = o;
+  const { countMax = 256, seed = 42, mask = null, densityFn = null, evenSpread = false, forceJs = false } = o;
   const maskSide = o.maskSide ?? (mask ? Math.sqrt(mask.length) : 0);
   const minDist = f(o.minDist ?? 1);
   const worldSize = f(o.worldSize ?? 32);
@@ -1414,8 +1450,10 @@ export function poissonScatterWasm(opts = {}) {
   if (o.maxSlope < 0) throw new RangeError(`poissonScatterWasm: maxSlope must be >= 0, got ${o.maxSlope}`);
   const maxSlope = limit('maxSlope', -1);
 
-  const api = forceJs || countMax > 262144 ? null : loadedKernels.spatial;
+  const rawApi = forceJs || countMax > MAX_SCATTER_WASM ? null : loadedKernels.spatial;
+  const api = rawApi && (!evenSpread || typeof rawApi.set_even_spread === 'function') ? rawApi : null;
   let points;
+  let truncated = false;
   if (api) {
     if (mask) stage(api, api.reserve_scatter_mask(maskSide), mask, maskSide * maskSide, 'poissonScatterWasm');
     api.set_scatter_filter(mask ? maskSide : 0, minH, maxH, maxSlope);
@@ -1425,12 +1463,19 @@ export function poissonScatterWasm(opts = {}) {
     } else {
       api.set_density_grid(0);
     }
+    if (typeof api.set_even_spread === 'function') api.set_even_spread(evenSpread ? 1 : 0);
     const count = api.poisson_scatter(countMax, minDist, worldSize, seedToU32(seed));
     points = new Float32Array(api.memory.buffer, api.get_scatter_ptr(), count * 2).slice();
+    truncated = !evenSpread && typeof api.get_scatter_truncated === 'function' && api.get_scatter_truncated() === 1;
   } else {
     const grid = mask && !(mask instanceof Float32Array) ? Float32Array.from(mask) : mask;
     const dens = density && !(density instanceof Float32Array) ? Float32Array.from(density) : density;
-    points = poissonScatterJs(countMax, minDist, worldSize, seed, grid, maskSide, minH, maxH, maxSlope, dens, densitySide);
+    const res = poissonScatterJs(countMax, minDist, worldSize, seed, grid, maskSide, minH, maxH, maxSlope, dens, densitySide, Boolean(evenSpread));
+    points = res.points;
+    truncated = res.truncated;
+  }
+  if (!evenSpread && truncated) {
+    warnOnce('poissonScatterWasm: countMax stopped scatter early before filling the area, clustering points near the start; pass { evenSpread: true } to thin evenly across the whole area.');
   }
   return { points, count: points.length / 2, backend: api ? 'wasm' : 'js' };
 }

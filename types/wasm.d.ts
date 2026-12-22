@@ -91,6 +91,8 @@ export interface PoissonScatterWasmOptions {
   densitySide?: number;
   /** Analytic variable-density callback `(x, z) => weight` in `[0, 1]`. */
   densityFn?: ((x: number, z: number) => number) | null;
+  /** Opt-in: when `countMax` is too low to fill the area at `minDist`, thin evenly across the whole usable area instead of clustering near the first seed (default `false` in 1.x to preserve seed output). */
+  evenSpread?: boolean;
   /** Use the JavaScript copy even when the kernel is loaded. */
   forceJs?: boolean;
 }

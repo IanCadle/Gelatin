@@ -1329,6 +1329,7 @@ export async function createBeaconCoveShowcase(opts = {}) {
     minHeight: 2.0,
     maxHeight: 11.4,
     maxSlope: 0.92,
+    evenSpread: true,
   });
 
   const rngScatter = createPRNG(404);
@@ -1386,6 +1387,7 @@ export async function createBeaconCoveShowcase(opts = {}) {
     minHeight: -1.15,
     maxHeight: 9.5,
     maxSlope: 1.35,
+    evenSpread: true,
   });
   const boulderPlacements = [];
   for (let i = 0; i < boulderScatterRaw.count && boulderPlacements.length < 46; i++) {
@@ -1419,6 +1421,7 @@ export async function createBeaconCoveShowcase(opts = {}) {
     minHeight: 1.75,
     maxHeight: 11.4,
     maxSlope: 0.62,
+    evenSpread: true,
   });
 
   const pushGrassPoint = (x, z) => {
