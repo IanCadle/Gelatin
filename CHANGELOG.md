@@ -2,9 +2,9 @@
 
 ## Unreleased
 
-=======
->>>>>>> c572286 (fix(gpu): filter hidden/non-depth objects, clip depth shaders, and key zPre bundles per layerMask)
 >>>>>>> 504fe1a (fix(gpu): filter hidden/non-depth objects, clip depth shaders, and key zPre bundles per layerMask)
+=======
+>>>>>>> 83fd941 (fix(gpu): sort glass, blend, and overlay panes using unshifted world eye far from origin (F11))
 
 ## v1.7.4 — Full Safari 26 / iOS 26 WebGPU Compatibility & Engine Hardening
 

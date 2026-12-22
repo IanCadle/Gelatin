@@ -656,6 +656,7 @@ export function renderHdrPath(r, c) {
       depthStencilAttachment: transDepth,
     });
     applyDrsVp(p);
+    const sortEye = r._eye64 ?? eye;
     if (bg.tr) {
       p.setBindGroup(0, bg.tr);
       if (lists.water.length && bg.water) {
@@ -663,13 +664,13 @@ export function renderHdrPath(r, c) {
         p.setBindGroup(2, bg.water);
         calls += r._draw(p, lists.water, false, null, false, transOpts);
       }
-      calls += r._draw(p, sortedItems(lists.glass, eye, hasOrder), false, null, false, transOpts);
+      calls += r._draw(p, sortedItems(lists.glass, sortEye, hasOrder), false, null, false, transOpts);
     }
     p.setBindGroup(0, bg.mainScene);
-    calls += r._draw(p, sortedItems(lists.blend, eye, hasOrder), false, null, false, transOpts) + drawCustom(p, 'transparent');
+    calls += r._draw(p, sortedItems(lists.blend, sortEye, hasOrder), false, null, false, transOpts) + drawCustom(p, 'transparent');
     if (lists.overlay?.length) {
       p.setBindGroup(0, bg.mainScene);
-      calls += r._draw(p, hasOrder ? sortedItems(lists.overlay, eye, true) : lists.overlay, false, null, false, transOpts);
+      calls += r._draw(p, hasOrder ? sortedItems(lists.overlay, sortEye, true) : lists.overlay, false, null, false, transOpts);
     }
     p.end();
     // True Weighted Blended OIT MRT (rgba16float accum + r8unorm fragment revealage -> fullscreen resolve).
