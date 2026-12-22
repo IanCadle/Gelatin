@@ -1,6 +1,6 @@
 // @gelatin/engine/viewer/webgl2: WebGL 2 parity renderer (normal/ORM/AO/emissive maps, 64 forward lights, lazy L2 SH + HDRI IBL,
 // auto-instancing, UBOs & WebGLSampler pool, CPU frustum culling, GL state cache, Float64 RTE, multi-view, ortho, O(1) glass AgX).
-import { AOV_MODES, applyCameraRoll, frustumFromViewProj, mat4, normalizeAnisotropy, VERTEX_STRIDE_BYTES, VERTEX_STRIDE_FLOATS, warnOnce, wornMaterial } from '../core/index.mjs';
+import { AOV_MODES, applyCameraRoll, applyExtractedHdriSun, frustumFromViewProj, mat4, normalizeAnisotropy, VERTEX_STRIDE_BYTES, VERTEX_STRIDE_FLOATS, warnOnce, wornMaterial } from '../core/index.mjs';
 let glPrimMod = null, glIoMod = null;
 const loadGlPrims = () => glPrimMod ? Promise.resolve(glPrimMod) : import('../gpu/point-cloud.mjs').then((m) => (glPrimMod = m));
 const loadGlIo = () => glIoMod ? Promise.resolve(glIoMod) : import('./viewer-io.mjs').then((m) => (glIoMod = m));
@@ -635,7 +635,14 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     return p;
   }
 
-  setEnvironment(patch) { super.setEnvironment(patch); if (patch && typeof patch === 'object' && 'hdri' in patch) this.setHDRI(patch.hdri); }
+  setEnvironment(patch) {
+    const prevRot = this.environment.hdriRotation, prevInt = this.environment.hdriIntensity;
+    super.setEnvironment(patch);
+    if (patch && typeof patch === 'object' && 'hdri' in patch) this.setHDRI(patch.hdri);
+    else if (this._h?.env?.extractedSun && !this._authorSetSun && (this.environment.hdriRotation !== prevRot || this.environment.hdriIntensity !== prevInt)) {
+      this.environment = applyExtractedHdriSun(this.environment, this._h.env.extractedSun);
+    }
+  }
   setHDRI(source, opts = {}) {
     const h = this._h, seq = ++h.seq;
     h.src = source ?? null; h.opts = opts ?? {};
@@ -654,6 +661,9 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
         return null;
       }
       h.env?.destroy?.(); h.env = built;
+      if (built?.extractedSun && !this._authorSetSun) {
+        this.environment = applyExtractedHdriSun(this.environment, built.extractedSun);
+      }
       this._s.st.u = UNITS.uHdriMap; this._s.st.t[UNITS.uHdriMap] = built.tex;
       this.opts.onNeedsFrame?.();
       return built;

@@ -62,7 +62,7 @@ const ASYNC_SETTINGS = /* @__PURE__ */ (() => {
   return {
     setScene: { autoFrame: A, padding: numberFrom(0.01) },
     pickAt: { space, layerMask: numberFrom(0) },
-    setHDRI: { intensity: numberFrom(0), rotation: numberFrom(), background: A, size: A },
+    setHDRI: { intensity: numberFrom(0), rotation: numberFrom(), background: A, size: A, extractSun: A },
     advance: { maxStep: numberFrom(0), waitGpu: A, resumeRealtime: A },
     capturePNG: { width: pixels, height: pixels, aov: A, useSoftware: A },
     flyTo: { duration: numberFrom(0), easing: A, saveHome: A },

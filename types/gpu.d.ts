@@ -44,6 +44,13 @@ export interface HdriImageData {
 
 export type HdriSource = string | ArrayBuffer | Uint8Array | HdriImageData;
 
+export interface ExtractedHdriSun {
+  dir: [number, number, number];
+  color: [number, number, number];
+  intensity: number;
+  angularDiameterDeg: number;
+}
+
 export interface HdriEnvironment {
   envTex: GPUTexture;
   envView: GPUTextureView;
@@ -55,6 +62,7 @@ export interface HdriEnvironment {
   mipCount: number;
   isActive: boolean;
   bakeTimeMs?: number;
+  extractedSun?: ExtractedHdriSun | null;
   destroy(): void;
 }
 
@@ -999,8 +1007,10 @@ export interface HdriOptions {
   /** Radians. */
   rotation?: number;
   background?: boolean;
-  /** Width of the baked picture in pixels, or `[width, height]`. Left out, it follows the source. */
+  /** Width of the baked reflection picture in pixels, or `[width, height]`. Left out, it picks a power of two between `256` and `512` in 1.x; pass e.g. `1024` or `2048` for sharper mirror reflections. */
   size?: number | readonly [number, number];
+  /** Opt-in: detect a single compact sun peak above the horizon (under ~1 deg wide), remove it from the diffuse IBL and reflection textures, and populate the scene sun light if the author set none. */
+  extractSun?: boolean;
 }
 
 export interface RenderFrameOptions {

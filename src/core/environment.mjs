@@ -75,6 +75,26 @@ export const REMOVED_ENVIRONMENT_KEYS = /* @__PURE__ */ Object.freeze({
 const NUMBERS = ['sunIntensity', 'ambientIntensity', 'cloudCoverage', 'fogDensity', 'fogHeightFalloff', 'waterLevel', 'windSpeed', 'exposure',
   'bloomStrength', 'bloomThreshold', 'vignette', 'shadowStrength', 'shadowRange', 'ssaoStrength', 'ssaoRadius', 'ssgiStrength', 'ssrStrength',
   'hdriIntensity', 'hdriRotation'];
+const SUN_KEYS = ['sunDir', 'sunElevation', 'sunAzimuth', 'sunColor', 'sunIntensity'];
+
+/** True when an environment input explicitly specifies any sun parameter (direction, angles, colour, or strength). */
+export function hasExplicitSun(input) {
+  if (!input || typeof input !== 'object') return false;
+  for (let i = 0; i < SUN_KEYS.length; i++) if (input[SUN_KEYS[i]] != null) return true;
+  return false;
+}
+
+/** Return a normalized environment updated with an extracted HDRI sun (rotated by `-hdriRotation`, scaled by `hdriIntensity`). */
+export function applyExtractedHdriSun(env, sun) {
+  if (!sun?.dir) return env;
+  const rot = env.hdriRotation || 0, c = Math.cos(rot), s = Math.sin(rot);
+  const [sx, sy, sz] = sun.dir;
+  return normalizeEnvironment({
+    sunDir: [sx * c + sz * s, sy, -sx * s + sz * c],
+    sunColor: sun.color,
+    sunIntensity: sun.intensity * (env.hdriIntensity ?? 1),
+  }, env);
+}
 
 /**
  * Resolve an environment (a preset name or settings) to a value for every key in ENVIRONMENT_KEYS.

@@ -20,8 +20,10 @@ fn eqSmp(uv:vec2f)->vec3f{return eqCl(textureSampleLevel(srcTex,linSamp,uv,0.0).
 fn eqSmpLod(uv:vec2f,lod:f32)->vec3f{return eqCl(textureSampleLevel(srcTex,linSamp,uv,lod).rgb);}
 fn eqPx(g:vec2u)->vec2f{return(vec2f(g)+0.5)/vec2f(f32(u_hp.dstW),f32(u_hp.dstH));}`;
 
-const EQ_WGSL = `const PI:f32=3.14159265359;const TWO_PI:f32=6.28318530718;
-fn eqDir(uv:vec2f)->vec3f{let phi=(uv.x-0.5)*TWO_PI;let th=uv.y*PI;let st=sin(th);return vec3f(st*cos(phi),cos(th),st*sin(phi));}
+const EQ_DIR_WGSL = `const PI:f32=3.14159265359;const TWO_PI:f32=6.28318530718;
+fn eqDir(uv:vec2f)->vec3f{let phi=(uv.x-0.5)*TWO_PI;let th=uv.y*PI;let st=sin(th);return vec3f(st*cos(phi),cos(th),st*sin(phi));}`;
+
+const EQ_WGSL = `${EQ_DIR_WGSL}
 fn eqUv(d:vec3f)->vec2f{let az=select(atan2(d.z,d.x),0.0,abs(d.x)+abs(d.z)<1e-7);return vec2f(fract(az/TWO_PI+0.5),acos(clamp(d.y,-1.0,1.0))/PI);}
 fn hms(i:u32,n:u32)->vec2f{return vec2f(f32(i)/f32(n),f32(reverseBits(i))*2.3283064365386963e-10);}
 fn eqOnb(nv:vec3f)->mat3x3f{let up=select(vec3f(0.0,1.0,0.0),vec3f(1.0,0.0,0.0),abs(nv.y)>0.999);let tx=normalize(cross(up,nv));return mat3x3f(tx,cross(nv,tx),nv);}`;
@@ -37,11 +39,15 @@ return normalize(vec3f(-u,-v,-1.0));}`;
 export const HDRI_BLIT_WGSL = `${HEAD_WGSL}
 @compute @workgroup_size(8,8,1)fn cs_hdri_blit(@builtin(global_invocation_id)gid:vec3u){if(gid.x>=u_hp.dstW||gid.y>=u_hp.dstH){return;}textureStore(dstTex,vec2i(gid.xy),vec4f(eqSmp(eqPx(gid.xy)),1.0));}`;
 
-// 4-tap box downsample for equirectangular HDR source mip pyramid (eliminates sun-spike fireflies in FIS PMREM!).
+// Solid-angle-weighted 4-tap downsample for equirectangular HDR source mip pyramid (weights rows by sin(theta) so poles never over-brighten).
 export const HDRI_MIP_WGSL = `${HEAD_WGSL}
+const PI:f32=3.14159265359;
 @compute @workgroup_size(8,8,1)fn cs_hdri_mip(@builtin(global_invocation_id)gid:vec3u){if(gid.x>=u_hp.dstW||gid.y>=u_hp.dstH){return;}
 let inv=vec2f(1.0/f32(u_hp.dstW),1.0/f32(u_hp.dstH));let uv=(vec2f(gid.xy)+0.5)*inv;let o=inv*0.25;
-let c=0.25*(eqSmp(uv+vec2f(-o.x,-o.y))+eqSmp(uv+vec2f(o.x,-o.y))+eqSmp(uv+vec2f(-o.x,o.y))+eqSmp(uv+vec2f(o.x,o.y)));
+let w0=max(sin((uv.y-o.y)*PI),1e-5);let w1=max(sin((uv.y+o.y)*PI),1e-5);
+let r0=eqSmp(uv+vec2f(-o.x,-o.y))+eqSmp(uv+vec2f(o.x,-o.y));
+let r1=eqSmp(uv+vec2f(-o.x,o.y))+eqSmp(uv+vec2f(o.x,o.y));
+let c=(r0*w0+r1*w1)/(2.0*(w0+w1));
 textureStore(dstTex,vec2i(gid.xy),vec4f(c,1.0));}`;
 
 // Filtered Importance Sampling (FIS) GGX prefilter over mip-mapped equirectangular HDR source.
@@ -58,12 +64,35 @@ for(var i=0u;i<cnt;i++){let hv=importanceSampleGGX(hms(i,cnt),onb,rg);let lv=nor
 if(ndl>0.0){let ndh=max(dot(nv,hv),1e-4);let pdf=max(ggxD(ndh,a)*0.25,1e-5);let saSmp=1.0/(f32(cnt)*pdf);let lod=clamp(0.5*log2(max(saSmp/saTexel,1.0))+1.0,0.0,maxLod);acc+=eqSmpLod(eqUv(lv),lod)*ndl;wSum+=ndl;}}
 textureStore(dstTex,vec2i(gid.xy),vec4f(eqCl(select(vec3f(0.0),acc/max(wSum,1e-5),wSum>1e-5)),1.0));}`;
 
+// Full solid-angle-weighted diffuse irradiance integration over ~256x128 mip (2 KB tiled workgroup memory; captures compact suns accurately).
 export const HDRI_IRRADIANCE_WGSL = `${HEAD_WGSL}
-${EQ_WGSL}
-@compute @workgroup_size(8,8,1)fn cs_hdri_irradiance(@builtin(global_invocation_id)gid:vec3u){if(gid.x>=u_hp.dstW||gid.y>=u_hp.dstH){return;}
-let onb=eqOnb(eqDir(eqPx(gid.xy)));let cnt=max(u_hp.p3,1u);let maxLod=max(f32(textureNumLevels(srcTex))-1.0,0.0);let irrLod=clamp(maxLod-3.0,0.0,maxLod);var acc=vec3f(0.0);
-for(var i=0u;i<cnt;i++){let xi=hms(i,cnt);let phi=TWO_PI*xi.x;let st=sqrt(clamp(xi.y,0.0,1.0));let ct=sqrt(max(1.0-xi.y,0.0));acc+=eqSmpLod(eqUv(normalize(onb*vec3f(cos(phi)*st,sin(phi)*st,ct))),irrLod);}
-textureStore(dstTex,vec2i(gid.xy),vec4f(eqCl(acc/f32(cnt)),1.0));}`;
+${EQ_DIR_WGSL}
+var<workgroup>irrTileC:array<vec4f,64>;
+var<workgroup>irrTileD:array<vec4f,64>;
+@compute @workgroup_size(8,8,1)fn cs_hdri_irradiance(@builtin(global_invocation_id)gid:vec3u,@builtin(local_invocation_index)lid:u32){
+let inB=gid.x<u_hp.dstW&&gid.y<u_hp.dstH;
+let nv=select(vec3f(0.0,1.0,0.0),eqDir(eqPx(gid.xy)),inB);
+let sDim0=vec2f(textureDimensions(srcTex,0));
+let maxLod=max(f32(textureNumLevels(srcTex))-1.0,0.0);
+let irrLod=clamp(ceil(log2(max(max(sDim0.x/256.0,sDim0.y/128.0),1.0))),0.0,maxLod);
+let iDim=textureDimensions(srcTex,u32(irrLod));
+let iw=max(iDim.x,1u);let ih=max(iDim.y,1u);let total=iw*ih;
+let invW=1.0/f32(iw);let invH=1.0/f32(ih);let dPhi=TWO_PI*invW;
+var acc=vec3f(0.0);var wSum=0.0;
+for(var base=0u;base<total;base+=64u){
+let idx=base+lid;
+if(idx<total){
+let sx=idx%iw;let sy=idx/iw;let su=(f32(sx)+0.5)*invW;
+let th0=f32(sy)*invH*PI;let th1=f32(sy+1u)*invH*PI;let th=0.5*(th0+th1);let st=sin(th);
+let phi=(su-0.5)*TWO_PI;let dw=max(cos(th0)-cos(th1),0.0)*dPhi;
+let col=eqSmpLod(vec2f(su,(f32(sy)+0.5)*invH),irrLod);
+irrTileC[lid]=vec4f(col*dw,dw);
+irrTileD[lid]=vec4f(st*cos(phi),cos(th),st*sin(phi),0.0);
+}else{irrTileC[lid]=vec4f(0.0);irrTileD[lid]=vec4f(0.0);}
+workgroupBarrier();
+if(inB){let lim=min(64u,total-base);for(var j=0u;j<lim;j++){let ndl=max(dot(nv,irrTileD[j].xyz),0.0);let tc=irrTileC[j];acc+=tc.rgb*ndl;wSum+=tc.w*ndl;}}
+workgroupBarrier();}
+if(inB){textureStore(dstTex,vec2i(gid.xy),vec4f(eqCl(acc/max(wSum,1e-5)),1.0));}}`;
 
 // Equirectangular -> 6-face Cubemap conversion + mip downsample for Cubemap PMREM FIS source pyramid.
 export const HDRI_EQUIRECT_TO_CUBE_WGSL = `struct CubeConvParams{dstSize:u32,srcSize:u32,roughness:f32,samples:u32};
@@ -136,13 +165,16 @@ if(k==7u){return 1.092548*d.x*d.z;}
 return 0.546274*(d.x*d.x-d.y*d.y);}
 @compute @workgroup_size(64,1,1)fn cs_hdri_cube_sh(@builtin(local_invocation_index)lid:u32,@builtin(workgroup_id)wid:vec3u){
 let k=wid.x;if(k>=9u){return;}
-let grid=16u;let invG=1.0/f32(grid);
+let cDimU=max(textureDimensions(srcCube,0).x,1u);
+let maxLod=max(f32(textureNumLevels(srcCube))-1.0,0.0);
+let grid=min(cDimU,32u);let invG=1.0/f32(grid);
+let shLod=clamp(log2(max(f32(cDimU)/f32(grid),1.0)),0.0,maxLod);
 var sum=vec3f(0.0);var wSum=0.0;
 for(var idx=lid;idx<6u*grid*grid;idx+=64u){
 let face=idx/(grid*grid);let rem=idx%(grid*grid);let iy=rem/grid;let ix=rem%grid;
 let u=(f32(ix)+0.5)*invG*2.0-1.0;let v=(f32(iy)+0.5)*invG*2.0-1.0;
 let d=faceDirCube(face,u,v);let tmp=1.0+u*u+v*v;let dw=4.0/(sqrt(tmp)*tmp);
-let rad=clamp(textureSampleLevel(srcCube,cubeSamp,d,1.0).rgb,vec3f(0.0),vec3f(65000.0));
+let rad=clamp(textureSampleLevel(srcCube,cubeSamp,d,shLod).rgb,vec3f(0.0),vec3f(65000.0));
 sum+=rad*(shEvalBasis(d,k)*dw);wSum+=dw;}
 wgAcc[lid]=vec4f(sum,wSum);
 workgroupBarrier();
@@ -169,10 +201,10 @@ export function projectEquirectToL2SH(width, height, rgbaFloat32) {
   const sh = new Float32Array(27);
   let wSum = 0;
   for (let y = 0; y < h; y++) {
-    const th = ((y + 0.5) / h) * Math.PI;
+    const th0 = (y / h) * Math.PI, th1 = ((y + 1) / h) * Math.PI, th = 0.5 * (th0 + th1);
     const st = Math.sin(th);
     const ct = Math.cos(th);
-    const dw = st;
+    const dw = Math.cos(th0) - Math.cos(th1);
     for (let x = 0; x < w; x++) {
       const phi = ((x + 0.5) / w - 0.5) * TWO_PI;
       const dx = st * Math.cos(phi);
@@ -375,6 +407,292 @@ export function float32ToFloat16Array(f32) {
   return out;
 }
 
+function float16ToFloat32Array(u16) {
+  const len = u16.length, out = new Float32Array(len);
+  for (let i = 0; i < len; i++) {
+    const h = u16[i], s = (h & 0x8000) ? -1 : 1, e = (h >>> 10) & 0x1f, m = h & 0x3ff;
+    out[i] = e === 0 ? s * (m / 1024) * 6.103515625e-5 : e === 31 ? (m ? 0 : s * MAX_HDR) : s * (1 + m / 1024) * (2 ** (e - 15));
+  }
+  return out;
+}
+
+const posFinite = (v) => (v > 0 && Number.isFinite(v) ? v : 0);
+
+/**
+ * Downsample an equirectangular RGBA Float32 radiance map to at most `(maxW, maxH)`,
+ * integrating every source pixel weighted by exact spherical solid angle `(cos(th0) - cos(th1)) * dPhi`.
+ */
+export function downsampleEquirectSolidAngle(width, height, rgbaFloat32, maxW = 256, maxH = 128) {
+  const sw = Math.max(1, width | 0), sh = Math.max(1, height | 0);
+  const dw = Math.max(1, Math.min(sw, maxW | 0)), dh = Math.max(1, Math.min(sh, maxH | 0));
+  const src = rgbaFloat32 instanceof Float32Array ? rgbaFloat32 : (rgbaFloat32 instanceof Uint16Array ? float16ToFloat32Array(rgbaFloat32) : Float32Array.from(rgbaFloat32));
+  const out = new Float32Array(dw * dh * 4);
+  if (sw === dw && sh === dh) {
+    for (let i = 0, n = sw * sh; i < n; i++) {
+      const o = i * 4;
+      out[o] = posFinite(src[o]); out[o + 1] = posFinite(src[o + 1]); out[o + 2] = posFinite(src[o + 2]); out[o + 3] = 1;
+    }
+    return { width: dw, height: dh, data: out };
+  }
+  const acc = new Float64Array(dw * dh * 3);
+  const wAcc = new Float64Array(dw * dh);
+  const dx0Arr = new Int32Array(sw), dx1Arr = new Int32Array(sw);
+  const du0Arr = new Float64Array(sw), du1Arr = new Float64Array(sw);
+  for (let sx = 0; sx < sw; sx++) {
+    const u0 = sx / sw, u1 = (sx + 1) / sw;
+    const d0 = Math.min(dw - 1, Math.floor(u0 * dw));
+    const d1 = Math.min(dw - 1, Math.max(d0, Math.ceil(u1 * dw) - 1));
+    dx0Arr[sx] = d0; dx1Arr[sx] = d1;
+    if (d0 === d1) {
+      du0Arr[sx] = u1 - u0; du1Arr[sx] = 0;
+    } else {
+      const split = (d0 + 1) / dw;
+      du0Arr[sx] = Math.max(0, split - u0);
+      du1Arr[sx] = Math.max(0, u1 - split);
+    }
+  }
+  for (let sy = 0; sy < sh; sy++) {
+    const v0 = sy / sh, v1 = (sy + 1) / sh;
+    const dy0 = Math.min(dh - 1, Math.floor(v0 * dh));
+    const dy1 = Math.min(dh - 1, Math.max(dy0, Math.ceil(v1 * dh) - 1));
+    const rowOff = sy * sw;
+    for (let dy = dy0; dy <= dy1; dy++) {
+      const a = Math.max(v0, dy / dh), b = Math.min(v1, (dy + 1) / dh);
+      if (b <= a) continue;
+      const dCos = Math.cos(a * Math.PI) - Math.cos(b * Math.PI);
+      const dstRow = dy * dw;
+      for (let sx = 0; sx < sw; sx++) {
+        const so = (rowOff + sx) * 4;
+        const r = posFinite(src[so]), g = posFinite(src[so + 1]), bl = posFinite(src[so + 2]);
+        const i0 = dstRow + dx0Arr[sx], w0 = dCos * du0Arr[sx];
+        acc[i0 * 3] += r * w0; acc[i0 * 3 + 1] += g * w0; acc[i0 * 3 + 2] += bl * w0;
+        wAcc[i0] += w0;
+        if (dx1Arr[sx] !== dx0Arr[sx]) {
+          const i1 = dstRow + dx1Arr[sx], w1 = dCos * du1Arr[sx];
+          acc[i1 * 3] += r * w1; acc[i1 * 3 + 1] += g * w1; acc[i1 * 3 + 2] += bl * w1;
+          wAcc[i1] += w1;
+        }
+      }
+    }
+  }
+  for (let i = 0, n = dw * dh; i < n; i++) {
+    const w = wAcc[i], o = i * 4, a = i * 3;
+    if (w > 0) { out[o] = acc[a] / w; out[o + 1] = acc[a + 1] / w; out[o + 2] = acc[a + 2] / w; }
+    out[o + 3] = 1;
+  }
+  return { width: dw, height: dh, data: out };
+}
+
+/**
+ * Integrate diffuse irradiance `E(N) / pi = (1 / pi) * integral L(w) * max(N . w, 0) dw`
+ * over every pixel of an equirectangular RGBA Float32 image weighted by exact pixel solid angle.
+ */
+export function integrateEquirectIrradiance(width, height, rgbaFloat32, normal) {
+  const w = Math.max(1, width | 0), h = Math.max(1, height | 0);
+  const nl = Math.hypot(normal[0], normal[1], normal[2]) || 1;
+  const nx = normal[0] / nl, ny = normal[1] / nl, nz = normal[2] / nl;
+  const dPhi = TWO_PI / w;
+  let r = 0, g = 0, b = 0, wSum = 0;
+  for (let y = 0; y < h; y++) {
+    const th0 = (y / h) * Math.PI, th1 = ((y + 1) / h) * Math.PI, th = 0.5 * (th0 + th1);
+    const st = Math.sin(th), ct = Math.cos(th);
+    const dw = (Math.cos(th0) - Math.cos(th1)) * dPhi;
+    const row = y * w;
+    for (let x = 0; x < w; x++) {
+      const phi = ((x + 0.5) / w - 0.5) * TWO_PI;
+      const ndl = st * Math.cos(phi) * nx + ct * ny + st * Math.sin(phi) * nz;
+      if (ndl <= 0) continue;
+      const wt = ndl * dw, o = (row + x) * 4;
+      r += posFinite(rgbaFloat32[o]) * wt;
+      g += posFinite(rgbaFloat32[o + 1]) * wt;
+      b += posFinite(rgbaFloat32[o + 2]) * wt;
+      wSum += wt;
+    }
+  }
+  const inv = wSum > 1e-8 ? 1 / wSum : 0;
+  return [r * inv, g * inv, b * inv];
+}
+
+/**
+ * Detect a single compact sun peak above the horizon (under ~1 deg FWHM) in an equirectangular HDRI,
+ * smoothly strip it from a copy of the pixels, and return `{ sun, data }` conserving total radiant energy.
+ * Returns `{ sun: null, data }` when the sky is flat, the peak is below the horizon, wider than ~1 deg, or multiple bright peaks exist.
+ */
+export function extractSunFromEquirect(width, height, rgbaFloat32) {
+  const w = Math.max(1, width | 0), h = Math.max(1, height | 0), n = w * h;
+  const src = rgbaFloat32 instanceof Float32Array ? rgbaFloat32 : (rgbaFloat32 instanceof Uint16Array ? float16ToFloat32Array(rgbaFloat32) : Float32Array.from(rgbaFloat32));
+  const none = { sun: null, data: src };
+  if (w < 4 || h < 2 || src.length < n * 4) return none;
+
+  const DEG = Math.PI / 180;
+  const dPhi = TWO_PI / w;
+  const lum = new Float32Array(n);
+  const rowCt = new Float64Array(h), rowSt = new Float64Array(h), rowDw = new Float64Array(h);
+  const colCos = new Float64Array(w), colSin = new Float64Array(w);
+  for (let x = 0; x < w; x++) {
+    const phi = ((x + 0.5) / w - 0.5) * TWO_PI;
+    colCos[x] = Math.cos(phi); colSin[x] = Math.sin(phi);
+  }
+  let maxLum = 0, maxX = -1, maxY = -1, maxLumAny = 0, maxAnyY = 0;
+  let upperH = 0;
+  for (let y = 0; y < h; y++) {
+    const th0 = (y / h) * Math.PI, th1 = ((y + 1) / h) * Math.PI, th = 0.5 * (th0 + th1);
+    const ct = Math.cos(th), st = Math.sin(th), dw = (Math.cos(th0) - Math.cos(th1)) * dPhi;
+    rowCt[y] = ct; rowSt[y] = st; rowDw[y] = dw;
+    const above = ct > 0.01;
+    if (above) upperH = y + 1;
+    const row = y * w;
+    for (let x = 0; x < w; x++) {
+      const o = (row + x) * 4;
+      const l = 0.2126 * posFinite(src[o]) + 0.7152 * posFinite(src[o + 1]) + 0.0722 * posFinite(src[o + 2]);
+      lum[row + x] = l;
+      if (l > maxLumAny) { maxLumAny = l; maxAnyY = y; }
+      if (above && l > maxLum) { maxLum = l; maxX = x; maxY = y; }
+    }
+  }
+  if (maxX < 0 || !(maxLum > 0) || (rowCt[maxAnyY] <= 0.01 && maxLumAny > maxLum * 2)) return none;
+
+  const spikeCut = maxLum * 0.1;
+  let bgSum = 0, bgW = 0;
+  for (let y = 0; y < upperH; y++) {
+    const dw = rowDw[y], row = y * w;
+    for (let x = 0; x < w; x++) {
+      const l = lum[row + x];
+      if (l < spikeCut) { bgSum += l * dw; bgW += dw; }
+    }
+  }
+  const bgLum = bgW > 0 ? bgSum / bgW : 0;
+  if (maxLum < Math.max(bgLum * 20, 2.0)) return none;
+
+  const pxDeg = 360 / w;
+  const maxDiamDeg = Math.max(1.25, pxDeg * 1.35);
+  const halfThresh = bgLum + 0.5 * (maxLum - bgLum);
+  const p0x = rowSt[maxY] * colCos[maxX], p0y = rowCt[maxY], p0z = rowSt[maxY] * colSin[maxX];
+  const abortCos = Math.cos(Math.max(2.5, maxDiamDeg * 1.5) * DEG);
+  const visited = new Uint8Array(n);
+  const qx = [maxX], qy = [maxY];
+  const coreX = [], coreY = [];
+  visited[maxY * w + maxX] = 1;
+  let coreOmega = 0, cx = 0, cy = 0, cz = 0, cw = 0;
+  for (let head = 0; head < qx.length; head++) {
+    const x = qx[head], y = qy[head];
+    const st = rowSt[y], ct = rowCt[y], dw = rowDw[y];
+    const dx = st * colCos[x], dy = ct, dz = st * colSin[x];
+    if (dx * p0x + dy * p0y + dz * p0z < abortCos) return none;
+    const ex = Math.max(0, lum[y * w + x] - bgLum) * dw;
+    coreOmega += dw;
+    cx += dx * ex; cy += dy * ex; cz += dz * ex; cw += ex;
+    coreX.push(x); coreY.push(y);
+    for (let oy = -1; oy <= 1; oy++) {
+      const ny = y + oy;
+      if (ny < 0 || ny >= h || rowCt[ny] <= 0) continue;
+      for (let ox = -1; ox <= 1; ox++) {
+        if (!ox && !oy) continue;
+        const nx = (x + ox + w) % w, ni = ny * w + nx;
+        if (!visited[ni] && lum[ni] >= halfThresh) {
+          visited[ni] = 1;
+          qx.push(nx); qy.push(ny);
+        }
+      }
+    }
+  }
+  const cLen = Math.hypot(cx, cy, cz);
+  if (!(cLen > 1e-8) || !(cw > 0)) return none;
+  let sdx = cx / cLen, sdy = cy / cLen, sdz = cz / cLen;
+  if (sdy <= 0.01) return none;
+
+  const fwhmDiamDeg = 2 * Math.sqrt(coreOmega / Math.PI) / DEG;
+  if (fwhmDiamDeg > maxDiamDeg) return none;
+  let maxCoreAngDeg = 0;
+  for (let i = 0; i < coreX.length; i++) {
+    const x = coreX[i], y = coreY[i];
+    const dot = Math.max(-1, Math.min(1, rowSt[y] * colCos[x] * sdx + rowCt[y] * sdy + rowSt[y] * colSin[x] * sdz));
+    const ang = Math.acos(dot) / DEG;
+    if (ang > maxCoreAngDeg) maxCoreAngDeg = ang;
+  }
+  if (maxCoreAngDeg > maxDiamDeg * 0.75) return none;
+
+  const secThresh = Math.max(bgLum + 0.12 * (maxLum - bgLum), bgLum * 20, 2.0);
+  const exclCos = Math.cos(Math.max(2.5, fwhmDiamDeg * 2.0, pxDeg * 2.5) * DEG);
+  for (let y = 0; y < upperH; y++) {
+    const row = y * w, st = rowSt[y], ct = rowCt[y];
+    for (let x = 0; x < w; x++) {
+      if (lum[row + x] < secThresh) continue;
+      if (st * colCos[x] * sdx + ct * sdy + st * colSin[x] * sdz < exclCos) return none;
+    }
+  }
+
+  const coreEdgeDeg = Math.max(maxCoreAngDeg + pxDeg * 0.5, fwhmDiamDeg * 0.5);
+  const stripRadDeg = Math.min(2.2, Math.max(maxCoreAngDeg + pxDeg * 1.1, fwhmDiamDeg * 0.75 + pxDeg * 0.8, 0.85));
+  const ringInDeg = stripRadDeg + pxDeg * 0.4;
+  const ringOutDeg = ringInDeg + Math.max(2.0, pxDeg * 2.5);
+  const cosStrip = Math.cos(stripRadDeg * DEG);
+  const cosRingIn = Math.cos(ringInDeg * DEG);
+  const cosRingOut = Math.cos(ringOutDeg * DEG);
+  const sunTh = Math.acos(Math.max(-1, Math.min(1, sdy)));
+  const yMin = Math.max(0, Math.floor(((sunTh - ringOutDeg * DEG) / Math.PI) * h) - 1);
+  const yMax = Math.min(h - 1, Math.ceil(((sunTh + ringOutDeg * DEG) / Math.PI) * h) + 1);
+
+  let ringR = 0, ringG = 0, ringB = 0, ringW = 0;
+  for (let y = yMin; y <= yMax; y++) {
+    const st = rowSt[y], ct = rowCt[y], dw = rowDw[y], row = y * w;
+    for (let x = 0; x < w; x++) {
+      const dot = st * colCos[x] * sdx + ct * sdy + st * colSin[x] * sdz;
+      if (dot < cosRingOut || dot >= cosRingIn || lum[row + x] >= secThresh) continue;
+      const o = (row + x) * 4;
+      ringR += posFinite(src[o]) * dw; ringG += posFinite(src[o + 1]) * dw; ringB += posFinite(src[o + 2]) * dw;
+      ringW += dw;
+    }
+  }
+  if (ringW > 0) { ringR /= ringW; ringG /= ringW; ringB /= ringW; }
+  else { ringR = ringG = ringB = bgLum; }
+  const ringLum = 0.2126 * ringR + 0.7152 * ringG + 0.0722 * ringB;
+
+  const stripped = new Float32Array(src);
+  const featherSpan = Math.max(stripRadDeg - coreEdgeDeg, 1e-4);
+  let fluxR = 0, fluxG = 0, fluxB = 0, fx = 0, fy = 0, fz = 0, fW = 0;
+  for (let y = yMin; y <= yMax; y++) {
+    const st = rowSt[y], ct = rowCt[y], dw = rowDw[y], row = y * w;
+    for (let x = 0; x < w; x++) {
+      const dx = st * colCos[x], dy = ct, dz = st * colSin[x];
+      const dot = dx * sdx + dy * sdy + dz * sdz;
+      if (dot < cosStrip) continue;
+      const o = (row + x) * 4;
+      const r0 = posFinite(src[o]), g0 = posFinite(src[o + 1]), b0 = posFinite(src[o + 2]);
+      const l0 = lum[row + x];
+      if (l0 <= ringLum) continue;
+      const ang = Math.acos(Math.max(-1, Math.min(1, dot))) / DEG;
+      let t = 1;
+      if (ang > coreEdgeDeg) {
+        const s = Math.min(1, (ang - coreEdgeDeg) / featherSpan);
+        t = 1 - s * s * (3 - 2 * s);
+      }
+      const r1 = r0 + (ringR - r0) * t, g1 = g0 + (ringG - g0) * t, b1 = b0 + (ringB - b0) * t;
+      stripped[o] = r1; stripped[o + 1] = g1; stripped[o + 2] = b1;
+      const dr = r0 - r1, dg = g0 - g1, db = b0 - b1;
+      fluxR += dr * dw; fluxG += dg * dw; fluxB += db * dw;
+      const dl = (0.2126 * dr + 0.7152 * dg + 0.0722 * db) * dw;
+      if (dl > 0) { fx += dx * dl; fy += dy * dl; fz += dz * dl; fW += dl; }
+    }
+  }
+  const intensity = Math.max(fluxR, fluxG, fluxB);
+  if (!(intensity > 1e-5)) return none;
+  if (fW > 0) {
+    const fl = Math.hypot(fx, fy, fz);
+    if (fl > 1e-8) { sdx = fx / fl; sdy = fy / fl; sdz = fz / fl; }
+  }
+  if (sdy <= 0.01) return none;
+  return {
+    sun: {
+      dir: [sdx, sdy, sdz],
+      color: [Math.max(0, fluxR) / intensity, Math.max(0, fluxG) / intensity, Math.max(0, fluxB) / intensity],
+      intensity,
+      angularDiameterDeg: fwhmDiamDeg,
+    },
+    data: stripped,
+  };
+}
+
 const v2d = (t, b = 0, c = 1) => t.createView({ dimension: '2d', baseMipLevel: b, mipLevelCount: c });
 const mkTex = (d, w, h, m, usage) => d.createTexture({ size: [w, h, 1], mipLevelCount: m, format: 'rgba16float', usage });
 const eqSamp = (d) => d.createSampler({ addressModeU: 'repeat', addressModeV: 'clamp-to-edge', magFilter: 'linear', minFilter: 'linear', mipmapFilter: 'linear' });
@@ -485,6 +803,7 @@ const BAKE = /* @__PURE__ */ (() => ({
   cubeSize: numberFrom(16),
   computeSH: ANYTHING,
   useFIS: ANYTHING,
+  extractSun: ANYTHING,
 }))();
 
 async function resolveHdriSource(source) {
@@ -509,8 +828,16 @@ export async function createCubemapPmremEnvironment(device, source, settings = {
   const srcW = parsed.width | 0, srcH = parsed.height | 0, need = srcW * srcH * 4;
   if (parsed.data.length < need) fail('pixels');
   const trimmed = parsed.data.length === need ? parsed.data : (parsed.data.subarray ? parsed.data.subarray(0, need) : parsed.data.slice(0, need));
-  const u16 = parsed.data instanceof Uint16Array ? trimmed : float32ToFloat16Array(trimmed);
-  const shCoeffs = trimmed instanceof Float32Array ? projectEquirectToL2SH(srcW, srcH, trimmed) : null;
+  let workF32 = trimmed instanceof Float32Array ? trimmed : null;
+  let extractedSun = null;
+  if (opts.extractSun) {
+    const baseF32 = workF32 ?? (trimmed instanceof Uint16Array ? float16ToFloat32Array(trimmed) : Float32Array.from(trimmed));
+    const ext = extractSunFromEquirect(srcW, srcH, baseF32);
+    if (ext.sun) { extractedSun = ext.sun; workF32 = ext.data; }
+  }
+  const origU16 = parsed.data instanceof Uint16Array ? trimmed : float32ToFloat16Array(trimmed);
+  const u16 = extractedSun ? float32ToFloat16Array(workF32) : origU16;
+  const shCoeffs = workF32 ? projectEquirectToL2SH(srcW, srcH, workF32) : null;
 
   const cubeSize = Math.max(16, (opts.cubeSize ?? 128) | 0);
   const mipCount = Math.max(1, Math.min(opts.mipCount ?? 6, Math.floor(Math.log2(cubeSize)) + 1));
@@ -699,16 +1026,24 @@ export async function createCubemapPmremEnvironment(device, source, settings = {
   }
   pass.end();
 
-  const keepBg = Boolean(opts.keepBg) && srcW > envW;
+  const wantSeparateBg = Boolean(opts.keepBg && extractedSun);
+  const keepBg = wantSeparateBg || (Boolean(opts.keepBg) && srcW > envW);
+  let bgTex = keepBg ? srcTex : null;
+  let bgView = keepBg ? srcView : null;
+  if (wantSeparateBg) {
+    bgTex = mkTex(device, srcW, srcH, 1, 6);
+    device.queue.writeTexture({ texture: bgTex, mipLevel: 0 }, origU16, { bytesPerRow: srcW * 8, rowsPerImage: srcH }, [srcW, srcH, 1]);
+    bgView = v2d(bgTex, 0, 1);
+  }
   device.queue.submit([enc.finish()]);
   const bakeTimeMs = now() - t0;
-  device.queue.onSubmittedWorkDone?.().then(() => (keepBg ? kill(rawCubeTex, uniBuf) : kill(srcTex, rawCubeTex, uniBuf)));
+  device.queue.onSubmittedWorkDone?.().then(() => (keepBg && !wantSeparateBg ? kill(rawCubeTex, uniBuf) : kill(srcTex, rawCubeTex, uniBuf)));
 
   const envView = v2d(envTex, 0, mipCount);
   return {
     envTex, envView,
-    bgTex: keepBg ? srcTex : null,
-    bgView: keepBg ? srcView : envView,
+    bgTex,
+    bgView: bgView ?? envView,
     irrTex, irrView: v2d(irrTex),
     cubeTex: pmremCubeTex, cubeView: pmremCubeView,
     shBuffer: shBuf, shCoeffs,
@@ -716,7 +1051,8 @@ export async function createCubemapPmremEnvironment(device, source, settings = {
     width: envW, height: envH, cubeSize,
     bgWidth: keepBg ? srcW : envW, bgHeight: keepBg ? srcH : envH,
     mipCount, isActive: true, bakeTimeMs, pmremMode: 'cubemap-fis',
-    destroy() { kill(envTex, irrTex, pmremCubeTex, shBuf, rawCubeTex, uniBuf, keepBg ? srcTex : null); },
+    extractedSun,
+    destroy() { kill(envTex, irrTex, pmremCubeTex, shBuf, rawCubeTex, uniBuf, bgTex); },
   };
 }
 
@@ -731,7 +1067,15 @@ export async function createHdriEnvironment(device, source, settings = {}) {
   const srcW = parsed.width | 0, srcH = parsed.height | 0, need = srcW * srcH * 4;
   if (parsed.data.length < need) fail('pixels');
   const trimmed = parsed.data.length === need ? parsed.data : (parsed.data.subarray ? parsed.data.subarray(0, need) : parsed.data.slice(0, need));
-  const u16 = parsed.data instanceof Uint16Array ? trimmed : float32ToFloat16Array(trimmed);
+  let extractedSun = null;
+  let strippedF32 = null;
+  if (opts.extractSun) {
+    const baseF32 = trimmed instanceof Float32Array ? trimmed : (trimmed instanceof Uint16Array ? float16ToFloat32Array(trimmed) : Float32Array.from(trimmed));
+    const ext = extractSunFromEquirect(srcW, srcH, baseF32);
+    if (ext.sun) { extractedSun = ext.sun; strippedF32 = ext.data; }
+  }
+  const origU16 = parsed.data instanceof Uint16Array ? trimmed : float32ToFloat16Array(trimmed);
+  const u16 = strippedF32 ? float32ToFloat16Array(strippedF32) : origU16;
 
   const pipes = await getHdriPipelines(device);
   const sz = opts.size;
@@ -808,18 +1152,27 @@ export async function createHdriEnvironment(device, source, settings = {}) {
   }
   run(pipes.irrPipe, [[mipCount, v2d(irrTex, 0), irrW, irrH]]);
 
-  const keepBg = Boolean(opts.keepBg) && srcW > envW;
+  const wantSeparateBg = Boolean(opts.keepBg && extractedSun);
+  const keepBg = wantSeparateBg || (Boolean(opts.keepBg) && srcW > envW);
+  let bgTex = keepBg ? srcTex : null;
+  let bgView = keepBg ? srcView : null;
+  if (wantSeparateBg) {
+    bgTex = mkTex(device, srcW, srcH, 1, 6);
+    device.queue.writeTexture({ texture: bgTex, mipLevel: 0 }, origU16, { bytesPerRow: srcW * 8, rowsPerImage: srcH }, [srcW, srcH, 1]);
+    bgView = v2d(bgTex, 0, 1);
+  }
   device.queue.submit([enc.finish()]);
   const bakeTimeMs = now() - t0;
-  device.queue.onSubmittedWorkDone?.().then(() => (keepBg ? kill(uniBuf) : kill(srcTex, uniBuf)));
+  device.queue.onSubmittedWorkDone?.().then(() => (keepBg && !wantSeparateBg ? kill(uniBuf) : kill(srcTex, uniBuf)));
 
   const envView = v2d(envTex, 0, mipCount);
   return {
-    envTex, envView, bgTex: keepBg ? srcTex : null, bgView: keepBg ? srcView : envView,
+    envTex, envView, bgTex, bgView: bgView ?? envView,
     irrTex, irrView: v2d(irrTex), sampler,
     width: envW, height: envH, bgWidth: keepBg ? srcW : envW, bgHeight: keepBg ? srcH : envH,
     mipCount, isActive: true, bakeTimeMs,
-    destroy() { kill(envTex, irrTex, keepBg ? srcTex : null); },
+    extractedSun,
+    destroy() { kill(envTex, irrTex, bgTex); },
   };
 }
 

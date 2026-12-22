@@ -1,5 +1,5 @@
 // @gelatin/engine/gpu/renderer-ops — Lazy-loaded async GPU operations (picking, scatter readback, GPU benchmark, exponential-backoff TDR recovery, ocean/HDRI setup, G3 staged pass execution, G4 zero-copy GPU RTT)
-import { applyCameraRoll, clamp, computeBounds, ENV_MODES, mat4, vec3, warnOnce } from '../core/index.mjs';
+import { applyCameraRoll, applyExtractedHdriSun, clamp, computeBounds, ENV_MODES, hasExplicitSun, mat4, vec3, warnOnce } from '../core/index.mjs';
 import { R1_FEATURES, buildGpuDeviceDesc } from '../core/names.mjs';
 import { extractReversedZFrustumPlanes } from './frustum.mjs';
 import { MAX_SUN_CASCADES, shadowSphere, sunAreas, sunMatrix, sunShadowBias } from './sun-shadow.mjs';
@@ -1483,7 +1483,13 @@ export async function runLoadHdri(r, source, turn, device, hdriTraitBit) {
     const { createHdriEnvironment } = await import('./hdri.mjs');
     const made = await createHdriEnvironment(device, source, { keepBg: true, ...r._hdriOptions });
     if (r.disposed || turn !== r._hdriLoad || device !== r.device) { made?.destroy(); return null; }
-    r._hdri?.destroy(); r._hdri = made; r._taaReset = true; r._bind();
+    r._hdri?.destroy(); r._hdri = made; r._taaReset = true;
+    if (made?.extractedSun && !r._authorSetSun) {
+      r._settings.environment = applyExtractedHdriSun(r._settings.environment, made.extractedSun);
+      r._sunShadowInvalid = true; r._staticSunCount = 0;
+      r._skyBaker?.invalidate();
+    }
+    r._bind();
     if (made?.isActive && r._world && r._pipes) {
       r._world.traits |= hdriTraitBit;
       if (r._pipes.traits !== r._world.traits) { r._pipes.traits = r._world.traits; r._invalidateBundles(); }
@@ -3820,7 +3826,8 @@ export async function runInitOp(r, canvas, opts) {
 }
 
 export function runSetSceneOp(r, input, { asScene, normalizeEnvironment, loadHdrFrame, DIRECT_PIPE_RE, DIRECT_SCATTER_RE, ZPRE_MAP, MAX_UNIFORM_LIGHTS }) {
-  const scene = asScene(input), env = normalizeEnvironment(scene.environment ?? r.opts.environment);
+  const scene = asScene(input), envInput = scene.environment ?? r.opts.environment, env = normalizeEnvironment(envInput);
+  r._authorSetSun = hasExplicitSun(envInput);
   if (!r.initialized) {
     r._pendingScene = scene;
     r._applyEnvironment(env); r.setLights(scene.lights);

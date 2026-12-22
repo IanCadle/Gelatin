@@ -334,7 +334,9 @@ const scene = createScene({ preset: 'studio' });
 scene.add('chrome', geom.sphere(0.8, 48, 32), { id: 'chrome', color: '#f2f5fa', metallic: 1.0, roughness: 0.08 });
 const viewer = await mountViewer('#stage', scene, { autoFrame: true });
 // Pass a `.hdr` URL, ArrayBuffer/Uint8Array, or parsed { width, height, data }:
-await viewer.setHDRI('/env/studio_4k.hdr', { intensity: 1.2, rotation: 0.4, background: true });
+// Default reflection width is capped at 512 in 1.x (pass `size: 1024` for sharper mirrors).
+// Opt-in `extractSun: true` strips a single compact above-horizon sun from IBL/reflections and sets the scene sun if none was set:
+await viewer.setHDRI('/env/studio_4k.hdr', { intensity: 1.2, rotation: 0.4, background: true, extractSun: true });
 // Or generate a zero-network HDRI procedurally on CPU: await viewer.setHDRI(createProceduralStudioHDRI(256, 128));
 ```
 
