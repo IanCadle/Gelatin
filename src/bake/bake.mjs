@@ -23,8 +23,8 @@ const TEXTURE_SLOTS = Object.freeze([
   'occlusionTexture', 'emissiveTexture', 'clearcoatTexture',
   'clearcoatNormalTexture', 'sheenColorTexture', 'sheenRoughnessTexture',
   'transmissionTexture', 'specularTexture', 'specularColorTexture',
-  'thicknessTexture', 'iridescenceTexture', 'anisotropyTexture',
-  'lightmapTexture',
+  'thicknessTexture', 'iridescenceTexture', 'iridescenceThicknessTexture',
+  'anisotropyTexture', 'lightmapTexture',
 ]);
 
 const TEXTURE_SLOT_SET = /* @__PURE__ */ new Set(TEXTURE_SLOTS);
@@ -37,30 +37,112 @@ function nowMs() {
     : Date.now();
 }
 
-/** Recursively strip functions/symbols and copy TypedArrays to plain arrays for manifest JSON metadata. */
-function cloneJsonSafe(value, depth = 0) {
-  if (depth > 24 || value === undefined || typeof value === 'function' || typeof value === 'symbol') return undefined;
-  if (value === null || typeof value === 'boolean' || typeof value === 'string') return value;
-  if (typeof value === 'number') return Number.isFinite(value) ? value : 0;
-  if (ArrayBuffer.isView(value)) return Array.from(value);
-  if (Array.isArray(value)) {
-    const out = [];
-    for (let i = 0; i < value.length; i++) {
-      const v = cloneJsonSafe(value[i], depth + 1);
-      if (v !== undefined) out.push(v);
-    }
-    return out;
+const isBadKey = (k) => k === '__proto__' || k === 'constructor' || k === 'prototype';
+const isInst = (v, name) => typeof globalThis[name] === 'function' && v instanceof globalThis[name];
+const stripUndef = (o) => { for (const k of Object.keys(o)) if (o[k] === undefined) delete o[k]; return o; };
+const MESH_SLAB_ATTRS = /* @__PURE__ */ [
+  ['normals', 'f32'], ['uvs', 'f32'], ['uvs1', 'f32'], ['attributes', 'f32'],
+  ['colors', 'f32'], ['tangents', 'f32'], ['sizes', 'f32'], ['weights', 'f32'],
+  ['skinOffsets', 'u32'], ['skinJointIds', 'u32'], ['skinJointWeights', 'f32'],
+  ['morphOffsets', 'u32'], ['morphTargetIds', 'u32'], ['morphPosDeltas', 'f32'],
+  ['morphNormDeltas', 'f32'], ['bakedLight', 'f32'],
+];
+
+function hasSerializableTexData(v) {
+  if (!v || typeof v !== 'object') return false;
+  return Boolean(
+    v.rgba?.length || v.bytes?.byteLength || v.ktx2Bytes?.byteLength || v.ktx2?.bytes?.byteLength ||
+    v.floatData?.length || v.float32?.length || v.float16?.length || v.rawFloat16?.length ||
+    v.mipLevels?.length || v.compressedData?.byteLength ||
+    (ArrayBuffer.isView(v.data) && v.data.length > 0 && v.width > 0 && v.height > 0) ||
+    typeof v.uri === 'string' || typeof v.url === 'string',
+  );
+}
+
+function describeLiveTexture(v, depth = 0) {
+  if (!v || typeof v !== 'object' || depth > 4) return null;
+  if (isInst(v, 'HTMLVideoElement') || (typeof v.readyState === 'number' && typeof v.videoWidth === 'number') || v.tagName === 'VIDEO') return 'HTMLVideoElement';
+  if (isInst(v, 'VideoFrame') || (typeof v.codedWidth === 'number' && typeof v.timestamp === 'number' && typeof v.close === 'function')) return 'VideoFrame';
+  if (isInst(v, 'HTMLCanvasElement') || isInst(v, 'OffscreenCanvas') || (typeof v.getContext === 'function' && typeof v.width === 'number') || v.tagName === 'CANVAS') return 'Canvas';
+  if (isInst(v, 'ImageBitmap') || (typeof v.close === 'function' && typeof v.width === 'number' && typeof v.height === 'number' && !v.rgba && !v.bytes)) return 'ImageBitmap';
+  if (isInst(v, 'HTMLImageElement') || v.tagName === 'IMG') return 'HTMLImageElement';
+  if (isInst(v, 'GPUTexture') || isInst(v, 'GPUTextureView') || isInst(v, 'GPUExternalTexture') || v.__isExternalTexture || typeof v.createView === 'function' || v.gpuTexture || v.externalTexture) return 'GPU/live texture';
+  if (isInst(v, 'Blob')) return 'Blob';
+  for (const k of ['source', 'bitmap', 'texture']) {
+    if (v[k] && v[k] !== v) { const d = describeLiveTexture(v[k], depth + 1); if (d) return d; }
   }
-  if (typeof value === 'object') {
-    const out = {};
-    const keys = Object.keys(value);
-    for (let i = 0; i < keys.length; i++) {
-      const k = keys[i];
-      if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
-      const v = cloneJsonSafe(value[k], depth + 1);
-      if (v !== undefined) out[k] = v;
+  return v.video != null ? 'live video' : null;
+}
+
+function dropWarn(emitWarn, path, detail) {
+  emitWarn?.(`g4pack bake: ${path || 'value'} ${detail} and cannot be serialized into .g4pack; dropped.`);
+}
+
+/** Recursively clone JSON-safe values, emitting explicit warnings for unserializable items (functions, symbols, BigInt, circular refs, live/non-plain handles). */
+function cloneJsonSafe(value, path = '', emitWarn = null, depth = 0, seen = null) {
+  if (value === undefined) return undefined;
+  const t = typeof value;
+  if (t === 'function' || t === 'symbol' || t === 'bigint') {
+    dropWarn(emitWarn, path, `is a ${t === 'bigint' ? 'BigInt' : t}`);
+    return undefined;
+  }
+  if (value === null || t === 'boolean' || t === 'string') return value;
+  if (t === 'number') return Number.isFinite(value) ? value : 0;
+  if (depth > 24) {
+    emitWarn?.(`g4pack bake: ${path || 'value'} exceeds maximum nesting depth (24) and was truncated.`);
+    return undefined;
+  }
+  if (ArrayBuffer.isView(value)) {
+    if (value instanceof DataView || isInst(value, 'BigInt64Array') || isInst(value, 'BigUint64Array')) {
+      dropWarn(emitWarn, path, `is a ${value.constructor?.name ?? 'binary view'}`);
+      return undefined;
     }
-    return out;
+    return Array.from(value, (n) => (Number.isFinite(n) ? n : 0));
+  }
+  if (value instanceof ArrayBuffer || isInst(value, 'SharedArrayBuffer')) {
+    dropWarn(emitWarn, path, `is an ${value.constructor?.name ?? 'ArrayBuffer'}`);
+    return undefined;
+  }
+  if (t === 'object') {
+    const liveTex = describeLiveTexture(value);
+    if (liveTex && !hasSerializableTexData(value)) {
+      dropWarn(emitWarn, path, `is a live ${liveTex} handle`);
+      return undefined;
+    }
+    if (!Array.isArray(value)) {
+      const proto = Object.getPrototypeOf(value);
+      if (proto !== Object.prototype && proto !== null) {
+        dropWarn(emitWarn, path, `is a non-serializable ${proto?.constructor?.name || 'object'} handle`);
+        return undefined;
+      }
+    }
+    const active = seen ?? new Set();
+    if (active.has(value)) {
+      dropWarn(emitWarn, path, 'contains a circular reference');
+      return undefined;
+    }
+    active.add(value);
+    try {
+      if (Array.isArray(value)) {
+        const out = [];
+        for (let i = 0; i < value.length; i++) {
+          const v = cloneJsonSafe(value[i], path ? `${path}[${i}]` : `[${i}]`, emitWarn, depth + 1, active);
+          if (v !== undefined) out.push(v);
+        }
+        return out;
+      }
+      const out = {};
+      const keys = Object.keys(value);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        if (isBadKey(k)) continue;
+        const v = cloneJsonSafe(value[k], path ? `${path}.${k}` : k, emitWarn, depth + 1, active);
+        if (v !== undefined) out[k] = v;
+      }
+      return out;
+    } finally {
+      active.delete(value);
+    }
   }
   return undefined;
 }
@@ -68,14 +150,32 @@ function cloneJsonSafe(value, depth = 0) {
 function isTextureObject(v) {
   if (!v || typeof v !== 'object' || Array.isArray(v) || ArrayBuffer.isView(v)) return false;
   return Boolean(
-    v.rgba || v.bytes || v.ktx2 || v.ktx2Bytes || v.floatData || v.float32 || v.float16 ||
-    v.rawFloat16 || v.mipLevels || v.compressedData || typeof v.uri === 'string' ||
+    hasSerializableTexData(v) || describeLiveTexture(v) ||
     (typeof v.width === 'number' && typeof v.height === 'number'),
   );
 }
 
-function serializeTexture(tex, texSlab, texCache, texManifest) {
-  if (!isTextureObject(tex)) return cloneJsonSafe(tex);
+function serializeTexture(tex, texSlab, texCache, texManifest, emitWarn = null, path = 'texture') {
+  if (tex == null || typeof tex === 'string' || typeof tex === 'number') return tex;
+  if (typeof URL !== 'undefined' && tex instanceof URL) return String(tex);
+  if (tex instanceof Uint8Array || tex instanceof ArrayBuffer) {
+    const existing = texCache.get(tex);
+    if (existing !== undefined) return { $texIndex: existing };
+    const idx = texManifest.length;
+    texCache.set(tex, idx);
+    texManifest.push({ name: null, width: null, height: null, bytes: texSlab.appendBytes(tex) });
+    return { $texIndex: idx };
+  }
+  const liveKind = describeLiveTexture(tex);
+  if (liveKind && !hasSerializableTexData(tex)) {
+    dropWarn(emitWarn, path, `is a live ${liveKind} texture without serializable CPU pixels or URI`);
+    return undefined;
+  }
+  if (!isTextureObject(tex)) return cloneJsonSafe(tex, path, emitWarn);
+  if (!hasSerializableTexData(tex)) {
+    dropWarn(emitWarn, path, 'has no serializable pixel bytes or URI');
+    return undefined;
+  }
   const existing = texCache.get(tex);
   if (existing !== undefined) return { $texIndex: existing };
 
@@ -92,6 +192,7 @@ function serializeTexture(tex, texSlab, texCache, texManifest) {
     hdr: tex.hdr ? true : undefined,
     mimeType: tex.mimeType ?? undefined,
     uri: typeof tex.uri === 'string' ? tex.uri : undefined,
+    url: typeof tex.url === 'string' ? tex.url : undefined,
     wrapS: tex.wrapS ?? undefined,
     wrapT: tex.wrapT ?? undefined,
     magFilter: tex.magFilter ?? undefined,
@@ -107,6 +208,9 @@ function serializeTexture(tex, texSlab, texCache, texManifest) {
 
   if (tex.rgba && tex.rgba.length) {
     rec.rgba = texSlab.appendTyped(tex.rgba, 'u8');
+  } else if (!tex.floatData && !tex.float32 && ArrayBuffer.isView(tex.data) && tex.data.length && tex.width > 0 && tex.height > 0) {
+    if (tex.data instanceof Float32Array) rec.floatData = texSlab.appendTyped(tex.data, 'f32');
+    else rec.rgba = texSlab.appendTyped(tex.data, 'u8');
   }
   const f32 = tex.floatData ?? tex.float32;
   if (f32 && f32.length) {
@@ -146,32 +250,26 @@ function serializeTexture(tex, texSlab, texCache, texManifest) {
   }
 
   // Strip undefined keys for compact JSON
-  for (const k of Object.keys(rec)) if (rec[k] === undefined) delete rec[k];
-  texManifest.push(rec);
+  texManifest.push(stripUndef(rec));
   return { $texIndex: idx };
 }
 
-function serializeMaterial(mat, texSlab, texCache, texManifest, warnings, matIndex) {
+function serializeMaterial(mat, texSlab, texCache, texManifest, emitWarn, matIndex) {
   if (!mat || typeof mat !== 'object') return {};
+  const label = mat.id ?? matIndex;
   const out = {};
-  const keys = Object.keys(mat);
-  for (let i = 0; i < keys.length; i++) {
-    const k = keys[i];
-    if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
-    if (MATERIAL_SKIP_KEYS.has(k)) continue;
+  for (const k of Object.keys(mat)) {
+    if (isBadKey(k) || MATERIAL_SKIP_KEYS.has(k)) continue;
     const v = mat[k];
-    if (v === undefined || typeof v === 'function') continue;
-    if (TEXTURE_SLOT_SET.has(k) && isTextureObject(v)) {
-      out[k] = serializeTexture(v, texSlab, texCache, texManifest);
-    } else {
-      const safe = cloneJsonSafe(v);
-      if (safe !== undefined) out[k] = safe;
-    }
+    if (v === undefined) continue;
+    const p = `materials["${label}"].${k}`;
+    const safe = TEXTURE_SLOT_SET.has(k)
+      ? serializeTexture(v, texSlab, texCache, texManifest, emitWarn, p)
+      : cloneJsonSafe(v, p, emitWarn);
+    if (safe !== undefined) out[k] = safe;
   }
   if (mat.fieldGraph) {
-    const msg = `g4pack bake: material "${mat.id ?? matIndex}" has a procedural fieldGraph which is stripped during .g4pack serialization (only bakedFieldMeta is preserved); bake textures or re-attach defineMaterial() after loadSceneSnapshot().`;
-    warnings.push(msg);
-    warnOnce(msg);
+    emitWarn(`g4pack bake: material "${label}" has a procedural fieldGraph which is stripped during .g4pack serialization (only bakedFieldMeta is preserved); bake textures or re-attach defineMaterial() after loadSceneSnapshot().`);
     out.bakedFieldMeta = {
       name: mat.fieldGraph.name ?? mat.id ?? null,
       hasAnalyticalHeightGrad: Boolean(mat.fieldGraph.hasAnalyticalHeightGrad),
@@ -181,34 +279,103 @@ function serializeMaterial(mat, texSlab, texCache, texManifest, warnings, matInd
   return out;
 }
 
-function serializeEnvironment(env, texSlab, texCache, texManifest) {
+function serializeGroups(groups, ensureMaterialIndex, emitWarn, basePath) {
+  if (!Array.isArray(groups) || groups.length === 0) return undefined;
+  const out = [];
+  for (let i = 0; i < groups.length; i++) {
+    const g = groups[i];
+    if (!g || typeof g !== 'object') continue;
+    const gPath = `${basePath}[${i}]`;
+    const rec = {};
+    if (g.firstIndex !== undefined) rec.firstIndex = g.firstIndex | 0;
+    if (g.start !== undefined) rec.start = g.start | 0;
+    rec.count = (g.count ?? 0) | 0;
+    if (g.materialIndex !== undefined) rec.materialIndex = g.materialIndex | 0;
+    if (g.material !== undefined && g.material !== null) {
+      if (typeof g.material === 'object' && !Array.isArray(g.material)) {
+        rec.$matIndex = ensureMaterialIndex(g.material);
+      } else if (typeof g.material === 'string' || typeof g.material === 'number') {
+        rec.material = g.material;
+      } else {
+        cloneJsonSafe(g.material, `${gPath}.material`, emitWarn);
+      }
+    }
+    if (g.id !== undefined) rec.id = String(g.id);
+    if (g.name !== undefined) rec.name = String(g.name);
+    if (g.pickId !== undefined) rec.pickId = g.pickId >>> 0;
+    if (g.layer !== undefined) rec.layer = String(g.layer);
+    if (g.userData !== undefined) {
+      const ud = cloneJsonSafe(g.userData, `${gPath}.userData`, emitWarn);
+      if (ud !== undefined) rec.userData = ud;
+    }
+    out.push(rec);
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function serializeLights(rawLights, texSlab, texCache, texManifest, emitWarn) {
+  if (!Array.isArray(rawLights) || rawLights.length === 0) return [];
+  const out = [];
+  for (let i = 0; i < rawLights.length; i++) {
+    const l = rawLights[i];
+    if (!l || typeof l !== 'object') continue;
+    const rec = {};
+    for (const k of Object.keys(l)) {
+      if (isBadKey(k)) continue;
+      const v = l[k];
+      if (v === undefined) continue;
+      const p = `lights[${i}].${k}`;
+      if (k === 'cookie') {
+        if (Array.isArray(v)) {
+          const faces = v.map((face, fi) => serializeTexture(face, texSlab, texCache, texManifest, emitWarn, `${p}[${fi}]`));
+          if (faces.every((f) => f !== undefined)) rec.cookie = faces;
+        } else {
+          const c = serializeTexture(v, texSlab, texCache, texManifest, emitWarn, p);
+          if (c !== undefined) rec.cookie = c;
+        }
+      } else {
+        const safe = cloneJsonSafe(v, p, emitWarn);
+        if (safe !== undefined) rec[k] = safe;
+      }
+    }
+    out.push(rec);
+  }
+  return out;
+}
+
+function serializeStyle(style, texSlab, texCache, texManifest, emitWarn) {
+  if (style === undefined || style === null || typeof style === 'string') return style;
+  if (typeof style !== 'object' || Array.isArray(style)) return cloneJsonSafe(style, 'style', emitWarn);
+  const out = {};
+  for (const k of Object.keys(style)) {
+    if (isBadKey(k) || style[k] === undefined) continue;
+    const v = style[k], p = `style.${k}`;
+    const safe = (k === 'faceShadowMap' || isTextureObject(v))
+      ? serializeTexture(v, texSlab, texCache, texManifest, emitWarn, p)
+      : cloneJsonSafe(v, p, emitWarn);
+    if (safe !== undefined) out[k] = safe;
+  }
+  return out;
+}
+
+function serializeEnvironment(env, texSlab, texCache, texManifest, emitWarn) {
   if (env == null || typeof env === 'string') return env ?? 'studio';
   if (typeof env !== 'object') return 'studio';
   const out = {};
   for (const k of Object.keys(env)) {
-    if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
-    const v = env[k];
-    if (v === undefined || typeof v === 'function') continue;
+    if (isBadKey(k) || env[k] === undefined) continue;
+    const v = env[k], p = `environment.${k}`;
     if (k === 'hdri' && v && typeof v === 'object' && (v.data || v.rgba || v.bytes || v.floatData)) {
-      const hdriRec = {
-        width: v.width,
-        height: v.height,
-        name: v.name ?? null,
-      };
-      if (v.data && ArrayBuffer.isView(v.data)) {
-        hdriRec.data = texSlab.appendTyped(v.data);
-      } else if (v.floatData && ArrayBuffer.isView(v.floatData)) {
-        hdriRec.floatData = texSlab.appendTyped(v.floatData, 'f32');
-      } else if (v.rgba && ArrayBuffer.isView(v.rgba)) {
-        hdriRec.rgba = texSlab.appendTyped(v.rgba, 'u8');
-      } else if (v.bytes && ArrayBuffer.isView(v.bytes)) {
-        hdriRec.bytes = texSlab.appendBytes(v.bytes);
-      }
+      const hdriRec = { width: v.width, height: v.height, name: v.name ?? null };
+      if (v.data && ArrayBuffer.isView(v.data)) hdriRec.data = texSlab.appendTyped(v.data);
+      else if (v.floatData && ArrayBuffer.isView(v.floatData)) hdriRec.floatData = texSlab.appendTyped(v.floatData, 'f32');
+      else if (v.rgba && ArrayBuffer.isView(v.rgba)) hdriRec.rgba = texSlab.appendTyped(v.rgba, 'u8');
+      else if (v.bytes && ArrayBuffer.isView(v.bytes)) hdriRec.bytes = texSlab.appendBytes(v.bytes);
       out.hdri = { $hdriInline: hdriRec };
-    } else if (isTextureObject(v)) {
-      out[k] = serializeTexture(v, texSlab, texCache, texManifest);
     } else {
-      const safe = cloneJsonSafe(v);
+      const safe = (k === 'sunCookie' || isTextureObject(v))
+        ? serializeTexture(v, texSlab, texCache, texManifest, emitWarn, p)
+        : cloneJsonSafe(v, p, emitWarn);
       if (safe !== undefined) out[k] = safe;
     }
   }
@@ -371,6 +538,12 @@ export async function bakeSceneSnapshot(sceneOrIr, opts = {}) {
   const texCache = new Map();
   const texManifest = [];
   const warnings = [];
+  const onWarning = typeof opts.onWarning === 'function' ? opts.onWarning : null;
+  const emitWarn = (msg) => {
+    warnings.push(msg);
+    warnOnce(msg);
+    if (onWarning) onWarning(msg);
+  };
 
   // 1. Materials & Textures
   const rawMaterials = Array.isArray(scene.materials) ? scene.materials : [];
@@ -378,20 +551,32 @@ export async function bakeSceneSnapshot(sceneOrIr, opts = {}) {
   const materialsManifest = [];
   for (let i = 0; i < rawMaterials.length; i++) {
     matRefToIndex.set(rawMaterials[i], i);
-    materialsManifest.push(serializeMaterial(rawMaterials[i], texSlab, texCache, texManifest, warnings, i));
+    materialsManifest.push(serializeMaterial(rawMaterials[i], texSlab, texCache, texManifest, emitWarn, i));
   }
   const ensureMaterialIndex = (mat, fallbackIdx) => {
     if (typeof fallbackIdx === 'number' && fallbackIdx >= 0 && fallbackIdx < materialsManifest.length) {
       if (!mat || rawMaterials[fallbackIdx] === mat) return fallbackIdx;
     }
+    if (typeof mat === 'number' && Number.isInteger(mat) && mat >= 0 && mat < materialsManifest.length) return mat;
+    if (typeof mat === 'string') {
+      const byId = rawMaterials.findIndex((m) => m && (m.id === mat || m.name === mat));
+      if (byId >= 0) return byId;
+    }
     if (mat && matRefToIndex.has(mat)) return matRefToIndex.get(mat);
-    if (mat && typeof mat === 'object') {
+    if (mat && typeof mat === 'object' && !Array.isArray(mat)) {
       const idx = materialsManifest.length;
       matRefToIndex.set(mat, idx);
-      materialsManifest.push(serializeMaterial(mat, texSlab, texCache, texManifest, warnings, idx));
+      materialsManifest.push(serializeMaterial(mat, texSlab, texCache, texManifest, emitWarn, idx));
       return idx;
     }
     return 0;
+  };
+  const resolveMaterialBinding = (mat, fallbackIdx) => {
+    if (Array.isArray(mat)) {
+      const indices = mat.map((m, mi) => ensureMaterialIndex(m, mi === 0 ? fallbackIdx : undefined));
+      return { materialIndex: indices[0] ?? 0, materialIndices: indices.length > 0 ? indices : undefined };
+    }
+    return { materialIndex: ensureMaterialIndex(mat, fallbackIdx), materialIndices: undefined };
   };
 
   // 2. Deduplicate meshes across objects & scatterLayers
@@ -426,8 +611,7 @@ export async function bakeSceneSnapshot(sceneOrIr, opts = {}) {
     const msg = buildMeshlets
       ? 'g4pack bake: includeGeometry is false — vertex/index slabs are omitted so hydrated snap.scene objects cannot be drawn directly with mountViewer(); attach snap.clodAssets via attachMeshletRuntime() instead.'
       : 'g4pack bake: includeGeometry is false and meshlets are not built — hydrated snap.scene objects will have no renderable vertex buffers.';
-    warnings.push(msg);
-    warnOnce(msg);
+    emitWarn(msg);
   }
 
   // 3. Serialize unique meshes (+ optional CLOD DAGs + optional CWBVH BLAS)
@@ -457,23 +641,21 @@ export async function bakeSceneSnapshot(sceneOrIr, opts = {}) {
       topology: mesh.topology ?? 'triangle-list',
       flatShaded: mesh.flatShaded ? true : undefined,
       hasNormals: mesh.hasNormals !== undefined ? Boolean(mesh.hasNormals) : Boolean(mesh.normals),
-      gearMeta: mesh.gearMeta ? cloneJsonSafe(mesh.gearMeta) : undefined,
+      depthPrepass: mesh.depthPrepass === false ? false : undefined,
+      gearMeta: mesh.gearMeta ? cloneJsonSafe(mesh.gearMeta, `meshes[${mi}].gearMeta`, emitWarn) : undefined,
+      sourceTag: mesh.sourceTag ? cloneJsonSafe(mesh.sourceTag, `meshes[${mi}].sourceTag`, emitWarn) : undefined,
+      morphTargetNames: Array.isArray(mesh.morphTargetNames) ? cloneJsonSafe(mesh.morphTargetNames, `meshes[${mi}].morphTargetNames`, emitWarn) : undefined,
+      morphWeights: mesh.morphWeights?.length ? Array.from(mesh.morphWeights) : undefined,
+      groups: serializeGroups(mesh.groups, ensureMaterialIndex, emitWarn, `meshes[${mi}].groups`),
+      userData: mesh.userData !== undefined ? cloneJsonSafe(mesh.userData, `meshes[${mi}].userData`, emitWarn) : undefined,
     };
 
     if (includeGeometry) {
       meshRec.positions = geomSlab.appendTyped(positions, 'f32');
-      if (mesh.normals?.length) meshRec.normals = geomSlab.appendTyped(mesh.normals, 'f32');
-      if (mesh.uvs?.length) meshRec.uvs = geomSlab.appendTyped(mesh.uvs, 'f32');
-      if (mesh.uvs1?.length) meshRec.uvs1 = geomSlab.appendTyped(mesh.uvs1, 'f32');
-      if (mesh.attributes?.length) meshRec.attributes = geomSlab.appendTyped(mesh.attributes, 'f32');
-      if (mesh.colors?.length) meshRec.colors = geomSlab.appendTyped(mesh.colors, 'f32');
-      if (mesh.tangents?.length) meshRec.tangents = geomSlab.appendTyped(mesh.tangents, 'f32');
-      if (mesh.joints?.length) {
-        const jDtype = typedArrayDtype(mesh.joints) ?? 'u16';
-        meshRec.joints = geomSlab.appendTyped(mesh.joints, jDtype);
+      for (const [k, dt] of MESH_SLAB_ATTRS) {
+        if (mesh[k]?.length) meshRec[k] = geomSlab.appendTyped(mesh[k], dt);
       }
-      if (mesh.weights?.length) meshRec.weights = geomSlab.appendTyped(mesh.weights, 'f32');
-      if (mesh.bakedLight?.length) meshRec.bakedLight = geomSlab.appendTyped(mesh.bakedLight, 'f32');
+      if (mesh.joints?.length) meshRec.joints = geomSlab.appendTyped(mesh.joints, typedArrayDtype(mesh.joints) ?? 'u16');
       if (indices?.length) {
         const iDtype = indices instanceof Uint16Array ? 'u16' : 'u32';
         meshRec.indices = geomSlab.appendTyped(indices, iDtype);
@@ -488,8 +670,7 @@ export async function bakeSceneSnapshot(sceneOrIr, opts = {}) {
         });
       }
     }
-    for (const k of Object.keys(meshRec)) if (meshRec[k] === undefined) delete meshRec[k];
-    meshesManifest.push(meshRec);
+    meshesManifest.push(stripUndef(meshRec));
 
     const isTriMesh = (!mesh.topology || mesh.topology === 'triangle-list') && vertexCount >= 3;
     let triIndicesU32 = null;
@@ -559,14 +740,19 @@ export async function bakeSceneSnapshot(sceneOrIr, opts = {}) {
         if (Math.abs(recon[k] - tf.matrix[k]) > 1e-4 * mScale) { skewed = true; break; }
       }
     }
-    const matIdx = ensureMaterialIndex(obj.material, obj.materialIndex);
+    const objId = obj.id ?? `obj_${i}`;
+    const { materialIndex: matIdx, materialIndices } = resolveMaterialBinding(obj.material, obj.materialIndex);
     const objRec = {
-      id: obj.id ?? `obj_${i}`,
-      name: obj.name ?? obj.id ?? `obj_${i}`,
+      id: objId,
+      name: obj.name ?? objId,
       pickId: obj.pickId ?? (i + 1),
       meshIndex: objectMeshIndices[i],
       materialIndex: matIdx,
+      materialIndices,
+      groups: serializeGroups(obj.groups, ensureMaterialIndex, emitWarn, `objects["${objId}"].groups`),
       layer: obj.layer ?? 'opaque',
+      layerMask: obj.layerMask != null ? (obj.layerMask >>> 0) : undefined,
+      renderOrder: obj.renderOrder != null && Number.isFinite(obj.renderOrder) ? obj.renderOrder : undefined,
       castShadow: obj.castShadow !== false,
       receiveShadow: obj.receiveShadow !== false,
       visible: obj.visible !== false,
@@ -575,8 +761,13 @@ export async function bakeSceneSnapshot(sceneOrIr, opts = {}) {
       scale: tf.scale,
       quat: tf.quat ?? undefined,
       skewed: skewed || undefined,
-      sourceTag: obj.sourceTag ? cloneJsonSafe(obj.sourceTag) : undefined,
+      sourceTag: obj.sourceTag ? cloneJsonSafe(obj.sourceTag, `objects["${objId}"].sourceTag`, emitWarn) : undefined,
+      userData: obj.userData !== undefined ? cloneJsonSafe(obj.userData, `objects["${objId}"].userData`, emitWarn) : undefined,
+      sharedPickId: obj.sharedPickId ? true : undefined,
       skinIndex: typeof obj.skinIndex === 'number' ? obj.skinIndex : undefined,
+      nodeIndex: typeof obj.nodeIndex === 'number' ? obj.nodeIndex : undefined,
+      sourceMeshIndex: typeof obj.meshIndex === 'number' ? obj.meshIndex : undefined,
+      primitiveIndex: typeof obj.primitiveIndex === 'number' ? obj.primitiveIndex : undefined,
       isGround: obj.isGround ? true : undefined,
       floatingAllowed: obj.floatingAllowed ? true : undefined,
       collidable: obj.collidable === false ? false : undefined,
@@ -584,8 +775,7 @@ export async function bakeSceneSnapshot(sceneOrIr, opts = {}) {
       ignorePinClearance: obj.ignorePinClearance ? true : undefined,
       morphWeights: obj.morphWeights?.length ? Array.from(obj.morphWeights) : undefined,
     };
-    for (const k of Object.keys(objRec)) if (objRec[k] === undefined) delete objRec[k];
-    objectsManifest.push(objRec);
+    objectsManifest.push(stripUndef(objRec));
   }
   const objectMatricesSlice = objects.length > 0 ? geomSlab.appendTyped(solvedMatrices, 'f32') : null;
 
@@ -593,28 +783,53 @@ export async function bakeSceneSnapshot(sceneOrIr, opts = {}) {
   const scatterManifest = [];
   for (let i = 0; i < scatterLayers.length; i++) {
     const sl = scatterLayers[i];
-    if (!sl || !sl.records) continue;
-    const matIdx = ensureMaterialIndex(sl.material, sl.materialIndex);
+    if (!sl) continue;
+    const slId = sl.id ?? `scatter_${i}`;
+    if (!sl.records) {
+      if ((sl.count ?? 0) > 0) emitWarn(`g4pack bake: scatterLayers["${slId}"] has count=${sl.count} without records and cannot be serialized; skipped.`);
+      continue;
+    }
+    if (!(sl.records instanceof ArrayBuffer || ArrayBuffer.isView(sl.records))) {
+      emitWarn(`g4pack bake: scatterLayers["${slId}"].records must be packed bytes from packCompactScatter(); skipped.`);
+      continue;
+    }
+    const { materialIndex: matIdx, materialIndices } = resolveMaterialBinding(sl.material, sl.materialIndex);
     const recSlice = scatterSlab.appendBytes(sl.records);
-    scatterManifest.push({
-      id: sl.id ?? `scatter_${i}`,
-      name: sl.name ?? sl.id ?? `scatter_${i}`,
+    let instanceTransforms;
+    if (sl.instanceTransforms && typeof sl.instanceTransforms === 'object') {
+      const it = {};
+      for (const k of ['translations', 'rotations', 'scales']) {
+        if (sl.instanceTransforms[k]?.length) it[k] = scatterSlab.appendTyped(sl.instanceTransforms[k], 'f32');
+      }
+      if (Object.keys(it).length > 0) instanceTransforms = it;
+    }
+    scatterManifest.push(stripUndef({
+      id: slId,
+      name: sl.name ?? slId,
       pickId: sl.pickId ?? undefined,
       meshIndex: scatterMeshIndices[i],
       materialIndex: matIdx,
+      materialIndices,
+      groups: serializeGroups(sl.groups, ensureMaterialIndex, emitWarn, `scatterLayers["${slId}"].groups`),
       layer: sl.layer ?? 'opaque',
       count: sl.count ?? 0,
       boundsRadius: sl.boundsRadius ?? 1,
       maxDistance: sl.maxDistance ?? 0,
-      ...(sl.minDistance > 0 ? { minDistance: sl.minDistance } : {}),
-      ...(sl.leafLighting ? { leafLighting: true } : {}),
-      ...(sl.rangeFromOrigin ? { rangeFromOrigin: true } : {}),
-      ...(sl.layerMask != null ? { layerMask: sl.layerMask } : {}),
-      ...(sl.shadowLayerMask != null ? { shadowLayerMask: sl.shadowLayerMask } : {}),
+      minDistance: sl.minDistance > 0 ? sl.minDistance : undefined,
+      leafLighting: sl.leafLighting ? true : undefined,
+      rangeFromOrigin: sl.rangeFromOrigin ? true : undefined,
+      origin: sl.origin != null ? cloneJsonSafe(sl.origin, `scatterLayers["${slId}"].origin`, emitWarn) : undefined,
+      layerMask: sl.layerMask != null ? (sl.layerMask >>> 0) : undefined,
+      shadowLayerMask: sl.shadowLayerMask != null ? (sl.shadowLayerMask >>> 0) : undefined,
+      renderOrder: sl.renderOrder != null && Number.isFinite(sl.renderOrder) ? sl.renderOrder : undefined,
+      nodeIndex: typeof sl.nodeIndex === 'number' ? sl.nodeIndex : undefined,
+      floatingAllowed: sl.floatingAllowed ? true : undefined,
+      userData: sl.userData !== undefined ? cloneJsonSafe(sl.userData, `scatterLayers["${slId}"].userData`, emitWarn) : undefined,
+      instanceTransforms,
       castShadow: sl.castShadow !== false,
       visible: sl.visible !== false,
       records: recSlice,
-    });
+    }));
   }
 
   // 6. Baked DDGI Probes
@@ -647,32 +862,33 @@ export async function bakeSceneSnapshot(sceneOrIr, opts = {}) {
     if (!d || typeof d !== 'object') continue;
     const out = {};
     for (const k of Object.keys(d)) {
-      if (k === 'matrix' || k === 'invMatrix' || k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
-      const v = d[k];
-      if (v === undefined || typeof v === 'function') continue;
-      if (TEXTURE_SLOT_SET.has(k) && isTextureObject(v)) out[k] = serializeTexture(v, texSlab, texCache, texManifest);
-      else {
-        const safe = cloneJsonSafe(v);
-        if (safe !== undefined) out[k] = safe;
-      }
+      if (k === 'matrix' || k === 'invMatrix' || isBadKey(k) || d[k] === undefined) continue;
+      const v = d[k], p = `decals[${i}].${k}`;
+      const safe = TEXTURE_SLOT_SET.has(k)
+        ? serializeTexture(v, texSlab, texCache, texManifest, emitWarn, p)
+        : cloneJsonSafe(v, p, emitWarn);
+      if (safe !== undefined) out[k] = safe;
     }
     decalsManifest.push(out);
   }
 
   // 9. Assemble manifest + binary sections
-  const environment = serializeEnvironment(scene.environment, texSlab, texCache, texManifest);
+  const environment = serializeEnvironment(scene.environment, texSlab, texCache, texManifest, emitWarn);
+  const styleManifest = serializeStyle(scene.style, texSlab, texCache, texManifest, emitWarn);
+  const sceneUserData = scene.userData !== undefined ? cloneJsonSafe(scene.userData, 'scene.userData', emitWarn) : undefined;
   const manifest = {
     format: 'gelatin.g4pack.v1',
     version: G4PACK_VERSION,
     sourceKind,
     includeGeometry,
     environment,
-    camera: scene.camera ? cloneJsonSafe(scene.camera) : null,
-    style: scene.style !== undefined ? cloneJsonSafe(scene.style) : undefined,
-    giVolumes: Array.isArray(scene.giVolumes) && scene.giVolumes.length ? cloneJsonSafe(scene.giVolumes) : [],
+    camera: scene.camera ? cloneJsonSafe(scene.camera, 'camera', emitWarn) : null,
+    style: styleManifest,
+    userData: sceneUserData,
+    giVolumes: Array.isArray(scene.giVolumes) && scene.giVolumes.length ? cloneJsonSafe(scene.giVolumes, 'giVolumes', emitWarn) : [],
     decals: decalsManifest,
-    lights: Array.isArray(scene.lights) && scene.lights.length ? cloneJsonSafe(scene.lights) : [],
-    areaLights: Array.isArray(scene.areaLights) && scene.areaLights.length ? cloneJsonSafe(scene.areaLights) : [],
+    lights: serializeLights(scene.lights, texSlab, texCache, texManifest, emitWarn),
+    areaLights: Array.isArray(scene.areaLights) && scene.areaLights.length ? cloneJsonSafe(scene.areaLights, 'areaLights', emitWarn) : [],
     materials: materialsManifest,
     textures: texManifest,
     meshes: meshesManifest,
@@ -686,6 +902,7 @@ export async function bakeSceneSnapshot(sceneOrIr, opts = {}) {
     animations: animsManifest,
   };
   if (manifest.style === undefined) delete manifest.style;
+  if (manifest.userData === undefined) delete manifest.userData;
 
   const sections = [];
   let flags = 0;

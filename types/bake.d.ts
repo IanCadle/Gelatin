@@ -95,6 +95,8 @@ export interface BakeSnapshotOptions {
   cwbvhOptions?: BuildCwbvhOptions;
   loadWasm?: boolean;
   preferWebStreams?: boolean;
+  /** Optional callback invoked for every non-fatal serialization warning (also collected in `result.warnings`). */
+  onWarning?: (message: string) => void;
 }
 
 export interface BakeSnapshotStats {
@@ -115,7 +117,7 @@ export interface BakeSnapshotStats {
 export interface BakeSnapshotResult {
   bytes: Uint8Array;
   manifest: Record<string, unknown>;
-  /** Non-fatal warnings emitted during bake (e.g. stripped procedural `fieldGraph` or `includeGeometry: false`). */
+  /** Non-fatal warnings emitted during bake (e.g. dropped functions, symbols, circular refs, live DOM/GPU textures, stripped `fieldGraph`, or `includeGeometry: false`). */
   warnings: string[];
   stats: BakeSnapshotStats;
 }
@@ -131,6 +133,8 @@ export interface LoadSnapshotOptions extends InspectSnapshotOptions {
   maxManifestBytes?: number;
   verifyHash?: boolean;
   preferWebStreams?: boolean;
+  /** Optional callback invoked for every non-fatal hydration warning (also collected in `result.warnings`). */
+  onWarning?: (message: string) => void;
 }
 
 export interface LoadedSceneSnapshot {
