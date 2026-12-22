@@ -249,7 +249,7 @@ export function makeDevice(o = {}) {
   const pipe = (kind) => (d) => ({ kind, d, getBindGroupLayout: (i) => (d.layout?.bindGroupLayouts?.[i] ?? {}) });
   const pipeAsync = (kind) => async (d) => { const m = broken(d); if (m) throw new Error(m); return pipe(kind)(d); };
   return { lost, lose, live, queue, limits, features: new Set(o.features ?? []),
-    createBuffer: buf, createTexture: tex, createSampler: () => ({ kind: 'sampler' }),
+    createBuffer: buf, createTexture: tex, createSampler: (d = {}) => ({ kind: 'sampler', d }),
     createQuerySet: (d) => ({ kind: 'querySet', ...d, destroy() {} }),
     createBindGroupLayout: (d) => ({ kind: 'bgl', ...d }), createPipelineLayout: pipelineLayout, createBindGroup: group,
     createShaderModule: (d) => { log.shaderLayers.push(d.code); const m = o.shaderError?.(d.code); return { code: d.code, getCompilationInfo: async () => ({ messages: m ? [{ type: 'error', message: m, lineNum: 1, linePos: 1 }] : [] }) }; },

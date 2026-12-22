@@ -1391,7 +1391,7 @@ export async function runSetOceanIfft(r, opts, loadHdrFrame) {
   if (canReuse) r._oceanIfft.configure(cfg);
   else {
     r._oceanIfft?.destroy();
-    const sim = new mod.OceanIfftSimulation(dev, cfg);
+    const sim = new mod.OceanIfftSimulation(dev, { ...cfg, anisotropy: r._settings.anisotropy });
     if (r._shoreMap) sim.setShoreInfo(r._shoreMap);
     r._oceanIfft = sim;
   }
@@ -1788,7 +1788,7 @@ export function buildCapabilitiesOp(r, AOV_NAMES, MAX_CLUSTER_LIGHTS) {
   const activeUpscaler = up?.active ?? (taau && !taau.disposed ? (taau.mode ?? 'taau') : null);
   return {
     backend: 'webgpu', instancing: true, shadows: true, shadowCascades: 2, shadowSize: s.shadowSize,
-    msaa: s.msaa, ssao: s.ssao, ssgi: s.ssgi, ssr: true, taa: true, hdri: true,
+    msaa: s.msaa, anisotropy: s.anisotropy, ssao: s.ssao, ssgi: s.ssgi, ssr: true, taa: true, hdri: true,
     computePasses: true, skinning: true, liveFieldMaterials: true, clusteredLighting: true,
     maxLights: MAX_CLUSTER_LIGHTS, externalTextures: true, autoInstancing: true, aovModes: AOV_NAMES,
     spotShadows: true, pointShadows: true, alphaBlend: true, renderTarget: true, viewports: true,
@@ -2881,7 +2881,7 @@ export function bootResourcesOp(r, d, s) {
   const UNIFORM = GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST, STORAGE = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST;
   const DEPTH = GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING, smooth = { magFilter: 'linear', minFilter: 'linear' };
   const clamped = { ...smooth, addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' };
-  r._sRep = d.createSampler({ ...smooth, mipmapFilter: 'linear', addressModeU: 'repeat', addressModeV: 'repeat', maxAnisotropy: 4 });
+  r._sRep = d.createSampler({ ...smooth, mipmapFilter: 'linear', addressModeU: 'repeat', addressModeV: 'repeat', maxAnisotropy: s.anisotropy ?? 4 });
   r._sClm = d.createSampler({ ...clamped, mipmapFilter: 'linear' });
   r._sCmp = d.createSampler({ ...clamped, compare: 'less-equal' });
   for (const [k, sz, u, lb] of [

@@ -212,7 +212,7 @@ test('webgl2: UBOs (FrameBlock + LightBlock) and WebGLSampler pool with anisotro
   assert.equal(samp.params[mock.GL.TEXTURE_WRAP_S], mock.GL.MIRRORED_REPEAT);
   assert.equal(samp.params[mock.GL.TEXTURE_WRAP_T], mock.GL.CLAMP_TO_EDGE);
   assert.equal(samp.params[mock.GL.TEXTURE_MIN_FILTER], mock.GL.LINEAR_MIPMAP_LINEAR);
-  assert.equal(samp.params[mock.ANISO_EXT.TEXTURE_MAX_ANISOTROPY_EXT], 8, 'anisotropy capped at 8');
+  assert.equal(samp.params[mock.ANISO_EXT.TEXTURE_MAX_ANISOTROPY_EXT], 4, 'default anisotropy is 4 in 1.x');
 
   r.dispose();
   assert.equal(mock.live.Sampler.size, 0, 'all WebGLSamplers freed on dispose');

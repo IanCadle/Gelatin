@@ -44,6 +44,17 @@ export function createWarnOnce(sink = null) {
 /** Console warning with the engine prefix, printed once per distinct text. */
 export const warnOnce = /* @__PURE__ */ createWarnOnce();
 
+/** Normalize texture sampler anisotropy (`4 | 8 | 16`, default `4` in 1.x). Invalid values warn once and clamp to the nearest allowed tier. */
+export function normalizeAnisotropy(value, warn = warnOnce) {
+  if (value === undefined || value === null) return 4;
+  if (value === 4 || value === 8 || value === 16) return value;
+  const clamped = typeof value === 'number' && Number.isFinite(value)
+    ? (value <= 6 ? 4 : value <= 12 ? 8 : 16)
+    : 4;
+  warn?.(`anisotropy: expected 4, 8, or 16 (got ${typeof value === 'string' ? JSON.stringify(value) : value}); using ${clamped}.`);
+  return clamped;
+}
+
 /**
  * Report a problem. `where` is normally the words a console warning starts with. A function there is called with (code, text)
  * instead, which is how the scene checker collects the same findings without printing them.

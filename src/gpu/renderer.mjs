@@ -1,6 +1,6 @@
 // WebGpuCinemaRenderer: the frame graph, lazy code-split features, direct-to-swapchain fast path,
 // RTE Float64 camera-relative transforms, GPU culling, GPURenderBundle caching, and exponential-backoff TDR recovery.
-import { aovName, clamp, MAX_CLUSTER_LIGHTS, normalizeEnvironment, TEXTURE_SLOTS, warnOnce, warnUnknownKeys } from '../core/index.mjs';
+import { aovName, clamp, MAX_CLUSTER_LIGHTS, normalizeAnisotropy, normalizeEnvironment, TEXTURE_SLOTS, warnOnce, warnUnknownKeys } from '../core/index.mjs';
 import { visibleBatches } from './batch-cull.mjs';
 import { FrameTimes } from './frame-times.mjs';
 import { GpuScene } from './gpu-scene.mjs';
@@ -30,7 +30,7 @@ const EMPTY_ARR = Object.freeze([]);
 const ZPRE_MAP = { pO: 'zPreO', pOCW: 'zPreOCW', pD: 'zPreD', pDCW: 'zPreD' };
 
 const TONE_MODES = { agx: 0, 'pbr-neutral': 1, pbrNeutral: 1, none: 2, extended: 2 };
-const KNOWN_OPTIONS = /* @__PURE__ */ new Set('shadowSize environment antialias powerPreference extraFieldMaterials msaa ssao ssgi ssr taa shadows pbrTexSize maxExternalTextureSize compactTextures pbrLayers preserveDrawingBuffer prewarmPipelines gpu alphaMode width height onDeviceLost onDeviceRestored onDeviceLostPermanent onNeedsFrame onWarning forceBaseline gpuCull deferMaterialVariants recoveryBackoffMs maxFieldPipelines toneMapping autoExposure taau xegtao froxelFog gi pathTrace decals areaLights dof reflectionProbes ssrVndf preSkin style oceanIfft wboit preLightingHook localShadowAtlas cameraExposure contactShadows rvt atmosphere floatingOrigin swRaster timestampQueries taaMotionWeight taaJitterScale edgeSmoothing shadowRefreshMs trackVram stencil'.split(' '));
+const KNOWN_OPTIONS = /* @__PURE__ */ new Set('shadowSize environment antialias powerPreference extraFieldMaterials msaa anisotropy ssao ssgi ssr taa shadows pbrTexSize maxExternalTextureSize compactTextures pbrLayers preserveDrawingBuffer prewarmPipelines gpu alphaMode width height onDeviceLost onDeviceRestored onDeviceLostPermanent onNeedsFrame onWarning forceBaseline gpuCull deferMaterialVariants recoveryBackoffMs maxFieldPipelines toneMapping autoExposure taau xegtao froxelFog gi pathTrace decals areaLights dof reflectionProbes ssrVndf preSkin style oceanIfft wboit preLightingHook localShadowAtlas cameraExposure contactShadows rvt atmosphere floatingOrigin swRaster timestampQueries taaMotionWeight taaJitterScale edgeSmoothing shadowRefreshMs trackVram stencil'.split(' '));
 
 const destroyAll = (list) => { for (const x of list) x?.destroy?.(); };
 const hasBlend = (l) => Boolean(l && ((l.blending && l.blending !== 'normal') || l.blend));
@@ -84,7 +84,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     this.swapFormat = 'bgra8unorm';
     this.width = this.height = 1;
     this.canvas = this.context = this.adapter = this.device = this.pbrBaker = null;
-    this._settings = { environment: normalizeEnvironment(opts.environment), lights: [], aov: AOV_MODES.beauty, msaa: 4, ssao: true, ssgi: true, ssr: false, taa: false, shadows: true, shadowSize: 1536, contactShadows: false };
+    this._settings = { environment: normalizeEnvironment(opts.environment), lights: [], aov: AOV_MODES.beauty, msaa: 4, anisotropy: 4, ssao: true, ssgi: true, ssr: false, taa: false, shadows: true, shadowSize: 1536, contactShadows: false };
     this._preferredMsaa = 4;
     this._toneName = 'agx'; this._toneMode = 0; this._hdrCanvas = false; this._isMobileTbdr = false; this._isTbdr = false; this._hadLights = false;
     this.opts = {};
@@ -173,6 +173,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     }
     // Auto-drop MSAA to 1x whenever TAA is active (prevents wasted 4x MSAA + TAA aliasing/bandwidth cost).
     if (s.taa) s.msaa = 1;
+    if (opts.anisotropy !== undefined) s.anisotropy = normalizeAnisotropy(opts.anisotropy);
     if (opts.shadowSize > 0) s.shadowSize = Number(opts.shadowSize);
     if (opts.environment != null) s.environment = normalizeEnvironment(opts.environment);
   }
@@ -226,6 +227,22 @@ export class WebGpuCinemaRenderer extends SceneEdits {
   getMainSceneBindGroup() { return this._bg.mainScene ?? null; }
   getFrameBuffer() { return this._frameBuffer ?? null; }
   getMsaaCount() { return this._settings.msaa; }
+  getAnisotropy() { return this._settings.anisotropy; }
+  setAnisotropy(level) {
+    const next = normalizeAnisotropy(level);
+    if (this._settings.anisotropy === next) return next;
+    this._settings.anisotropy = next;
+    this.opts.anisotropy = next;
+    if (this.device && !this.disposed && !this.deviceLost && this._sRep) {
+      this._sRep = this.device.createSampler({ magFilter: 'linear', minFilter: 'linear', mipmapFilter: 'linear', addressModeU: 'repeat', addressModeV: 'repeat', maxAnisotropy: next });
+      if (this._oceanFallback) this._oceanFallback.anisoSmp = this._sRep;
+      this._oceanIfft?.setAnisotropy?.(next);
+      this._bind();
+      this._invalidateBundles();
+      this.opts.onNeedsFrame?.();
+    }
+    return next;
+  }
   requestDepthResolve(enable = true) {
     this._depthRequests = Math.max(0, this._depthRequests + (enable ? 1 : -1));
     if (this._depthRequests > 0 && this._settings.msaa > 1) {
