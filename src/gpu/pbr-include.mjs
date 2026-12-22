@@ -274,7 +274,7 @@ ${hasFixedSun ? fixedSunWgsl(true) : 'fn evSh(wp:vec3f,N:vec3f,fc:vec2f)->f32{le
   const studioCheck = hasStudio && !hasSky ? 'true' : (hasSky && !hasStudio ? 'false' : 'u_frame.modeParams.x==5u');
   const skyEnvAssign = `let skyH=1.0-max(N.y*0.7+0.3,0.08);let skyH2=skyH*skyH;let su=mix(u_frame.skyZenith.rgb,u_frame.skyHorizon.rgb,skyH2*skyH*(0.76+0.24*skyH))+u_frame.sunColorAmb.rgb*(0.14*skyH2*skyH2+0.025*max(dot(N,sd)*0.5+0.5,0.0)*max(u_frame.sunDirPower.w*0.32,0.25));di=mix(u_frame.groundFog.rgb*(0.28+0.35*max(sd.y,0.05)),mix(u_frame.skyHorizon.rgb*0.72,su,0.55),smoothstep(-0.35,0.85,N.y));spEnv=mix(u_frame.skyHorizon.rgb*0.72,su,clamp(R.y*0.5+0.45,0.0,1.0));if(rg<0.55||mt>0.1){spEnv=mix(evalAtmo(R,sd,u_frame),spEnv,clamp(rg*rg*1.15,0.0,1.0));}`;
   const diCode = hasStudio && !hasSky
-    ? `let di=mix(vec3f(0.07,0.08,0.1),vec3f(0.28,0.3,0.34),clamp(N.y*0.5+0.5,0.0,1.0));var spEnv=vec3f(0.16,0.18,0.22);if(rg<0.72){spEnv=mix(evalStudio(R,u_frame,rg<0.36),spEnv,clamp(rg*rg*1.15,0.0,1.0));}`
+    ? `var di=mix(vec3f(0.07,0.08,0.1),vec3f(0.28,0.3,0.34),clamp(N.y*0.5+0.5,0.0,1.0));var spEnv=vec3f(0.16,0.18,0.22);if(rg<0.72){spEnv=mix(evalStudio(R,u_frame,rg<0.36),spEnv,clamp(rg*rg*1.15,0.0,1.0));}`
     : hasSky && !hasStudio
       ? `var di=vec3f(0.0);var spEnv=vec3f(0.0);${skyEnvAssign}`
       : `let inSt=${studioCheck};var di=vec3f(0.0);var spEnv=vec3f(0.16,0.18,0.22);if(inSt){di=mix(vec3f(0.07,0.08,0.1),vec3f(0.28,0.3,0.34),clamp(N.y*0.5+0.5,0.0,1.0));if(rg<0.72){spEnv=mix(evalStudio(R,u_frame,rg<0.36),spEnv,clamp(rg*rg*1.15,0.0,1.0));}}else{${skyEnvAssign}}`;
@@ -313,7 +313,7 @@ ${vsFn}
 let m=materials[i.materialId];let xF=u32(round(max(m.windFlags.z,0.0)));let mf=u32(round(max(m.windFlags.w,0.0)));
 let Ng0=safeNormalize(i.worldNorm,vec3f(0.0,1.0,0.0));let N=select(Ng0,-Ng0,!ff&&(xF&1u)!=0u);let dnx=dpdx(N);let dny=dpdy(N);let gAa=select(min(0.25*max(dot(dnx,dnx),dot(dny,dny)),0.18),0.0,(xF&16u)!=0u);
 let useBvl=(xF&4u)!=0u;var al=m.baseColorRough.rgb*select(i.vCol.rgb,vec3f(1.0),useBvl);var rg=clamp(m.baseColorRough.w,0.03,0.98);let mt=clamp(m.metalClearcoat.x,0.0,1.0);${seedTint}
-let cv=clamp(i.attr.y,0.05,1.0);let ew=clamp(i.attr.x*1.65,0.0,1.0)*m.wearCavity.x;if(ew>0.002){al=mix(al,m.wearColorAniso.rgb,ew*0.72);rg=clamp(rg+m.wearCavity.z*ew,0.04,0.98);}
+let baked=(xF&8388608u)!=0u&&i.attr.w< -0.5;let cv=select(clamp(i.attr.y,0.05,1.0),1.0,baked);let ew=select(clamp(i.attr.x*1.65,0.0,1.0)*m.wearCavity.x,0.0,baked);if(ew>0.002){al=mix(al,m.wearColorAniso.rgb,ew*0.72);rg=clamp(rg+m.wearCavity.z*ew,0.04,0.98);}
 let ao=clamp(mix(1.0,cv,clamp(m.wearCavity.y,0.0,1.0)),0.1,1.0);al*=mix(1.0,0.45+0.55*cv,clamp(m.wearCavity.y*0.55,0.0,0.85));
 var em=m.emissiveStrength.rgb*m.emissiveStrength.w;if(useBvl){em+=al*(1.0-mt)*i.vCol.rgb*INV_PI;}
 if((mf&4u)!=0u){return vec4f(directTm(max(al+em,vec3f(0.0)),i.clip.xy,u_frame.viewport.zw,1.0,0.0,(u_frame.modeParams.w>>24u)&3u),1.0);}
@@ -325,6 +325,7 @@ let ab=envBrdfAB(rg,nv);let ms=vec3f(1.0)+F0*(1.0/max(ab.x+ab.y,0.05)-1.0);
 var dirRd=vec3f(0.0);if(nl>0.0){let H=safeNormalize(V+sd,N);let nh=max(dot(N,H),0.0);let vh=max(dot(V,H),0.0);let F=fSch(vh,F0);let a=max(rg*rg,0.0025);let dK=(1.0-mt)*al*INV_PI*(vec3f(1.0)-specE(F0,ab))/max(vec3f(1.0)-specE(F0,vec2f(0.95-0.55*rg*rg,0.04*(1.0-rg))),vec3f(0.001));var ly=((vec3f(1.0)-specE(F0,envBrdfAB(rg,nl)))*dK+F*(dGgx(nh,a)*vGgx(nv,nl,a))*ms)*nl;if(shn>0.005){let shF=pow(clamp(1.0-nh,0.0,1.0),3.0)*shn;ly=ly*(1.0-shF*0.35)+vec3f(shF*0.42*nl*INV_PI);}dirRd=ly*(u_frame.sunColorAmb.rgb*(u_frame.sunDirPower.w*sh));}${sssTerm}
 ${hasBoxes ? `if(${studioCheck}){dirRd+=evalBoxes(N,V,al,rg,mt,F0);}` : ''}
 let ap=max(u_frame.sunColorAmb.w,0.05);let R=reflect(-V,N);${diCode}
+if(baked){let sv=clamp(-i.attr.w-1.0,0.0,1.0);let rm=max(i.attr.xyz,vec3f(0.0))*(INV_PI/ap);di=di*sv+rm;spEnv=spEnv*sv+rm;}
 var so=1.0;if(ao<0.999){so=clamp(pow(nv+ao,exp2(-16.0*rg-1.0))-1.0+ao,0.05,1.0);}
 let FssEss=(F0*ab.x+vec3f(ab.y))*ms;let indRd=max(vec3f(1.0)-FssEss,vec3f(0.0))*(1.0-mt)*al*di*(ap*ao)+spEnv*FssEss*(ap*so);
 ${DTM_OUT('dirRd+indRd+em')}}`;
@@ -449,7 +450,13 @@ if(G4_LAMP_SHADOWS&&recSh&&abs(lt.spotExtra.z)>0.5){at*=evLocSh(wp,Ng,lt.spotExt
 return evalBrdfFast(N,T,B,V,L,dot(N,L),bp)*(lt.colorPower.rgb*at);}
 ${MAT_UV_WGSL}
 ${DDGI_MARK}
-fn envSp(R:vec3f,rg:f32,bl:f32,uE:bool)->vec3f{if(uE){let m=u_frame.hdriParams.z;return textureSampleLevel(hdriEnvTex,hdriSampler,hdriUv(R,u_frame.hdriParams.y),clamp(rg*m,0.0,m)).rgb*u_frame.hdriParams.x;}return skyMirror(R,rg,bl,u_frame);}
+var<private> g4_room:vec4f=vec4f(0.0,0.0,0.0,1.0);
+fn envSp(R:vec3f,rg:f32,bl:f32,uE:bool)->vec3f{
+if(g4_room.w<=0.0){return g4_room.xyz;}
+var outside:vec3f;
+if(uE){let m=u_frame.hdriParams.z;outside=textureSampleLevel(hdriEnvTex,hdriSampler,hdriUv(R,u_frame.hdriParams.y),clamp(rg*m,0.0,m)).rgb*u_frame.hdriParams.x;}
+else{outside=skyMirror(R,rg,bl,u_frame);}
+return g4_room.xyz+outside*g4_room.w;}
 /*G4_CLIP_FN*/
 fn shadePbrSurfaceEx(i:PbrVsOut,m:MaterialGpu,Ng:vec3f,N:vec3f,dx:vec3f,dy:vec3f,ux:vec2f,uy:vec2f,alIn:vec3f,rgIn:f32,mt:f32,ccIn:f32,crIn:f32,ao:f32,em:vec3f,vT:vec3f,vB:vec3f,hasVT:bool,anMap:vec3f)->vec4f{
 /*G4_CLIP*/
@@ -488,6 +495,11 @@ else if(!G4_SKY||(G4_STUDIO&&u_frame.modeParams.x==5u)){di=mix(vec3f(0.07,0.08,0
 else{let su=evalAtmosphereBase(vec3f(N.x*0.5,max(N.y*0.7+0.3,0.08),N.z*0.5),u_frame);di=mix(u_frame.groundFog.rgb*(0.28+0.35*max(sd.y,0.05)),mix(u_frame.skyHorizon.rgb*0.72,su,0.55),smoothstep(-0.35,0.85,N.y));}
 if(G4_DDGI&&u_ddgi.globalParams.x>0.5){di=ddgiSample2(wp,N,V,di);}
 let aS=select(ap,1.0,hA);let FssEss=(F0*bp.ab.x+vec3f(bp.ab.y))*bp.ms;let fE=select(FssEss,mix(FssEss,irF*clamp(1.0-0.55*rg,0.25,1.0),irK),G4_KHR_EXT&&irK>0.001);
+if((xF0&8388608u)!=0u&&i.attr.w< -0.5){
+let skyVis=clamp(-i.attr.w-1.0,0.0,1.0);
+let room=max(i.attr.xyz,vec3f(0.0))*(INV_PI/aS);
+di=di*skyVis+room;
+g4_room=vec4f(room,skyVis);}else{g4_room=vec4f(0.0,0.0,0.0,1.0);}
 var indRd=max(vec3f(1.0)-fE,vec3f(0.0))*(1.0-mt)*al*di*(aS*ao*g4_m.y);
 /*G4_LIGHTMAP*/
 var R=reflect(-V,N);if(G4_ANISO&&abs(an)>0.02){let bd=select(T,B,an>0.0);R=reflect(-V,safeNormalize(mix(N,safeNormalize(cross(cross(V,bd),bd),N),abs(an)*0.45),N));}

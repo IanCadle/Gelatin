@@ -440,7 +440,7 @@ let mf=u32(round(max(mt.windFlags.w,0.0)));let cfOp=select(1.0,f32((mf>>8u)&4095
 if(!isBlend){let cfA=cfOp*i.vCol.a;if((xF&2u)!=0u){let hA=fract(52.982919*fract(dot(i.clip.xy,vec2f(0.06711056,0.00583715))+f32(u_frame.modeParams.w&63u)*0.618034));if(cfA<max(hA,0.01)){discard;}}else if(mt.optics.w>0.001&&cfA<mt.optics.w){discard;}}
 var N=Ng;${tbnDecl}${nrmCode}${bumpCode}
 ${hNo ? 'N=safeNormalize(N+fo.normalOffset,Ng);' : ''}
-let ao=clamp(mix(1.0,clamp(i.attr.y,0.05,1.0),clamp(mt.wearCavity.y*0.45,0.0,1.0))${hAo ? '*clamp(fo.ao,0.05,1.0)' : ''},0.08,1.0);
+let ao=clamp(mix(1.0,select(clamp(i.attr.y,0.05,1.0),1.0,(xF&8388608u)!=0u&&i.attr.w< -0.5),clamp(mt.wearCavity.y*0.45,0.0,1.0))${hAo ? '*clamp(fo.ao,0.05,1.0)' : ''},0.08,1.0);
 ${matMods.join('')}${ccNrmCode}
 let pv=PbrVsOut(i.clip,i.worldPos,i.worldNorm,i.uv,${hTh ? 'vec4f(i.attr.xyz,clamp(fo.thickness,0.0,1.0))' : 'i.attr'},i.worldRad,i.materialId,i.pickId,i.instSeed);
 let rg0=clamp(fo.roughness,0.03,0.98);let cr0=${hCcr ? 'clamp(fo.clearcoatRoughness,0.02,0.95)' : 'clamp(mt.metalClearcoat.z,0.02,0.95)'};let res=${needTan || hShC || hShR ? 'shadePbrSurfaceEx' : 'shadePbrSurface'}(pv,mt,Ng,N,dx,dy,ux,uy,max(fo.color,vec3f(0.0))*i.vCol.rgb,sqrt(clamp(rg0*rg0+gAa,0.0009,0.9604)),clamp(fo.metallic,0.0,1.0),${hCo ? 'clamp(fo.clearcoat,0.0,1.0)' : 'mt.metalClearcoat.y'},sqrt(clamp(cr0*cr0+gAa,0.0004,0.9025)),ao,${hEm ? 'max(fo.emissive,vec3f(0.0))*mt.emissiveStrength.w' : '(mt.emissiveStrength.rgb*mt.emissiveStrength.w)'}${needTan || hShC || hShR ? ',vT,vB,hasVT,vec3f(1.0,0.5,1.0)' : ''});
@@ -643,7 +643,7 @@ let useBvl=(xF&4u)!=0u;
 var al=m.baseColorRough.rgb*ta.rgb*select(i.vCol.rgb,vec3f(1.0),useBvl);
 var rg=clamp(m.baseColorRough.w*select(select(1.0,mix(0.65,1.35,to.g),ht),to.g,ex&&ht),0.03,0.98);
 let mt=clamp(m.metalClearcoat.x*select(select(1.0,mix(0.88,1.06,to.b),ht&&m.metalClearcoat.x>0.5),to.b,ex&&ht),0.0,1.0);
-let cv=clamp(i.attr.y,0.05,1.0);let ao=clamp(mix(1.0,to.r,clamp(m.wearCavity.w,0.0,1.0))*mix(1.0,cv,clamp(m.wearCavity.y,0.0,1.0)),0.1,1.0);
+let cv=select(clamp(i.attr.y,0.05,1.0),1.0,(xF&8388608u)!=0u&&i.attr.w< -0.5);let ao=clamp(mix(1.0,to.r,clamp(m.wearCavity.w,0.0,1.0))*mix(1.0,cv,clamp(m.wearCavity.y,0.0,1.0)),0.1,1.0);
 var em=m.emissiveStrength.rgb*m.emissiveStrength.w;if(useBvl){em+=al*(1.0-mt)*i.vCol.rgb*INV_PI;}
 let pv=PbrVsOut(i.clip,i.worldPos,i.worldNorm,i.uv,i.attr,i.worldRad,i.materialId,i.pickId,i.instSeed);
 let cr0=clamp(m.metalClearcoat.z,0.02,0.95);let res=shadePbrSurfaceEx(pv,m,Ng,N,dx,dy,ux,uy,al,sqrt(clamp(rg*rg+gAa,0.0009,0.9604)),mt,m.metalClearcoat.y,sqrt(clamp(cr0*cr0+gAa,0.0004,0.9025)),ao,em,vT,vB,hasVT,vec3f(1.0,0.5,1.0));

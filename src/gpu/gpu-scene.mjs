@@ -558,7 +558,7 @@ export class GpuScene extends LiveScene {
       if (!l || l.fieldGraph || l.shadowCatcher || l.wind > 1e-5 || l.edgeWear > 1e-4 || l.cavityDarken > 1e-4
           || (em && l.emissiveIntensity > 1e-4 && (em[0] > 1e-5 || em[1] > 1e-5 || em[2] > 1e-5))
           || l.unlit || l.doubleSided || (l.sheen ?? 0) > 1e-4 || (sh && (sh[0] > 1e-4 || sh[1] > 1e-4 || sh[2] > 1e-4))
-          || (l.iridescence ?? 0) > 1e-4 || l.anisotropyTexture || l.thicknessTexture || l.bakedVertexLight || l.hashedAlpha
+          || (l.iridescence ?? 0) > 1e-4 || l.anisotropyTexture || l.thicknessTexture || l.bakedVertexLight || l.vertexIrradiance || l.hashedAlpha
           || l.lightmapUv1 || l.depthTest === false || l.depthWrite != null || l.colorWrite === false || l.blending !== 'normal'
           || l.blend || l.wireframe || l.billboard || l.stencil || l.polygonOffset || l.clipPlanes?.length > 0
           || l.geometricAA === false || l.clearcoatMode === 'additive'

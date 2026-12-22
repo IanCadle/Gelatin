@@ -127,6 +127,7 @@ cSp=A==8?0.:k*D(nhC,ca)*Vs(nvC,nlC,ca)*cMs*nlC;}y=y*keep+vec3(cSp);}r+=y;}
 if(ss>.005&&A!=9){if(g4_fTh>=0.){vec3 sigT=dot(M[7].rgb,M[7].rgb)>.001?max(M[7].rgb,vec3(.05)):vec3(.55,2.6,4.2),trT=exp(-sigT*max(g4_fTh*2.5,.05));
 r+=al*(ss*(max((nl+.55)/1.55,0.)*.25+trT*(pow(max(dot(V,-L),0.),3.)*.85+max(-nl,0.)*.25))/PI*(1.-mt));}
 else r+=al*(ss*(max((nl+.55)/1.55,0.)*.25+pow(max(dot(V,-L),0.),3.)*.65)/PI*(1.-mt));}return r;}
+bool hasVertexIrradiance(){return (uint(M[9].z+.5)&256u)!=0u&&at.w< -.5;}
 vec3 surface(vec3 G,vec3 N,vec3 al,float rg,float mt,float cc,float ao,vec3 em,vec3 vT,vec3 vB,bool hasVT){
 if(M[5].z>.5)return A==9?vec3(0.):A==8?al:al+em;
 uint tm=uint(M[9].z+.5),um=uint(M[9].w+.5);
@@ -165,14 +166,16 @@ o+=brdf(F,N,Nc,V,L,al,mt,rg,a,an,cc,cr,ccF0,ss,F0,nv,nvC,mc,Ev,Eavg,cEv,cEavg,cM
 bool hAct=H[0].w>.5;
 vec3 di=hAct?shIrr(N):STUDIO?mix(vec3(.07,.08,.1),vec3(.28,.3,.34),N.y*.5+.5):mix(E[5].rgb*(.28+.35*max(SUN.y,.05)),mix(E[4].rgb*.72,mix(mix(E[10].rgb,E[9].rgb,clamp(dot(N,SUN)*.5+.5,0.,1.)),E[8].rgb,clamp(N.y*.7+.3,0.,1.)),.55),smoothstep(-.35,.85,N.y));
 float ap=hAct?1.:max(E[2].w,.05),so=ao>.995?1.:clamp(pow(nv+ao,exp2(-16.*rg-1.))-1.+ao,.05,1.);
+vec3 room=vec3(0.);float skyVis=1.;
+if(hasVertexIrradiance()){skyVis=clamp(-at.w-1.,0.,1.);room=max(at.xyz,vec3(0.))/(PI*ap);di=di*skyVis+room;}
 vec2 eAb=envB(rg,nv);vec3 fE=clamp((F0*eAb.x+eAb.y)*mc,vec3(0.),vec3(1.));if(irK>.001)fE=mix(fE,irF*clamp(1.-.55*rg,.25,1.),irK);
 vec3 iblD=max(1.-fE,vec3(0.))*(1.-mt)*al*di*(ap*ao);
 vec3 K=R;if(abs(an)>.02){vec3 b=an>0.?B:T;K=reflect(-V,normalize(mix(N,normalize(cross(cross(V,b),b)),abs(an)*.45)));}
 vec3 spEnv=hAct?hSmp(K,rg*abs(H[0].z)):mirror(K,rg,rg*rg*1.15);
-vec3 ibl=(A==9?vec3(0.):iblD)+(A==8?vec3(0.):spEnv*fE*(ap*so));
-if(shM>.001){float ev=eSh(nv,shR);vec3 shEnv=hAct?hSmp(R,max(shR,.5)*abs(H[0].z)):mirror(R,max(shR,.5),.85);ibl=ibl*(1.-shM*ev)+(A==8?vec3(0.):shC*ev*shEnv*(ap*so));}
+vec3 ibl=(A==9?vec3(0.):iblD)+(A==8?vec3(0.):(spEnv*skyVis+room)*fE*(ap*so));
+if(shM>.001){float ev=eSh(nv,shR);vec3 shEnv=hAct?hSmp(R,max(shR,.5)*abs(H[0].z)):mirror(R,max(shR,.5),.85);ibl=ibl*(1.-shM*ev)+(A==8?vec3(0.):shC*ev*(shEnv*skyVis+room)*(ap*so));}
 if(cc>.005){if(M[14].z<=.5)ibl*=1.-cc*cEv;
-if(A!=8){vec2 cb=envB(cr,nvC);float soC=ao>.995?1.:clamp(pow(nvC+ao,exp2(-16.*cr-1.))-1.+ao,.05,1.);ibl+=(hAct?hSmp(Rc,cr*abs(H[0].z)):mirror(Rc,cr,cr*cr))*((ccF0*cb.x+cb.y)*(1.+ccF0*(1./max(cb.x+cb.y,.05)-1.))*cc*ap*soC);}}
+if(A!=8){vec2 cb=envB(cr,nvC);float soC=ao>.995?1.:clamp(pow(nvC+ao,exp2(-16.*cr-1.))-1.+ao,.05,1.);ibl+=((hAct?hSmp(Rc,cr*abs(H[0].z)):mirror(Rc,cr,cr*cr))*skyVis+room)*((ccF0*cb.x+cb.y)*(1.+ccF0*(1./max(cb.x+cb.y,.05)-1.))*cc*ap*soC);}}
 o+=ibl;
 return max(A==0?horizon(air(o+em)):o,vec3(0.));}
 `;
@@ -185,6 +188,7 @@ uint tm=uint(M[9].z+.5),um=uint(M[9].w+.5);vec3 N=G,vT=vec3(1.,0.,0.),vB=vec3(0.
 if(hasVT){vT=normalize(wt.xyz-G0*dot(wt.xyz,G0))*fs;vB=cross(G0,vT)*(wt.w<0.?-1.:1.);}
 if((tm&1u)!=0u){vec2 u=muvS(1,(um&1u)!=0u);vec3 tn=texture(uNormMap,u).xyz*2.-1.;mat3 tbn=hasVT?mat3(vT,vB,G):frame(G,dFdx(wp),dFdy(wp),dFdx(u),dFdy(u));N=normalize(tbn*vec3(tn.xy*M[5].y,max(tn.z,.05)));}
 vec3 al=M[0].rgb*t.rgb*vc.rgb;float rg=clamp(M[0].w,.03,.98),mt=M[1].x,cv=clamp(at.y,.05,1.),ew=clamp(at.x*1.65,0.,1.)*M[3].x;
+if(hasVertexIrradiance()){cv=1.;ew=0.;}
 if((tm&2u)!=0u){vec3 orm=texture(uOrmMap,muvS(2,(um&2u)!=0u)).rgb;rg=clamp(rg*orm.g,.03,.98);mt=clamp(mt*orm.b,0.,1.);}
 if(sd>.001)al*=mix(vec3(.86,.92,.84),vec3(1.12,1.06,.94),sd);
 if(ew>.002){al=mix(al,M[4].rgb,ew*.72);rg=clamp(rg+M[3].z*ew,.04,.98);}

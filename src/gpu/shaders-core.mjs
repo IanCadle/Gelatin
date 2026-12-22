@@ -116,7 +116,8 @@ var al=m.baseColorRough.rgb*ta.rgb*select(i.vCol.rgb,vec3f(1.0),useBvl);
 var rg=clamp(m.baseColorRough.w*select(select(1.0,mix(0.65,1.35,to.g),ht),to.g,ex&&ht),0.03,0.98);
 var mt=clamp(m.metalClearcoat.x*select(select(1.0,mix(0.88,1.06,to.b),ht&&m.metalClearcoat.x>0.5),to.b,ex&&ht),0.0,1.0);
 let sdAbs=abs(i.instSeed);if(sdAbs>0.001&&sdAbs<1.5){al*=mix(vec3f(0.86,0.92,0.84),vec3f(1.12,1.06,0.94),sdAbs);}
-let cv=clamp(i.attr.y,0.05,1.0);let ew=clamp(i.attr.x*1.65,0.0,1.0)*m.wearCavity.x;
+let baked=(xF&8388608u)!=0u&&i.attr.w< -0.5;
+let cv=select(clamp(i.attr.y,0.05,1.0),1.0,baked);let ew=select(clamp(i.attr.x*1.65,0.0,1.0)*m.wearCavity.x,0.0,baked);
 if(ew>0.002){al=mix(al,m.wearColorAniso.rgb,ew*0.72);rg=clamp(rg+m.wearCavity.z*ew,0.04,0.98);}
 if((mf&8388608u)!=0u&&ht){
 let slope=clamp(1.-dot(N,Ng),0.,1.);
