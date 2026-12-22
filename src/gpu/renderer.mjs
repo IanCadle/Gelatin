@@ -98,6 +98,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     this._preLightingHook = typeof opts.preLightingHook === 'function' ? opts.preLightingHook : null;
     this._clipGrids = null;
     this._lcSnap = new Float64Array(9); this._lcValid = false;
+    this._dcSnap = new Float64Array(11); this._dcValid = false; this._decalsInject = null; this._pickMaskVer = -1;
     this._scSnap = new Float64Array(15); this._scValid = false;
     this._zPreNeed = []; this._shVisTmp = [];
     this._localShadowCache = [];
@@ -526,6 +527,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     if (this._areaLightsInject) p.setAreaLightInjector(this._areaLightsInject);
     if (this._strandsMod?.injectSunVisWgsl) { p.setSunVisInjector(this._strandsMod.injectSunVisWgsl); if (this._strands?.hasDomCasters) p.setSunVisActive(true); }
     if (this._settings.contactShadows && this._settings.aov === 0 && this._settings.environment.sunIntensity > 1e-4) p.setContactShadowActive(true);
+    if (this._decalsInject) { p.setDecalsInjector(this._decalsInject); if (this._ext?.hasActiveDecals) p.setDecalsActive(true); }
     return p;
   }
 
@@ -710,6 +712,24 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     }
     return this._pipes.getCachedGroup3(layout);
   }
+  getDecalState() {
+    if (!this._pipes?._decalsActive || !this._decalsInject || !this._ext?.hasActiveDecals) return null;
+    const group3Layout = this._pipes.ensureGroup3Layout(32);
+    const group3Bg = this._getGroup3ForLayout(group3Layout);
+    if (!group3Bg) return null;
+    return {
+      active: true,
+      inject: this._decalsInject,
+      emptyLayout: this._pipes.layouts.empty,
+      group3Layout,
+      emptyBg: this._bg?.empty ?? null,
+      group3Bg,
+    };
+  }
+  bindPassGroups23(pass, pipe, g2Bg = null) {
+    return bindPipelineGroups23(pass, this._pipes, pipe, g2Bg, this._bg?.empty ?? null, (l) => this._getGroup3ForLayout(l));
+  }
+  tagPipeline(pipe, layout) { return this._pipes?.tagPipeline?.(pipe, layout) ?? pipe; }
 
   registerShadowBounds(id, getBounds) { this._shadowBounds.set(id, getBounds); this.invalidateSunShadow(); }
   unregisterShadowBounds(id) { this._shadowBounds.delete(id); this.invalidateSunShadow(); }
@@ -1083,6 +1103,9 @@ export class WebGpuCinemaRenderer extends SceneEdits {
           const descFn = isDirect ? (c.directDescribedFn ?? (c.directDescribed ? () => c.directDescribed : null)) : (c.describedFn ?? (c.described ? () => c.described : null));
           const tag = isDirect && (c.directDescribed || c.directDescribedFn) ? `passD ${c.serial}` : `pass ${c.serial}`;
           activeP = c.desc.traits && descFn ? pipes.trimmed(tag, baseP, descFn) : baseP;
+        }
+        if (c.includeMainSceneBindGroup && pipes.group3LayoutOf(activeP) && !pipes.ownsGroup2(activeP)) {
+          if (!bindPipelineGroups23(pass, pipes, activeP, null, bg.empty, (l) => this._getGroup3ForLayout(l))) continue;
         }
         pass.setPipeline(activeP);
         if (c.stencilRef != null && this._stencilActive) {

@@ -903,6 +903,7 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
         });
         rp.setPipeline(pipe);
         if (hasSt && curFwd?.stencilRef != null) rp.setStencilReference?.(curFwd.stencilRef);
+        if (host?.bindPassGroups23 && !host.bindPassGroups23(rp, pipe)) { rp.end(); return; }
         rp.setBindGroup(0, ctx.mainSceneBindGroup); rp.setBindGroup(1, groups().drawPass2); rp.drawIndirect(g.draw, 16); rp.end();
       },
     });

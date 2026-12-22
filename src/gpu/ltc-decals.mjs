@@ -2,9 +2,12 @@
 // Clustered GPU OBB Decals, Jimenez (2014) 5-Mip 13-Tap Karis Bloom, and 64-Bin Log-Luminance Histogram Auto-Exposure.
 // Strictly WebGPU 1.0 legal: rgba16float storage textures, <= 16 KB workgroup memory, deterministic auto-exposure default off.
 
-import { clamp, mat4, parseColorLinear, warnOnce } from '../core/index.mjs';
+import { clamp, eulerToQuat, mat4, parseColorLinear, warnOnce } from '../core/index.mjs';
 import { float32ToFloat16Array } from './hdri.mjs';
-import { COMMON_WGSL, G0_F, POST_VS } from './shaders-core.mjs';
+import {
+  COMMON_WGSL, G0_F, POST_VS,
+  CLUSTER_COUNT, CLUSTER_DECAL_GRID_OFFSET, CLUSTER_DECAL_INDEX_OFFSET, CLUSTER_MAX_DECALS, CLUSTER_PICK_MASK_OFFSET,
+} from './shaders-core.mjs';
 
 const STRIDE = 256;
 
@@ -655,37 +658,91 @@ export class BokehDofPass {
 
 // --- 3. Clustered GPU Projected OBB Decals ---
 
-export const DECAL_STRIDE_FLOATS = 32; // 128 bytes per decal
+export const DECAL_STRIDE_FLOATS = 36; // 144 bytes per decal (9 x vec4)
+export const DECAL_STRIDE_BYTES = DECAL_STRIDE_FLOATS * 4;
+export const DECAL_MAX_UNIFORM = 112; // 16 + 112 * 144 = 16,144 B <= 16,384 B WebGPU 1.0 uniform limit
+export const DECAL_UNIFORM_BYTES = 16 + DECAL_MAX_UNIFORM * DECAL_STRIDE_BYTES;
+
+export const DECAL_FLAGS = /* @__PURE__ */ Object.freeze({
+  HAS_ALBEDO_TEX: 1,
+  HAS_NORMAL_TEX: 2,
+  HAS_MR_TEX: 4,
+  HAS_EMISSIVE_TEX: 8,
+  USE_EXT_ARRAY: 16,
+  WRITE_ROUGHNESS: 32,
+  WRITE_METALLIC: 64,
+  WRITE_EMISSIVE: 128,
+});
+
+function quatToBasis(q) {
+  const len = Math.hypot(q[0] || 0, q[1] || 0, q[2] || 0, q[3] ?? 1) || 1;
+  const x = (q[0] || 0) / len, y = (q[1] || 0) / len, z = (q[2] || 0) / len, w = (q[3] ?? 1) / len;
+  const x2 = x + x, y2 = y + y, z2 = z + z;
+  const xx = x * x2, xy = x * y2, xz = x * z2;
+  const yy = y * y2, yz = y * z2, zz = z * z2;
+  const wx = w * x2, wy = w * y2, wz = w * z2;
+  return [1 - (yy + zz), xy + wz, xz - wy, xy - wz, 1 - (xx + zz), yz + wx, xz + wy, yz - wx, 1 - (xx + yy)];
+}
 
 function eulerOrQuatToBasis(rot) {
   if (!rot) return [1, 0, 0, 0, 1, 0, 0, 0, 1];
-  if (rot.length === 4) {
-    const [x, y, z, w] = rot;
-    const x2 = x + x, y2 = y + y, z2 = z + z;
-    const xx = x * x2, xy = x * y2, xz = x * z2;
-    const yy = y * y2, yz = y * z2, zz = z * z2;
-    const wx = w * x2, wy = w * y2, wz = w * z2;
-    return [1 - (yy + zz), xy + wz, xz - wy, xy - wz, 1 - (xx + zz), yz + wx, xz + wy, yz - wx, 1 - (xx + yy)];
+  if (rot.length === 4) return quatToBasis(rot);
+  return quatToBasis(eulerToQuat(Number(rot[0]) || 0, Number(rot[1]) || 0, Number(rot[2]) || 0));
+}
+
+function resolveDecalScale(scale) {
+  if (scale == null) return [1, 1, 1];
+  if (typeof scale === 'number') {
+    const v = Number.isFinite(scale) ? Math.abs(scale) : 1;
+    return [v, v, v];
   }
-  const [rx = 0, ry = 0, rz = 0] = rot;
-  const cx = Math.cos(rx), sx = Math.sin(rx);
-  const cy = Math.cos(ry), sy = Math.sin(ry);
-  const cz = Math.cos(rz), sz = Math.sin(rz);
   return [
-    cy * cz, sx * sy * cz + cx * sz, -cx * sy * cz + sx * sz,
-    -cy * sz, -sx * sy * sz + cx * cz, cx * sy * sz + sx * cz,
-    sy, -sx * cy, cx * cy,
+    Math.abs(Number.isFinite(Number(scale[0])) ? Number(scale[0]) : 1),
+    Math.abs(Number.isFinite(Number(scale[1])) ? Number(scale[1]) : 1),
+    Math.abs(Number.isFinite(Number(scale[2])) ? Number(scale[2]) : 1),
   ];
 }
 
+function resolveDecalHalfExtents(d) {
+  if (d.halfExtents != null) {
+    if (typeof d.halfExtents === 'number') {
+      const h = Math.max(Math.abs(d.halfExtents) || 0.5, 1e-4);
+      return [h, h, h];
+    }
+    return [
+      Math.max(Math.abs(Number(d.halfExtents[0])) || 0.5, 1e-4),
+      Math.max(Math.abs(Number(d.halfExtents[1])) || 0.5, 1e-4),
+      Math.max(Math.abs(Number(d.halfExtents[2])) || 0.5, 1e-4),
+    ];
+  }
+  if (d.size != null) {
+    if (typeof d.size === 'number') {
+      const h = Math.max(Math.abs(d.size) * 0.5 || 0.5, 1e-4);
+      return [h, h, h];
+    }
+    return [
+      Math.max(Math.abs(Number(d.size[0])) * 0.5 || 0.5, 1e-4),
+      Math.max(Math.abs(Number(d.size[1])) * 0.5 || 0.5, 1e-4),
+      Math.max(Math.abs(Number(d.size[2])) * 0.5 || 0.5, 1e-4),
+    ];
+  }
+  return [0.5, 0.5, 0.5];
+}
+
 /**
- * Packs projected OBB decals into a GPU-ready Float32Array (128 bytes/decal):
- * invRow0..2 (world -> unit OBB [-0.5, 0.5]^3), albedoOpacity, pbrParams, boundsSphere, projAxisFade, meta.
+ * Packs visible projected OBB decals into a GPU-ready Float32Array (144 bytes/decal):
+ * invRow0..2 (world RTE -> unit OBB [-0.5, 0.5]^3), albedoOpacity, pbrParams, boundsSphere,
+ * projAxisPriority, emissiveData, meta(texLayer, flags, layerMask, aux).
  */
 export function packDecals(decals = [], rteOrigin = null) {
-  const list = [...decals].sort((a, b) => (a.priority ?? 0) - (b.priority ?? 0));
+  const list = [];
+  for (let i = 0; i < decals.length; i++) {
+    const d = decals[i];
+    if (d && d.visible !== false) list.push(d);
+  }
+  list.sort((a, b) => (a.priority ?? 0) - (b.priority ?? 0));
   const count = list.length;
-  const buf = new ArrayBuffer(Math.max(1, count) * DECAL_STRIDE_FLOATS * 4);
+  const buf = new ArrayBuffer(Math.max(1, count) * DECAL_STRIDE_BYTES);
   const f32 = new Float32Array(buf);
   const u32 = new Uint32Array(buf);
   const ox = Number(rteOrigin?.[0] || 0);
@@ -696,16 +753,20 @@ export function packDecals(decals = [], rteOrigin = null) {
     const d = list[i];
     const o = i * DECAL_STRIDE_FLOATS;
     const pos = d.position ?? d.pos ?? [0, 0, 0];
-    const px = pos[0] - ox;
-    const py = pos[1] - oy;
-    const pz = pos[2] - oz;
-    const he = d.halfExtents ?? (d.size ? [d.size[0] * 0.5, d.size[1] * 0.5, d.size[2] * 0.5] : [0.5, 0.5, 0.5]);
-    const sx = Math.max(he[0] * 2, 1e-4);
-    const sy = Math.max(he[1] * 2, 1e-4);
-    const sz = Math.max(he[2] * 2, 1e-4);
-    const b = eulerOrQuatToBasis(d.rotation ?? d.quat ?? d.rot);
+    const px = (Number(pos[0]) || 0) - ox;
+    const py = (Number(pos[1]) || 0) - oy;
+    const pz = (Number(pos[2]) || 0) - oz;
+    const baseHe = resolveDecalHalfExtents(d);
+    const sc = resolveDecalScale(d.scale);
+    const hx = Math.max(baseHe[0] * sc[0], 1e-4);
+    const hy = Math.max(baseHe[1] * sc[1], 1e-4);
+    const hz = Math.max(baseHe[2] * sc[2], 1e-4);
+    const sx = hx * 2;
+    const sy = hy * 2;
+    const sz = hz * 2;
+    const b = eulerOrQuatToBasis(d.quat ?? d.rotation ?? d.rot);
     // Orthonormal basis columns: rx=(b0,b1,b2), ry=(b3,b4,b5), rz=(b6,b7,b8)
-    // World (RTE) -> local OBB: dot(p - posRel, axis) / size
+    // World (RTE) -> local OBB [-0.5, 0.5]: dot(p - posRel, axis) / size
     const r0x = b[0] / sx, r0y = b[1] / sx, r0z = b[2] / sx;
     const r1x = b[3] / sy, r1y = b[4] / sy, r1z = b[5] / sy;
     const r2x = b[6] / sz, r2y = b[7] / sz, r2z = b[8] / sz;
@@ -714,25 +775,54 @@ export function packDecals(decals = [], rteOrigin = null) {
     f32[o + 4] = r1x; f32[o + 5] = r1y; f32[o + 6] = r1z; f32[o + 7] = -(r1x * px + r1y * py + r1z * pz);
     f32[o + 8] = r2x; f32[o + 9] = r2y; f32[o + 10] = r2z; f32[o + 11] = -(r2x * px + r2y * py + r2z * pz);
 
-    const col = d.color ?? [1, 1, 1];
-    f32[o + 12] = col[0]; f32[o + 13] = col[1]; f32[o + 14] = col[2]; f32[o + 15] = d.opacity ?? 1.0;
-    f32[o + 16] = d.roughness ?? 0.65;
-    f32[o + 17] = d.metallic ?? 0.0;
-    f32[o + 18] = d.normalStrength ?? 1.0;
-    f32[o + 19] = Math.cos(((d.fadeAngleDeg ?? 75) * Math.PI) / 180);
+    const col = d.color != null ? parseColorLinear(d.color, [1, 1, 1], 'decal color') : [1, 1, 1];
+    f32[o + 12] = col[0]; f32[o + 13] = col[1]; f32[o + 14] = col[2];
+    f32[o + 15] = clamp(Number(d.opacity ?? 1.0), 0, 1);
 
-    const boundR = Math.hypot(he[0], he[1], he[2]);
+    const texLayer = d.layerIndex != null && Number(d.layerIndex) >= 0 ? (Number(d.layerIndex) >>> 0) : 0xffffffff;
+    const texFlags = (d.texFlags ?? 0) & 31;
+    const hasMrTex = (texFlags & DECAL_FLAGS.HAS_MR_TEX) !== 0;
+    const hasEmTex = (texFlags & DECAL_FLAGS.HAS_EMISSIVE_TEX) !== 0;
+    const hasRough = d.roughness != null || hasMrTex;
+    const hasMetal = d.metallic != null || hasMrTex;
+    const em = d.emissive != null ? parseColorLinear(d.emissive, [0, 0, 0], 'decal emissive') : null;
+    const hasEm = em != null || hasEmTex;
+
+    const roughVal = d.roughness != null ? clamp(Number(d.roughness), 0.03, 0.98) : (hasMrTex ? 1.0 : 0.65);
+    const metalVal = d.metallic != null ? clamp(Number(d.metallic), 0, 1) : (hasMrTex ? 1.0 : 0.0);
+    const normalStr = clamp(Number(d.normalStrength ?? 1.0), 0, 4);
+    const fadeDeg = clamp(Number(d.fadeAngle ?? d.angleFade ?? d.fadeAngleDeg ?? 75), 0.5, 180);
+
+    f32[o + 16] = roughVal;
+    f32[o + 17] = metalVal;
+    f32[o + 18] = normalStr;
+    f32[o + 19] = Math.cos((fadeDeg * Math.PI) / 180);
+
+    const boundR = Math.hypot(hx, hy, hz);
     f32[o + 20] = px; f32[o + 21] = py; f32[o + 22] = pz; f32[o + 23] = boundR;
     // Projection normal axis (local +Y in world space)
     f32[o + 24] = b[3]; f32[o + 25] = b[4]; f32[o + 26] = b[5]; f32[o + 27] = d.priority ?? 0;
 
-    u32[o + 28] = (d.layerIndex ?? 0) >>> 0;
-    u32[o + 29] = (d.flags ?? 1) >>> 0;
-    u32[o + 30] = 0;
-    u32[o + 31] = 0;
+    if (em) {
+      f32[o + 28] = em[0]; f32[o + 29] = em[1]; f32[o + 30] = em[2]; f32[o + 31] = 1.0;
+    } else if (hasEmTex) {
+      f32[o + 28] = 1.0; f32[o + 29] = 1.0; f32[o + 30] = 1.0; f32[o + 31] = 1.0;
+    } else {
+      f32[o + 28] = 0; f32[o + 29] = 0; f32[o + 30] = 0; f32[o + 31] = 0;
+    }
+
+    const flags = (texLayer !== 0xffffffff ? texFlags : 0)
+      | (hasRough ? DECAL_FLAGS.WRITE_ROUGHNESS : 0)
+      | (hasMetal ? DECAL_FLAGS.WRITE_METALLIC : 0)
+      | (hasEm ? DECAL_FLAGS.WRITE_EMISSIVE : 0);
+    const layerMask = (d.layerMask == null ? 0xffffffff : d.layerMask) >>> 0;
+    u32[o + 32] = texLayer;
+    u32[o + 33] = flags >>> 0;
+    u32[o + 34] = layerMask;
+    u32[o + 35] = 0;
   }
 
-  return { buffer: buf, f32, count };
+  return { buffer: buf, f32, u32, count };
 }
 
 export class DecalManager {
@@ -740,8 +830,17 @@ export class DecalManager {
     this.maxDecals = Math.max(1, (opts.maxDecals ?? 256) | 0);
     this.decals = new Map();
     this.gpuBuffer = null;
+    this.uniformBuffer = null;
+    this._uniData = new ArrayBuffer(DECAL_UNIFORM_BYTES);
+    this._uniF32 = new Float32Array(this._uniData);
+    this._uniU32 = new Uint32Array(this._uniData);
+    this._uniRte = [NaN, NaN, NaN];
+    this._uniPickLen = -1;
+    this._uniDev = null;
+    this.version = 0;
     this.dirty = true;
     this.count = 0;
+    this._lastPackedF32 = null;
     this._ovPipe = null;
     this._ovBgl = null;
     this._ovUni = null;
@@ -751,30 +850,56 @@ export class DecalManager {
   }
 
   addDecal(desc) {
-    const id = String(desc.id ?? `decal_${this.decals.size}`);
+    const d = desc ?? {};
+    const id = String(d.id ?? `decal_${this.decals.size}`);
+    const pos = d.position ?? d.pos;
+    const rot = d.rotation ?? d.rot;
+    const he = resolveDecalHalfExtents(d);
+    const sc = resolveDecalScale(d.scale);
+    const color = d.color != null ? parseColorLinear(d.color, [1, 1, 1], `decal "${id}" color`) : [1, 1, 1];
+    const emissive = d.emissive != null ? parseColorLinear(d.emissive, [0, 0, 0], `decal "${id}" emissive`) : null;
+    const fadeDeg = clamp(Number(d.fadeAngle ?? d.angleFade ?? d.fadeAngleDeg ?? 75), 0.5, 180);
     const rec = {
       id,
-      position: desc.position ? [...desc.position] : [0, 0, 0],
-      rotation: desc.rotation ? [...desc.rotation] : [0, 0, 0],
-      halfExtents: desc.halfExtents ? [...desc.halfExtents] : [0.5, 0.5, 0.5],
-      color: desc.color ? [...desc.color] : [1, 1, 1],
-      opacity: desc.opacity ?? 1.0,
-      roughness: desc.roughness ?? 0.65,
-      metallic: desc.metallic ?? 0.0,
-      normalStrength: desc.normalStrength ?? 1.0,
-      fadeAngleDeg: desc.fadeAngleDeg ?? 75,
-      priority: desc.priority ?? 0,
-      layerIndex: desc.layerIndex ?? 0,
-      flags: desc.flags ?? 1,
+      position: pos ? [Number(pos[0]) || 0, Number(pos[1]) || 0, Number(pos[2]) || 0] : [0, 0, 0],
+      rotation: rot ? [...rot] : [0, 0, 0],
+      ...(d.quat ? { quat: [...d.quat] } : null),
+      halfExtents: he,
+      scale: sc,
+      color,
+      opacity: clamp(Number(d.opacity ?? 1.0), 0, 1),
+      roughness: d.roughness != null ? clamp(Number(d.roughness), 0.03, 0.98) : null,
+      metallic: d.metallic != null ? clamp(Number(d.metallic), 0, 1) : null,
+      normalStrength: d.normalStrength != null ? clamp(Number(d.normalStrength), 0, 4) : 1.0,
+      emissive,
+      fadeAngleDeg: fadeDeg,
+      priority: Number.isFinite(Number(d.priority)) ? Number(d.priority) : 0,
+      layerMask: (d.layerMask == null ? 0xffffffff : d.layerMask) >>> 0,
+      visible: d.visible !== false,
+      baseColorTexture: d.baseColorTexture ?? d.texture ?? null,
+      normalTexture: d.normalTexture ?? null,
+      metallicRoughnessTexture: d.metallicRoughnessTexture ?? null,
+      emissiveTexture: d.emissiveTexture ?? null,
+      layerIndex: d.layerIndex != null ? (Number(d.layerIndex) | 0) : -1,
+      texFlags: (d.texFlags ?? 0) >>> 0,
+      flags: (d.flags ?? 1) >>> 0,
     };
     this.decals.set(id, rec);
     this.dirty = true;
+    this._recountVisible();
     return rec;
+  }
+
+  _recountVisible() {
+    let n = 0;
+    for (const d of this.decals.values()) if (d.visible !== false) n++;
+    this.count = Math.min(n, this.maxDecals);
+    return this.count;
   }
 
   removeDecal(id) {
     const ok = this.decals.delete(String(id));
-    if (ok) this.dirty = true;
+    if (ok) { this.dirty = true; this._recountVisible(); }
     return ok;
   }
 
@@ -787,12 +912,50 @@ export class DecalManager {
   }
 
   pack(rteOrigin = null) {
-    return packDecals(this.listDecals().slice(0, this.maxDecals), rteOrigin);
+    const res = packDecals(this.listDecals().slice(0, this.maxDecals), rteOrigin);
+    this._lastPackedF32 = res.f32;
+    this.count = res.count;
+    return res;
+  }
+
+  /** Upload <= 16 KB uniform block (`u_decals` at `@group(3) @binding(11)`) for surface decal shading & clustering. */
+  uploadUniform(device, rteOrigin = null, pickMaskLen = 0) {
+    const ox = Number(rteOrigin?.[0] || 0), oy = Number(rteOrigin?.[1] || 0), oz = Number(rteOrigin?.[2] || 0);
+    const pmLen = Math.max(0, pickMaskLen | 0);
+    const rteChanged = ox !== this._uniRte[0] || oy !== this._uniRte[1] || oz !== this._uniRte[2];
+    const needsCreate = !this.uniformBuffer || this._uniDev !== device;
+    if (!this.dirty && !rteChanged && pmLen === this._uniPickLen && !needsCreate) {
+      return { buffer: this.uniformBuffer, count: this.count, changed: false };
+    }
+    if (needsCreate) {
+      try { this.uniformBuffer?.destroy(); } catch { /* gone with device */ }
+      this.uniformBuffer = device.createBuffer({
+        label: 'surface-decals-uniform',
+        size: DECAL_UNIFORM_BYTES,
+        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+      });
+      this._uniDev = device;
+    }
+    const { f32, count } = this.pack(rteOrigin);
+    const clamped = Math.min(count, DECAL_MAX_UNIFORM);
+    this._uniU32[0] = clamped >>> 0;
+    this._uniU32[1] = CLUSTER_DECAL_GRID_OFFSET >>> 0;
+    this._uniU32[2] = CLUSTER_PICK_MASK_OFFSET >>> 0;
+    this._uniU32[3] = pmLen >>> 0;
+    if (clamped > 0) this._uniF32.set(f32.subarray(0, clamped * DECAL_STRIDE_FLOATS), 4);
+    const writeBytes = 16 + clamped * DECAL_STRIDE_BYTES;
+    device.queue.writeBuffer(this.uniformBuffer, 0, this._uniData, 0, writeBytes);
+    this._uniRte[0] = ox; this._uniRte[1] = oy; this._uniRte[2] = oz;
+    this._uniPickLen = pmLen;
+    this.dirty = false;
+    this.count = clamped;
+    this.version++;
+    return { buffer: this.uniformBuffer, count: clamped, changed: true };
   }
 
   upload(device, rteOrigin = null) {
     const { buffer, count } = this.pack(rteOrigin);
-    const minBytes = Math.max(128, buffer.byteLength);
+    const minBytes = Math.max(DECAL_STRIDE_BYTES, buffer.byteLength);
     if (!this.gpuBuffer || this.gpuBuffer.size < minBytes) {
       try { this.gpuBuffer?.destroy(); } catch { /* gone with device */ }
       this.gpuBuffer = device.createBuffer({
@@ -877,14 +1040,233 @@ export class DecalManager {
 
   destroy() {
     try { this.gpuBuffer?.destroy(); } catch { /* gone with device */ }
+    try { this.uniformBuffer?.destroy(); } catch { /* gone with device */ }
     try { this._ovUni?.destroy(); } catch { /* gone with device */ }
     this.gpuBuffer = null;
+    this.uniformBuffer = null;
     this._ovUni = null;
     this._ovPipe = null;
     this._ovBgl = null;
+    this._uniDev = null;
+    this._lastPackedF32 = null;
     this.count = 0;
     this.decals.clear();
   }
+}
+
+const SURFACE_DECAL_STRUCTS = `struct SurfaceDecalGpu{invRow0:vec4f,invRow1:vec4f,invRow2:vec4f,albedoOpacity:vec4f,pbrParams:vec4f,boundsSphere:vec4f,projAxisPriority:vec4f,emissiveData:vec4f,layerFlags:vec4u};
+struct SurfaceDecalUniforms{info:vec4u,items:array<SurfaceDecalGpu,${DECAL_MAX_UNIFORM}>};`;
+
+// 16x9x32 clustered decal assignment compute shader: writes decal lists after the 2 MiB sun-tile reserve
+// at clusterGrid[CLUSTER_DECAL_GRID_OFFSET..+4607] and clusterIndices[CLUSTER_DECAL_INDEX_OFFSET..], never
+// touching light clusters [0..4607], Z-bounds meta [4608..4609], or sun tiles [4610..266753].
+export const CLUSTER_DECALS_WGSL = `${COMMON_WGSL}${G0_F}
+${SURFACE_DECAL_STRUCTS}
+@group(0)@binding(1)var<uniform>u_decals:SurfaceDecalUniforms;
+@group(0)@binding(2)var<storage,read_write>clusterGrid:array<vec2u>;
+@group(0)@binding(3)var<storage,read_write>clusterIndices:array<u32>;
+@compute @workgroup_size(64,1,1)fn cs_cluster_decals(@builtin(global_invocation_id)g:vec3u){
+  let ci=g.x;
+  if(ci>=${CLUSTER_COUNT}u){return;}
+  let cx=ci%16u;let cy=(ci/16u)%9u;let cz=min(ci/144u,31u);
+  let rV=u_frame.camRightNear.xyz;let uV=u_frame.camUpFar.xyz;
+  let rL=max(length(rV),1e-5);let uL=max(length(uV),1e-5);
+  let rU=rV/rL;let uU=uV/uL;
+  let fU=safeNormalize(u_frame.camFwdFov.xyz,vec3f(0.0,0.0,-1.0));
+  let zn=max(u_frame.camRightNear.w,0.01);let zfCam=max(u_frame.camUpFar.w,zn+1.0);
+  let m0=clusterGrid[4608u];let zBiasRaw=bitcast<f32>(m0.x);let zFarRaw=bitcast<f32>(m0.y);
+  let useMeta=zFarRaw>zBiasRaw&&zBiasRaw>=0.005;
+  let zBias=select(zn,zBiasRaw,useMeta);let zFar=select(zfCam,zFarRaw,useMeta);
+  let zr=max(zFar/max(zBias,0.01),1.001);
+  let z0=select(zBias*pow(zr,f32(cz-1u)*(1.0/31.0)),0.0,cz==0u);
+  let z1=select(zBias*pow(zr,f32(cz)*(1.0/31.0)),zBias,cz==0u);
+  let x0=(f32(cx)*0.125-1.0)*rL;let x1=(f32(cx+1u)*0.125-1.0)*rL;
+  let yt=(1.0-f32(cy)*(2.0/9.0))*uL;let yb=(1.0-f32(cy+1u)*(2.0/9.0))*uL;
+  let wR=vec3f(u_frame.viewProj[0].w,u_frame.viewProj[1].w,u_frame.viewProj[2].w);
+  let isOrtho=dot(wR,wR)<1e-8;
+  let mn=vec3f(min(x0*z0,x0*z1),min(yb*z0,yb*z1),z0);
+  let mx=vec3f(max(x1*z0,x1*z1),max(yt*z0,yt*z1),z1);
+  let tx0=f32(cx)*0.125-1.0;let tx1=f32(cx+1u)*0.125-1.0;
+  let ty1=1.0-f32(cy)*(2.0/9.0);let ty0=1.0-f32(cy+1u)*(2.0/9.0);
+  let oxS=length(vec3f(u_frame.viewProj[0].x,u_frame.viewProj[1].x,u_frame.viewProj[2].x));
+  let oyS=length(vec3f(u_frame.viewProj[0].y,u_frame.viewProj[1].y,u_frame.viewProj[2].y));
+  let nL=normalize(vec2f(1.0,-x0));let nR=normalize(vec2f(-1.0,x1));
+  let nB=normalize(vec2f(1.0,-yb));let nT=normalize(vec2f(-1.0,yt));
+  let tot=min(u_decals.info.x,${DECAL_MAX_UNIFORM}u);
+  let bs=${CLUSTER_DECAL_INDEX_OFFSET}u+ci*${CLUSTER_MAX_DECALS}u;
+  var cn=0u;
+  for(var j=0u;j<tot;j++){
+    let spW=u_decals.items[j].boundsSphere;
+    let rn=max(spW.w,1e-4);
+    var hit=false;
+    if(isOrtho){
+      let cNdc=(u_frame.viewProj*vec4f(spW.xyz,1.0)).xy;
+      let rxN=oxS*rn;let ryN=oyS*rn;
+      hit=cNdc.x+rxN>=tx0&&cNdc.x-rxN<=tx1&&cNdc.y+ryN>=ty0&&cNdc.y-ryN<=ty1;
+    }else{
+      let rl=spW.xyz-u_frame.camPosTime.xyz;
+      let sp=vec3f(dot(rl,rU),dot(rl,uU),dot(rl,fU));
+      if(sp.z+rn>=z0&&sp.z-rn<=z1&&sp.x*nL.x+sp.z*nL.y>=-rn&&sp.x*nR.x+sp.z*nR.y>=-rn&&sp.y*nB.x+sp.z*nB.y>=-rn&&sp.y*nT.x+sp.z*nT.y>=-rn){
+        let d=sp-clamp(sp,mn,mx);
+        hit=dot(d,d)<=rn*rn;
+      }
+    }
+    if(hit&&cn<${CLUSTER_MAX_DECALS}u){
+      clusterIndices[bs+cn]=j;
+      cn+=1u;
+    }
+  }
+  clusterGrid[${CLUSTER_DECAL_GRID_OFFSET}u+ci]=vec2u(bs,cn);
+}`;
+
+const SURFACE_DECAL_WGSL_BODY = `${SURFACE_DECAL_STRUCTS}
+@group(3)@binding(11)var<uniform>u_decals:SurfaceDecalUniforms;
+struct G4DecalOut{al:vec3f,N:vec3f,rg:f32,mt:f32,em:vec3f};
+fn g4DecalMask(pid:u32)->u32{
+  let pmLen=u_decals.info.w;
+  if(pmLen==0u){return 1u;}
+  let pi=pid&0xfffffu;
+  let off=u_decals.info.z+pi;
+  if(pi<pmLen&&off<arrayLength(&clusterIndices)){return clusterIndices[off];}
+  return 1u;
+}
+fn g4ApplyDecals(wp:vec3f,clipXY:vec2f,clipZ:f32,Ng:vec3f,NIn:vec3f,dx:vec3f,dy:vec3f,alIn:vec3f,rgIn:f32,mtIn:f32,emIn:vec3f,pid:u32)->G4DecalOut{
+  var al=alIn;var N=NIn;var rg=rgIn;var mt=mtIn;var em=emIn;
+  let tot=min(u_decals.info.x,${DECAL_MAX_UNIFORM}u);
+  if(tot==0u){return G4DecalOut(al,N,rg,mt,em);}
+  let uv=clamp(clipXY*u_frame.viewport.zw,vec2f(0.0),vec2f(0.999999));
+  let zn=max(u_frame.camRightNear.w,0.01);let zf0=max(u_frame.camUpFar.w,zn+1.0);
+  let lz=rzLin(clipZ,zn,zf0);
+  let m0=clusterGrid[4608u];let m1=clusterGrid[4609u];
+  let z0=bitcast<f32>(m0.x);let z1=bitcast<f32>(m0.y);
+  let uM=z1>z0&&z0>=0.005;
+  let zb=select(zn,z0,uM);let zf=select(zf0,z1,uM);
+  let zs=select(31.0/log(max(zf/max(zb,0.01),1.001)),bitcast<f32>(m1.x),uM);
+  let wR=vec3f(u_frame.viewProj[0].w,u_frame.viewProj[1].w,u_frame.viewProj[2].w);
+  let isOrtho=dot(wR,wR)<1e-8;
+  if(!isOrtho&&uM&&m1.y==0u&&lz>zf){return G4DecalOut(al,N,rg,mt,em);}
+  let cz=select(select(min(1u+u32(max(log(max(lz/max(zb,0.01),1.0))*zs,0.0)),31u),0u,lz<zb),0u,isOrtho);
+  let gridIdx=u_decals.info.y+min(u32(uv.x*16.0),15u)+min(u32(uv.y*9.0),8u)*16u+cz*144u;
+  if(gridIdx>=arrayLength(&clusterGrid)){return G4DecalOut(al,N,rg,mt,em);}
+  let cl=clusterGrid[gridIdx];
+  let cnt=min(cl.y,${CLUSTER_MAX_DECALS}u);
+  if(cnt==0u){return G4DecalOut(al,N,rg,mt,em);}
+  let rMask=g4DecalMask(pid);
+  let p4=vec4f(wp,1.0);
+  let aLayers0=textureNumLayers(albedoTex);let aLayers1=textureNumLayers(extAlbedoTex);
+  let nLayers0=textureNumLayers(normalTex);let nLayers1=textureNumLayers(extNormalTex);
+  let oLayers0=textureNumLayers(ormTex);let oLayers1=textureNumLayers(extOrmTex);
+  for(var k=0u;k<cnt;k++){
+    let idxPos=cl.x+k;
+    if(idxPos>=arrayLength(&clusterIndices)){break;}
+    let di=clusterIndices[idxPos];
+    if(di>=tot){continue;}
+    let d=u_decals.items[di];
+    if((rMask&d.layerFlags.z)==0u){continue;}
+    let lp=vec3f(dot(d.invRow0,p4),dot(d.invRow1,p4),dot(d.invRow2,p4));
+    if(abs(lp.x)>0.5||abs(lp.y)>0.5||abs(lp.z)>0.5){continue;}
+    let pAxis=safeNormalize(d.projAxisPriority.xyz,vec3f(0.0,1.0,0.0));
+    let angCos=abs(dot(Ng,pAxis));
+    let cosF=d.pbrParams.w;
+    let loC=min(cosF,0.999);
+    let angFade=select(smoothstep(loC,min(loC+0.15,1.0),angCos),1.0,cosF<=-0.999);
+    let yFade=1.0-smoothstep(0.42,0.5,abs(lp.y));
+    var a=d.albedoOpacity.a*angFade*yFade;
+    if(a<=0.001){continue;}
+    let fl=d.layerFlags.y;let ly=d.layerFlags.x;let hasTex=ly!=0xffffffffu;let uExt=(fl&16u)!=0u;
+    let duv=lp.xz+vec2f(0.5);
+    let dux=vec2f(dot(d.invRow0.xyz,dx),dot(d.invRow2.xyz,dx));
+    let duy=vec2f(dot(d.invRow0.xyz,dy),dot(d.invRow2.xyz,dy));
+    var dAlb=d.albedoOpacity.rgb;
+    if(hasTex&&(fl&1u)!=0u&&ly<select(aLayers0,aLayers1,uExt)){
+      var sa:vec4f;
+      if(uExt){sa=textureSampleGrad(extAlbedoTex,texSampler,duv,ly,dux,duy);}
+      else{sa=textureSampleGrad(albedoTex,texSampler,duv,ly,dux,duy);}
+      dAlb*=sa.rgb;a*=sa.a;
+    }
+    a=clamp(a,0.0,1.0);
+    if(a<=0.001){continue;}
+    al=mix(al,dAlb,a);
+    var dOrm=vec4f(1.0);
+    if(hasTex&&(fl&4u)!=0u&&ly<select(oLayers0,oLayers1,uExt)){
+      if(uExt){dOrm=textureSampleGrad(extOrmTex,texSampler,duv,ly,dux,duy);}
+      else{dOrm=textureSampleGrad(ormTex,texSampler,duv,ly,dux,duy);}
+    }
+    if((fl&32u)!=0u){rg=mix(rg,clamp(d.pbrParams.x*dOrm.g,0.03,0.98),a);}
+    if((fl&64u)!=0u){mt=mix(mt,clamp(d.pbrParams.y*dOrm.b,0.0,1.0),a);}
+    if(hasTex&&(fl&2u)!=0u&&d.pbrParams.z>0.001&&ly<select(nLayers0,nLayers1,uExt)){
+      var sn:vec2f;
+      if(uExt){sn=textureSampleGrad(extNormalTex,texSampler,duv,ly,dux,duy).xy;}
+      else{sn=textureSampleGrad(normalTex,texSampler,duv,ly,dux,duy).xy;}
+      let dxy=sn*2.0-1.0;
+      let dn=vec3f(dxy,sqrt(max(1.0-dot(dxy,dxy),0.0025)));
+      let dT0=safeNormalize(d.invRow0.xyz,vec3f(1.0,0.0,0.0));
+      let dT=safeNormalize(dT0-Ng*dot(dT0,Ng),safeNormalize(cross(select(vec3f(0.0,1.0,0.0),vec3f(1.0,0.0,0.0),abs(Ng.y)>0.9),Ng),vec3f(1.0,0.0,0.0)));
+      let dB0=safeNormalize(d.invRow2.xyz,vec3f(0.0,0.0,1.0));
+      let dB=cross(Ng,dT)*select(1.0,-1.0,dot(cross(Ng,dT),dB0)<0.0);
+      let dNs=d.pbrParams.z;
+      let dNw=safeNormalize(dT*(dn.x*dNs)+dB*(dn.y*dNs)+N*max(dn.z,0.05),N);
+      N=safeNormalize(mix(N,dNw,a),Ng);
+    }
+    if((fl&128u)!=0u){
+      var dEm=d.emissiveData.rgb;
+      if(hasTex&&(fl&8u)!=0u&&(ly+1u)<select(aLayers0,aLayers1,uExt)){
+        if(uExt){dEm*=textureSampleGrad(extAlbedoTex,texSampler,duv,ly+1u,dux,duy).rgb;}
+        else{dEm*=textureSampleGrad(albedoTex,texSampler,duv,ly+1u,dux,duy).rgb;}
+      }
+      em=mix(em,dEm,a);
+    }
+  }
+  return G4DecalOut(al,N,rg,mt,em);
+}
+`;
+
+const TERRAIN_EXTRA_G0 = `@group(0)@binding(2)var albedoTex:texture_2d_array<f32>;@group(0)@binding(3)var normalTex:texture_2d_array<f32>;@group(0)@binding(4)var ormTex:texture_2d_array<f32>;@group(0)@binding(5)var texSampler:sampler;@group(0)@binding(9)var<storage,read>clusterGrid:array<vec2u>;@group(0)@binding(10)var<storage,read>clusterIndices:array<u32>;@group(0)@binding(14)var extAlbedoTex:texture_2d_array<f32>;@group(0)@binding(15)var extNormalTex:texture_2d_array<f32>;@group(0)@binding(16)var extOrmTex:texture_2d_array<f32>;\n`;
+
+const PBR_SHADE_SIG = 'fn shadePbrSurfaceEx(i:PbrVsOut,m:MaterialGpu,Ng:vec3f,N:vec3f,dx:vec3f,dy:vec3f,ux:vec2f,uy:vec2f,alIn:vec3f,rgIn:f32,mt:f32,ccIn:f32,crIn:f32,ao:f32,em:vec3f,vT:vec3f,vB:vec3f,hasVT:bool,anMap:vec3f)->vec4f{';
+const PBR_SHADE_SIG_DC = 'fn shadePbrSurfaceEx(i:PbrVsOut,m:MaterialGpu,Ng:vec3f,NIn:vec3f,dx:vec3f,dy:vec3f,ux:vec2f,uy:vec2f,alIn:vec3f,rgIn:f32,mtIn:f32,ccIn:f32,crIn:f32,ao:f32,emIn:vec3f,vT:vec3f,vB:vec3f,hasVT:bool,anMap:vec3f)->vec4f{';
+const PBR_SHADE_VARS = 'let wp=i.worldPos;var al=alIn;var rg=clamp(rgIn,0.03,0.98);var cc=ccIn;var cr=crIn;';
+const PBR_SHADE_VARS_DC = `${PBR_SHADE_VARS}var N=NIn;var mt=mtIn;var em=emIn;if(u_decals.info.x>0u){let g4_dc=g4ApplyDecals(wp,i.clip.xy,i.clip.z,Ng,N,dx,dy,al,rg,mt,em,i.pickId);al=g4_dc.al;N=g4_dc.N;rg=g4_dc.rg;mt=g4_dc.mt;em=g4_dc.em;}`;
+
+/**
+ * Inject clustered surface decals (`@group(3) @binding(11) u_decals`) BEFORE lighting into any
+ * PBR, skinned, scatter, defineMaterial, culled, meshlet (forward or VisBuffer), or CDLOD terrain shader.
+ * Preserves cold startup shader size (0 bytes when off) and all light-cookies / strands / SSSS patch anchors.
+ */
+export function injectSurfaceDecalsWgsl(code) {
+  if (!code || code.includes('fn g4ApplyDecals(')) return code;
+  if (code.includes(PBR_SHADE_SIG) && code.includes(PBR_SHADE_VARS)) {
+    let out = code
+      .replace(PBR_SHADE_SIG, `${SURFACE_DECAL_WGSL_BODY}${PBR_SHADE_SIG_DC}`)
+      .replace(PBR_SHADE_VARS, PBR_SHADE_VARS_DC);
+    if (out.includes('let base=i.vCol.rgb*m.baseColorRough.rgb*sampleColor.rgb;')) {
+      out = out
+        .replace('let n=safeNormalize(i.worldNorm,vec3f(0.,1.,0.));', 'let n0=safeNormalize(i.worldNorm,vec3f(0.,1.,0.));var n=n0;var g4_lBase=i.vCol.rgb*m.baseColorRough.rgb*sampleColor.rgb;var g4_lEm=m.emissiveStrength.rgb*m.emissiveStrength.w;if(u_decals.info.x>0u){let g4_ld=g4ApplyDecals(i.worldPos,i.clip.xy,i.clip.z,n0,n,dx,dy,g4_lBase,0.7,0.0,g4_lEm,i.pickId);g4_lBase=g4_ld.al;n=g4_ld.N;g4_lEm=g4_ld.em;}')
+        .replace('let base=i.vCol.rgb*m.baseColorRough.rgb*sampleColor.rgb;', 'let base=g4_lBase;')
+        .replace('let lit=flux*gloss+base*(indirect+direct)+m.emissiveStrength.rgb*m.emissiveStrength.w;', 'let lit=flux*gloss+base*(indirect+direct)+g4_lEm;');
+    }
+    return out;
+  }
+  if (code.includes('fn evalTerrainColor(i: TerrainVsOut) -> vec4f {')) {
+    return code
+      .replace('fn evalTerrainColor(i: TerrainVsOut) -> vec4f {', `${TERRAIN_EXTRA_G0}${SURFACE_DECAL_WGSL_BODY}fn evalTerrainColor(i: TerrainVsOut) -> vec4f {`)
+      .replace(
+        '  if (i.tMeta.x > 0.5) { discard; }\n  let N = safeNormalize(i.worldNorm, vec3f(0.0, 1.0, 0.0));',
+        '  let g4_dx = dpdx(i.worldPos);\n  let g4_dy = dpdy(i.worldPos);\n  if (i.tMeta.x > 0.5) { discard; }\n  let Ng = safeNormalize(i.worldNorm, vec3f(0.0, 1.0, 0.0));\n  var N = Ng;',
+      )
+      .replace(
+        '  let rg = clamp(mix(u_terrain.biomeLow.w, 0.92, rockW) - snowW * 0.18, 0.08, 0.98);\n  let ao = clamp(0.75 + 0.25 * N.y, 0.25, 1.0);',
+        '  var rg = clamp(mix(u_terrain.biomeLow.w, 0.92, rockW) - snowW * 0.18, 0.08, 0.98);\n  var mt = 0.0;\n  var em = vec3f(0.0);\n  if (u_decals.info.x > 0u) {\n    let g4_dc = g4ApplyDecals(wp, i.clip.xy, i.clip.z, Ng, N, g4_dx, g4_dy, al, rg, mt, em, 0u);\n    al = g4_dc.al; N = g4_dc.N; rg = g4_dc.rg; mt = g4_dc.mt; em = g4_dc.em;\n  }\n  let ao = clamp(0.75 + 0.25 * N.y, 0.25, 1.0);',
+      )
+      .replace('  let F0 = vec3f(0.04);', '  let F0 = mix(vec3f(0.04), al, mt);')
+      .replace(
+        '  let dirRd = ((vec3f(1.0) - F) * al * INV_PI + F * (dGgx(nh, a) * vGgx(nv, max(nl, 1e-4), a))) * (nl * u_frame.sunDirPower.w * sh) * u_frame.sunColorAmb.rgb;',
+        '  let dirRd = ((vec3f(1.0) - F) * (1.0 - mt) * al * INV_PI + F * (dGgx(nh, a) * vGgx(nv, max(nl, 1e-4), a))) * (nl * u_frame.sunDirPower.w * sh) * u_frame.sunColorAmb.rgb;',
+      )
+      .replace('  let indRd = al * di * (ap * ao);', '  let indRd = (1.0 - mt) * al * di * (ap * ao);')
+      .replace('  let rd = applyAerialFog(max(dirRd + indRd, vec3f(0.0)), wp, u_frame);', '  let rd = applyAerialFog(max(dirRd + indRd + em, vec3f(0.0)), wp, u_frame);');
+  }
+  return code;
 }
 
 // Clustered projected OBB decal application reusing 16x9x16 Z-binned tile clusters.
@@ -897,6 +1279,7 @@ struct DecalGpu {
   pbrParams: vec4f,
   boundsSphere: vec4f,
   projAxisPriority: vec4f,
+  emissiveData: vec4f,
   layerFlags: vec4u,
 };
 
@@ -974,6 +1357,7 @@ struct DecalGpu {
   pbrParams: vec4f,
   boundsSphere: vec4f,
   projAxisPriority: vec4f,
+  emissiveData: vec4f,
   layerFlags: vec4u,
 };
 @group(0) @binding(1) var depthTex: texture_depth_2d;

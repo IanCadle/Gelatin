@@ -5,7 +5,7 @@ import { AREA_LIGHTS_BIT, traitBits, traitConstants, filterStageConstants, remem
 import { SHADOW_WGSL, SHADOW_OPAQUE_WGSL, SKY_WGSL, PBR_MESH_WGSL, PBR_DIRECT_MESH_WGSL } from './shaders-core.mjs';
 
 const HDRI_TRAIT_BIT = traitBits({ HDRI: true }), KHR_EXT_BIT = traitBits({ KHR_EXT: true }), CLIP_TRAIT_BIT = traitBits({ CLIP: true }), LIGHTMAP_BIT = traitBits({ LIGHTMAP: true }), LIGHT_EXT_BIT = traitBits({ LIGHT_EXT: true });
-const TRIM_FS_RE = /^fs_(pbr|sky|meshlet|glass|wboit_accum|shadow_catcher)/;
+const TRIM_FS_RE = /^fs_(pbr|sky|meshlet|terrain|glass|wboit_accum|shadow_catcher)/;
 const GBUF_KEY_RE = /^(sky|w|gS?[BF](CW)?|p(O|C|D)(CW)?|pLine|pLineStrip|pPoint|pS[OCD](CW)?|pSc([OCD]|Leaf))$/;
 const GBUF_FIELD_RE = / (opaque|cutout)(CW)?$/;
 const GBUF_CLEAR_FS_RE = /^(fs_water|fs_glass_front|fs_glass_back|fs_terrain)$/;
@@ -15,8 +15,8 @@ const GBUF_EXTRA_CLEAR = /* @__PURE__ */ Object.freeze([{ format: 'rgba8unorm', 
 const ZERO_ALPHA_BLEND = /* @__PURE__ */ Object.freeze({ srcFactor: 'zero', dstFactor: 'zero', operation: 'add' });
 const MATERIAL_BITS = /* @__PURE__ */ traitBits({ ANISO: 1, COAT: 1, SSS: 1, PICTURES: 1, TRIPLANAR: 1, KHR_EXT: 1 });
 const TRAIT_SPAN = 4294967296;
-/** Integer pipeline-key span per shader name (`2^39`): `_key()` packs and `_evictFieldKey()` unpacks with this one constant. */
-export const KEY_SPAN = 549755813888;
+/** Integer pipeline-key span per shader name (`2^40`): `_key()` packs and `_evictFieldKey()` unpacks with this one constant. */
+export const KEY_SPAN = 1099511627776;
 /** Shared 16-bit depth-stencil state for built-in and custom (`addShadowPass`) shadow casters (kept identical for sun and lamp shadows). */
 export const SHADOW_DEPTH_STENCIL = /* @__PURE__ */ Object.freeze({
   format: 'depth16unorm',
@@ -337,7 +337,8 @@ export class Pipelines {
     this.device = device; this.onReady = onReady; this.msaa = msaa; this.swapFormat = swapFormat; this.depthFormat = depthFormat;
     this.maxFieldPipelines = Math.max(8, maxFieldPipelines | 0);
     this.layouts = layouts ?? createLayouts(device);
-    this.ddgiWgsl = ''; this._lmInject = null; this._lxInject = null; this._svInject = null; this._alInject = null; this._sunVisActive = false; this._contactShadowActive = false;
+    this.ddgiWgsl = ''; this._lmInject = null; this._lxInject = null; this._svInject = null; this._alInject = null; this._dcInject = null;
+    this._sunVisActive = false; this._contactShadowActive = false; this._decalsActive = false;
     this._gbufInject = null; this._gbufClearInject = null; this._gbufActive = false;
     this._extLayouts = new Map(); this._g3Layouts = new Map(); this._g3MaskOf = new WeakMap(); this._cacheGen = 0;
     if (this.layouts?.lightExt) { this._g3Layouts.set(1, this.layouts.lightExt); this._g3MaskOf.set(this.layouts.lightExt, 1); }
@@ -372,6 +373,8 @@ export class Pipelines {
   setSunVisInjector(fn) { if (this._svInject !== fn) { this._svInject = fn; if (this._sunVisActive) this._dropSunVisCaches(true); } }
   setSunVisActive(on) { const v = Boolean(on); if (this._sunVisActive !== v) { this._sunVisActive = v; this._dropSunVisCaches(false); } }
   setContactShadowActive(on) { const v = Boolean(on); if (this._contactShadowActive !== v) { this._contactShadowActive = v; this._dropSunVisCaches(false); } }
+  setDecalsInjector(fn) { if (this._dcInject !== fn) { this._dcInject = fn; if (this._decalsActive) this._dropDecalCaches(true); } }
+  setDecalsActive(on) { const v = Boolean(on); if (this._decalsActive !== v) { this._decalsActive = v; this._dropDecalCaches(false); } }
   setGbufInjector(fn) {
     if (this._gbufInject !== fn) {
       this._gbufInject = fn;
@@ -397,8 +400,13 @@ export class Pipelines {
     else { this._lastTrimmed.clear(); this._gbufLastTrimmed.clear(); this._cacheGen++; }
     this._dropSurfaceReady();
   }
+  _dropDecalCaches(clearSmall = true) {
+    if (clearSmall) { this._clearCaches(); this.rtts.clear(); }
+    else { this._lastTrimmed.clear(); this._gbufLastTrimmed.clear(); this._cacheGen++; }
+    this._dropSurfaceReady();
+  }
   ensureGroup3Layout(mask) {
-    const m = mask & 31;
+    const m = mask & 63;
     if (!m) return null;
     const l = this.layouts;
     if (m === 1) { if (l.lightExt) this._g3MaskOf.set(l.lightExt, 1); return l.lightExt; }
@@ -422,19 +430,21 @@ export class Pipelines {
       if (m & 4) entries.push({ binding: 8, visibility: F, texture: { sampleType: 'depth', viewDimension: '2d' } });
       if (m & 8) entries.push({ binding: 9, visibility: F, buffer: { type: 'uniform' } });
       if (m & 16) entries.push({ binding: 10, visibility: F, texture: { sampleType: 'float', viewDimension: '2d-array' } });
+      if (m & 32) entries.push({ binding: 11, visibility: F, buffer: { type: 'uniform' } });
       g3 = this.device.createBindGroupLayout({ label: `g3-bgl-m${m}`, entries });
       this._g3Layouts.set(m, g3);
       this._g3MaskOf.set(g3, m);
       if (m === 2) l.domVis = g3;
       else if (m === 3) l.lxDomVis = g3;
       else if (m === 4) l.csVis = g3;
+      else if (m === 32) l.decals = g3;
     }
     return g3;
   }
   _ensureGroup3Layout(mask) { return this.ensureGroup3Layout(mask); }
   _group3Layout(mask) { return this.ensureGroup3Layout(mask); }
-  _extLayoutFor(base, lx = true, sv = false, cs = false, al = 0) {
-    const mode = (lx ? 1 : 0) | (sv ? 2 : 0) | (cs ? 4 : 0) | (al ? (8 | (al > 1 ? 16 : 0)) : 0);
+  _extLayoutFor(base, lx = true, sv = false, cs = false, al = 0, dc = false) {
+    const mode = (lx ? 1 : 0) | (sv ? 2 : 0) | (cs ? 4 : 0) | (al ? (8 | (al > 1 ? 16 : 0)) : 0) | (dc ? 32 : 0);
     if (!mode) return base;
     let byM = this._extLayouts.get(base);
     if (!byM) this._extLayouts.set(base, (byM = []));
@@ -460,7 +470,7 @@ export class Pipelines {
   getCachedGroup3(layout) { return layout ? (this._group3Cache.get(layout) ?? null) : null; }
 
   _leanKind(k, traits) {
-    if (traits < 0 || this._sunVisActive || this._contactShadowActive) return 0;
+    if (traits < 0 || this._sunVisActive || this._contactShadowActive || this._decalsActive) return 0;
     if ((/^p(O|D)(CW)?Direct$/.test(k) || /^pSc[OD]Direct$/.test(k)) && (traits & LEAN_DIRECT_FORBIDDEN) === 0) return k.startsWith('pSc') ? 2 : 1;
     if (k === 'skyDirect' && (traits & LEAN_SKY_FORBIDDEN) === 0) return 3;
     return (k === 'shO' || k === 'shOCW' || k === 'shD') && (this.simpleFlags & 5) === 5 ? 4 : 0;
@@ -506,13 +516,13 @@ export class Pipelines {
     return (traits & ~HDRI_TRAIT_BIT) >>> 0;
   }
 
-  /** Integer key `(nameId * 2^39) + (flags * 2^32) + effTraits` (32 unsigned trait bits + simpleFlags + lean + sunVis + untrimmed + contactShadow, zero collision). */
+  /** Integer key `(nameId * 2^40) + (flags * 2^32) + effTraits` (32 unsigned trait bits + simpleFlags + lean + sunVis + untrimmed + contactShadow + decals, zero collision). */
   _key(name, traits) {
     let id = this._nameIds.get(name);
     if (id === undefined) { id = this._nextId++; this._nameIds.set(name, id); }
     const isLean = this._isLeanCandidate(name, traits);
     const eff = this._effTraits(name, traits);
-    const flags = (this._contactShadowActive ? 64 : 0) + (this._sunVisActive ? 16 : 0) + (eff < 0 ? 32 : ((this.simpleFlags & 7) + (isLean ? 8 : 0)));
+    const flags = (this._decalsActive ? 128 : 0) + (this._contactShadowActive ? 64 : 0) + (this._sunVisActive ? 16 : 0) + (eff < 0 ? 32 : ((this.simpleFlags & 7) + (isLean ? 8 : 0)));
     return id * KEY_SPAN + flags * TRAIT_SPAN + (eff < 0 ? 0 : (eff >>> 0));
   }
 
@@ -529,7 +539,7 @@ export class Pipelines {
     return false;
   }
 
-  _desc(fn, traits = this.traits, svOn = this._sunVisActive, csOn = this._contactShadowActive, gbufOn = false) {
+  _desc(fn, traits = this.traits, svOn = this._sunVisActive, csOn = this._contactShadowActive, gbufOn = false, dcOn = this._decalsActive) {
     if (!fn.code) {
       const d0 = fn();
       if (gbufOn && d0?.fragment?.targets?.length === 1) {
@@ -538,13 +548,14 @@ export class Pipelines {
       return d0;
     }
     const hasTraits = traits >= 0;
-    let code = fn.code, ch = false, lx = false, sv = false, cs = false, al = 0, gbTargets = null;
+    let code = fn.code, ch = false, lx = false, sv = false, cs = false, al = 0, dc = false, gbTargets = null;
     if (hasTraits && (traits & CLIP_TRAIT_BIT) && code.includes('/*G4_CLIP*/')) { code = injectClipWgsl(code); ch = true; }
     if (hasTraits && (traits & LIGHTMAP_BIT) && this._lmInject && code.includes('/*G4_LIGHTMAP*/')) { code = this._lmInject(code); ch = true; }
     const lxWant = Boolean(hasTraits && (traits & LIGHT_EXT_BIT) && this._lxInject && code.includes('/*G4_LEXT*/'));
     const svWant = Boolean(svOn && this._svInject && fn.fs !== 'fs_meshlet' && (code.includes('fn shadePbrSurfaceEx(') || code.includes('@fragment fn fs_shadow_catcher(')));
     const csWant = Boolean(csOn && !fn.noContactShadows && !/^(fs_meshlet|.*_direct)$/.test(fn.fs || '') && (code.includes('fn shadePbrSurfaceEx(') || code.includes('fn leafLight(') || code.includes('fn evalTerrainColor(') || code.includes('@fragment fn fs_shadow_catcher(')));
     const alWant = Boolean(hasTraits && (traits & AREA_LIGHTS_BIT) && this._alInject && !/^(fs_meshlet|fs_water)/.test(fn.fs || '') && code.includes('fn shadePbrSurfaceEx('));
+    const dcWant = Boolean(dcOn && this._dcInject && (code.includes('fn shadePbrSurfaceEx(') || code.includes('fn evalTerrainColor(')));
     const maxTex = this.device?.limits?.maxSampledTexturesPerShaderStage ?? 16;
     const slotPlan = (lxWant || svWant || csWant || alWant)
       ? resolveOptionalTextureSlots(maxTex, fn.extTexCount ?? 0, { contactShadows: csWant, areaLights: alWant, lightCookies: lxWant, strandDom: svWant })
@@ -560,6 +571,10 @@ export class Pipelines {
     if (slotPlan?.contactShadows) {
       const nxt = injectContactShadowWgsl(code);
       if (nxt !== code) { code = nxt; ch = true; cs = true; }
+    }
+    if (dcWant && this._dcInject) {
+      const nxt = this._dcInject(code);
+      if (nxt !== code) { code = nxt; ch = true; dc = true; }
     }
     if (alWant && this._alInject) {
       const useLut = Boolean(slotPlan?.areaLights);
@@ -582,7 +597,7 @@ export class Pipelines {
       }
     }
     const desc = ch ? fn(this._mod(code)) : fn();
-    let out = (lx || sv || cs || al) ? { ...desc, layout: this._extLayoutFor(desc.layout, lx, sv, cs, al) } : desc;
+    let out = (lx || sv || cs || al || dc) ? { ...desc, layout: this._extLayoutFor(desc.layout, lx, sv, cs, al, dc) } : desc;
     if (gbTargets && out.fragment?.targets?.length === 1) {
       const t0 = gbClearBack && out.fragment.targets[0]?.blend
         ? { ...out.fragment.targets[0], blend: { ...out.fragment.targets[0].blend, alpha: ZERO_ALPHA_BLEND } }
@@ -634,8 +649,8 @@ export class Pipelines {
 
   /** Compile a list of pipelines in the background. Rejects when one fails, after saying so. */
   ensure(names) {
-    const sv = this._sunVisActive, cs = this._contactShadowActive, gba = this._gbufActive;
-    const g3Tag = (sv ? 1 : 0) | (cs ? 2 : 0);
+    const sv = this._sunVisActive, cs = this._contactShadowActive, dc = this._decalsActive, gba = this._gbufActive;
+    const g3Tag = (sv ? 1 : 0) | (cs ? 2 : 0) | (dc ? 4 : 0);
     return Promise.all(names.filter((k) => !(gba && this._isGbufKey(k) ? this._gbufReady : this.ready).has(k)).map((k) => {
       const gb = gba && this._isGbufKey(k);
       const bk = `${k}${g3Tag ? `\0g${g3Tag}` : ''}${gb ? '\0gb' : ''}`;
@@ -645,10 +660,10 @@ export class Pipelines {
           if (gb && (!this._gbufInject || !this._gbufClearInject)) await this._ensureDescribed('comp');
           const ok = await this._ensureDescribed(k);
           if (!ok) { this.building.delete(bk); return; }
-          const { _c: compute, ...desc } = this._desc(this.described[k], this.traits, sv, cs, gb);
+          const { _c: compute, ...desc } = this._desc(this.described[k], this.traits, sv, cs, gb, dc);
           const made = await (compute ? this.device.createComputePipelineAsync(desc) : this.device.createRenderPipelineAsync(desc));
           if (!compute) { this.tagPipeline(made, desc.layout); await this._probeDepthBundle(desc, made); }
-          if (this._sunVisActive === sv && this._contactShadowActive === cs) (gb ? this._gbufReady : this.ready).set(k, made);
+          if (this._sunVisActive === sv && this._contactShadowActive === cs && this._decalsActive === dc) (gb ? this._gbufReady : this.ready).set(k, made);
           this.building.delete(bk); this.onReady();
         })().catch(async (e) => {
           // Clear building entry on transient chunk load failure so retries succeed; keep broken compiled shaders latched.
@@ -664,21 +679,21 @@ export class Pipelines {
   }
 
   _compileTrim(k, key, traits, fallbackStart, local = false, gb = this._gbufActive && this._isGbufKey(k)) {
-    const sv = this._sunVisActive, cs = this._contactShadowActive, eff = this._effTraits(k, traits);
+    const sv = this._sunVisActive, cs = this._contactShadowActive, dc = this._decalsActive, eff = this._effTraits(k, traits);
     const bKey = gb ? `${key}\0gb` : key;
     const background = local && this._deferredMaterials, generation = background?.generation;
     const p = (async () => {
       if (gb && (!this._gbufInject || !this._gbufClearInject)) await this._ensureDescribed('comp');
       if (!(await this._ensureDescribed(k))) { this.building.delete(bKey); return; }
-      const lean = (sv || cs || gb) ? null : this._leanDesc(k, this.described[k], traits);
-      const desc = lean ?? this._desc(this.described[k], traits, sv, cs, gb);
+      const lean = (sv || cs || dc || gb) ? null : this._leanDesc(k, this.described[k], traits);
+      const desc = lean ?? this._desc(this.described[k], traits, sv, cs, gb, dc);
       const canTrim = !lean && eff >= 0 && TRIM_FS_RE.test(desc.fragment?.entryPoint);
       const target = lean ?? (canTrim ? trimDesc(desc, eff) : desc);
       const made = this.tagPipeline(await this.device.createRenderPipelineAsync(target), target.layout);
       await this._probeDepthBundle(target, made);
       if (background && (generation !== background.generation || !background.live())) { this.building.delete(bKey); return; }
       (gb ? this._gbufSmall : this.small).set(key, made);
-      if (!local && this._sunVisActive === sv && this._contactShadowActive === cs) {
+      if (!local && this._sunVisActive === sv && this._contactShadowActive === cs && this._decalsActive === dc) {
         (gb ? this._gbufLastTrimmed : this._lastTrimmed).set(k, made);
         if (!canTrim && !lean) (gb ? this._gbufReady : this.ready).set(k, made);
       }
@@ -795,7 +810,7 @@ export class Pipelines {
         return prev;
       }
     }
-    const g3Tag = (this._sunVisActive ? 1 : 0) | (this._contactShadowActive ? 2 : 0);
+    const g3Tag = (this._sunVisActive ? 1 : 0) | (this._contactShadowActive ? 2 : 0) | (this._decalsActive ? 4 : 0);
     const bk = `${k}${g3Tag ? `\0g${g3Tag}` : ''}${gb ? '\0gb' : ''}`;
     if (!this.building.has(bk) && !this.building.has(bKey)) {
       if (this.traits >= 0 && this.isTrimmable(k)) {
@@ -811,7 +826,7 @@ export class Pipelines {
    * `full` with only what the scene uses of the surface shader (`traits`), or `full` itself until that has been compiled.
    */
   trimmed(name, full, describe, gb = this._gbufActive && this._isGbufKey(name)) {
-    const sv = this._sunVisActive, cs = this._contactShadowActive, id = this._key(name, this.traits), bId = gb ? `${id}\0gb` : id;
+    const sv = this._sunVisActive, cs = this._contactShadowActive, dc = this._decalsActive, id = this._key(name, this.traits), bId = gb ? `${id}\0gb` : id;
     const smallMap = gb ? this._gbufSmall : this.small;
     const lastMap = gb ? this._gbufLastTrimmed : this._lastTrimmed;
     const known = smallMap.get(id);
@@ -820,14 +835,14 @@ export class Pipelines {
     let target = gb ? null : this._leanDesc(name, describe, this.traits);
     if (!target) {
       if (!this.isTrimmable(name) && !/^pass(?:D|Gb)? /.test(name)) return full;
-      const eff = this._effTraits(name, this.traits), desc = this._desc(describe, this.traits, sv, cs, gb);
+      const eff = this._effTraits(name, this.traits), desc = this._desc(describe, this.traits, sv, cs, gb, dc);
       const canTrimEp = TRIM_FS_RE.test(desc.fragment?.entryPoint);
       const layoutDiff = Boolean(this._pipeGroups.get(full) && desc.layout && this._plGroups.get(desc.layout) !== this._pipeGroups.get(full));
       if (eff === -1 || (!canTrimEp && !desc._code && !layoutDiff)) return full;
       target = canTrimEp ? trimDesc(desc, eff) : desc;
     }
     this.building.set(bId, this.device.createRenderPipelineAsync(target)
-      .then((m) => { this.tagPipeline(m, target.layout); smallMap.set(id, m); if (this._sunVisActive === sv && this._contactShadowActive === cs) lastMap.set(name, m); this.onReady(); }, (e) => console.warn(`[Gelatin] The short version of the shader "${name}" does not compile, so the full one stays in use: ${e.message}`))
+      .then((m) => { this.tagPipeline(m, target.layout); smallMap.set(id, m); if (this._sunVisActive === sv && this._contactShadowActive === cs && this._decalsActive === dc) lastMap.set(name, m); this.onReady(); }, (e) => console.warn(`[Gelatin] The short version of the shader "${name}" does not compile, so the full one stays in use: ${e.message}`))
       .finally(() => this.building.delete(bId)));
     return full;
   }
@@ -848,7 +863,7 @@ export class Pipelines {
     let p = readyMap.get(k);
     if (!p && this.described[k]) {
       const lean = gb ? null : this._leanDesc(k, this.described[k], this.traits);
-      const raw = lean ? null : this._desc(this.described[k], this.traits, this._sunVisActive, this._contactShadowActive, gb);
+      const raw = lean ? null : this._desc(this.described[k], this.traits, this._sunVisActive, this._contactShadowActive, gb, this._decalsActive);
       if (lean || (!raw._c && this.traits >= 0 && TRIM_FS_RE.test(raw.fragment?.entryPoint))) {
         const target = lean ?? trimDesc(raw, this._effTraits(k, this.traits));
         p = this.tagPipeline(this.device.createRenderPipeline(target), target.layout);
@@ -870,7 +885,8 @@ export class Pipelines {
     const isWgTrans = Boolean(opts?.gbufTrans);
     const csOn = Boolean((!opts?.colorFormat || opts.colorFormat === 'rgba16float') && this._contactShadowActive);
     const gb = Boolean(this._gbufActive && (!opts?.isTransparent || isWgTrans) && (!opts?.colorFormat || opts.colorFormat === 'rgba16float') && this._isGbufKey(baseKey));
-    const eff = this._effTraits(baseKey, this.traits), b = this._desc(fn, eff, this._sunVisActive, csOn, gb && (!blend || isWgTrans)), ds0 = b.depthStencil;
+    const dcOn = Boolean(this._decalsActive);
+    const eff = this._effTraits(baseKey, this.traits), b = this._desc(fn, eff, this._sunVisActive, csOn, gb && (!blend || isWgTrans), dcOn), ds0 = b.depthStencil;
     const tri = !b.primitive?.topology || b.primitive.topology.startsWith('triangle');
     const dt = look.depthTest !== false, dw = dt && (typeof look.depthWrite === 'boolean' ? look.depthWrite : (ds0?.depthWriteEnabled ?? true));
     const dc = dt ? (ds0?.depthCompare ?? 'greater-equal') : 'always';
@@ -878,7 +894,7 @@ export class Pipelines {
     const cw = look.colorWrite === false ? 0 : (globalThis.GPUColorWrite?.ALL ?? 15);
     const dsFmt = opts?.depthFormat ?? ds0?.format ?? this.depthFormat, sc = opts?.sampleCount ?? b.multisample?.count ?? 1;
     const st = dsFmt === 'depth24plus-stencil8' ? look.stencil : null;
-    const vKey = `${baseKey}:${eff}:${dsFmt}:${opts?.colorFormat ?? ''}:${sc}:${dc}:${+dw}:${cw}:${bias}:${slope}:${blend ? JSON.stringify(blend) : ''}:${st ? JSON.stringify(st) : ''}:${+this._sunVisActive}:${+csOn}:${+gb}`;
+    const vKey = `${baseKey}:${eff}:${dsFmt}:${opts?.colorFormat ?? ''}:${sc}:${dc}:${+dw}:${cw}:${bias}:${slope}:${blend ? JSON.stringify(blend) : ''}:${st ? JSON.stringify(st) : ''}:${+this._sunVisActive}:${+csOn}:${+gb}:${+dcOn}`;
     let p = this._stateVariants.get(vKey);
     if (!p) {
       const ep = blend && b.fragment?.entryPoint === 'fs_pbr' ? 'fs_pbr_blend' : b.fragment?.entryPoint;
@@ -907,10 +923,10 @@ export class Pipelines {
     const hdr = format === 'rgba16float';
     const dk = name === 'sky' ? (hdr ? 'sky' : 'skyDirect') : (/^(p(O|C|D)(CW)?|pSc[OCD]|pLine|pLineStrip|pPoint)$/.test(name) ? (hdr ? name : `${name}Direct`) : null);
     if (!dk || !this.described[dk]) return null;
-    const key = `${dk}:${format}:${this.traits}:${+this._sunVisActive}`;
+    const key = `${dk}:${format}:${this.traits}:${+this._sunVisActive}:${+this._decalsActive}`;
     let p = this.rtts.get(key);
     if (!p) {
-      const desc = this._desc(this.described[dk], this.traits, this._sunVisActive, false, false);
+      const desc = this._desc(this.described[dk], this.traits, this._sunVisActive, false, false, this._decalsActive);
       const lean = hdr ? null : this._leanDesc(dk, desc, this.traits);
       const base = lean ?? desc;
       const consts = !lean && this.traits >= 0 && /^fs_(pbr|sky)/.test(base.fragment?.entryPoint)

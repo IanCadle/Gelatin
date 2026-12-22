@@ -129,13 +129,20 @@ export class Phase3Extension {
     );
   }
 
+  get hasActiveDecals() {
+    return Boolean(this.state.decals && this.state.decals.count > 0);
+  }
+
+  get decalUniformBuffer() {
+    return this.state.decals?.uniformBuffer ?? null;
+  }
+
   get needsDepth() {
     return Boolean(
       this.motionPass
       || this.state.taau
       || this.state.xegtao
       || this.state.froxelFog
-      || this.state.decals?.count
       || this.state.reflectionProbes?.pool?.count
       || this.state.dof?.enabled
       || this.state.style,
@@ -169,7 +176,6 @@ export class Phase3Extension {
       || this.state.taau
       || this.state.xegtao
       || this.state.froxelFog
-      || this.state.decals?.count
       || this.state.reflectionProbes?.pool?.count
       || this.state.dof?.enabled
       || this.state.style
@@ -279,21 +285,59 @@ export class Phase3Extension {
     if (name === 'decals') {
       const turn = (this._turns.decals = (this._turns.decals ?? 0) + 1);
       const list = Array.isArray(arg) ? arg : (Array.isArray(arg?.items) ? arg.items : []);
+      const world = this.host.getWorld?.();
       if (!list.length) {
         this.state.decals?.destroy?.(); this.state.decals = null;
+        this._decalTexMats = [];
+        this._decalTexWorld = null;
+        world?.setDecalMaterials?.([]);
+        await this.host.syncDecalsState?.(false, null);
         this._updateNeedsHdr();
         this.host.onExtTargetsChanged?.(false);
         return null;
       }
-      const { DecalManager } = await import('./ltc-decals.mjs');
+      const { DecalManager, DECAL_FLAGS, CLUSTER_DECALS_WGSL, injectSurfaceDecalsWgsl } = await import('./ltc-decals.mjs');
       if (this.host.getDevice() !== device || this._turns.decals !== turn) return null;
       this.state.decals?.destroy?.();
+      this._decalFlags = DECAL_FLAGS;
+      this._clusterDecalsWgsl = CLUSTER_DECALS_WGSL;
+      this._decalInjectFn = injectSurfaceDecalsWgsl;
       const mgr = new DecalManager();
-      for (const d of list) mgr.addDecal({ ...d, position: d.position ?? d.pos ?? [0, 0, 0], rotation: d.rotation ?? d.rot ?? [0, 0, 0] });
-      mgr.upload(device);
+      const decalMats = [];
+      for (const d of list) {
+        const rec = mgr.addDecal(d);
+        if (rec.visible === false) continue;
+        if (rec.baseColorTexture || rec.normalTexture || rec.metallicRoughnessTexture || rec.emissiveTexture) {
+          decalMats.push({
+            label: `decal:${rec.id}`,
+            look: {
+              layer: 'opaque',
+              opacity: 1,
+              baseColorTexture: rec.baseColorTexture ?? null,
+              normalTexture: rec.normalTexture ?? null,
+              metallicRoughnessTexture: rec.metallicRoughnessTexture ?? null,
+              emissiveTexture: rec.emissiveTexture ?? null,
+            },
+            textures: null,
+            oldTextures: null,
+            images: null,
+            decalRef: rec,
+          });
+        }
+      }
       this.state.decals = mgr;
+      this._decalTexMats = decalMats;
+      const liveWorld = this.host.getWorld?.();
+      this._decalTexWorld = liveWorld ?? null;
+      if (liveWorld?.setDecalMaterials) {
+        liveWorld.setDecalMaterials(decalMats);
+        this.host.syncWorld?.();
+      }
+      this._syncDecalTextureSlots();
+      mgr.uploadUniform(device, null, 0);
+      await this.host.syncDecalsState?.(mgr.count > 0, injectSurfaceDecalsWgsl);
       this._updateNeedsHdr();
-      this.host.onExtTargetsChanged?.(true);
+      this.host.onExtTargetsChanged?.(this.needsHdr);
       return mgr;
     }
 
@@ -557,18 +601,98 @@ export class Phase3Extension {
     enc.copyBufferToBuffer(src, 0, this._prevInstanceBuf, 0, src.size);
   }
 
-  /** Post-opaque live overlays: projected OBB decals & Heitz LTC area lights onto rt.hv. */
+  _syncDecalTextureSlots() {
+    const mgr = this.state.decals, mats = this._decalTexMats, F = this._decalFlags;
+    if (!mgr || !mats?.length || !F) return false;
+    let changed = false;
+    for (let i = 0; i < mats.length; i++) {
+      const dm = mats[i], rec = dm.decalRef, img = dm.images;
+      const nextLayer = img && img.layer >= 0 ? img.layer : -1;
+      let nextFlags = 0;
+      if (nextLayer >= 0) {
+        if (dm.look.baseColorTexture) nextFlags |= F.HAS_ALBEDO_TEX;
+        if (dm.look.normalTexture) nextFlags |= F.HAS_NORMAL_TEX;
+        if (dm.look.metallicRoughnessTexture) nextFlags |= F.HAS_MR_TEX;
+        if (dm.look.emissiveTexture) nextFlags |= F.HAS_EMISSIVE_TEX;
+        if ((img.flags & 16) !== 0) nextFlags |= F.USE_EXT_ARRAY;
+      }
+      if (rec.layerIndex !== nextLayer || rec.texFlags !== nextFlags) {
+        rec.layerIndex = nextLayer;
+        rec.texFlags = nextFlags;
+        mgr.dirty = true;
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  /** Sync decal texture atlas layers & upload <= 16 KB `u_decals` uniform buffer for this frame. */
+  syncDecalsForFrame(device, world, rteOrigin = null, pickMaskLen = 0) {
+    const mgr = this.state.decals;
+    if (!mgr || !device || !mgr.count) return null;
+    if (this._decalTexMats?.length && world && this._decalTexWorld !== world) {
+      this._decalTexWorld = world;
+      world.setDecalMaterials?.(this._decalTexMats);
+      this.host.syncWorld?.();
+    }
+    this._syncDecalTextureSlots();
+    const res = mgr.uploadUniform(device, rteOrigin, pickMaskLen);
+    return { ...res, version: mgr.version, f32: mgr._lastPackedF32 };
+  }
+
+  /** Dispatch 16x9x32 clustered decal assignment into `_clusterBuffer` (after the 2 MiB sun-tile reserve) & `_clusterList`. */
+  encodeClusterDecals(enc, device, frameBuf, clusterBuf, clusterListBuf, clusterCount) {
+    const mgr = this.state.decals;
+    const uniBuf = mgr?.uniformBuffer;
+    if (!mgr || !mgr.count || !uniBuf || !device || !this._clusterDecalsWgsl) return 0;
+    if (!this._decalClusterPipe || this._decalClusterDev !== device) {
+      this._decalClusterDev = device;
+      const C = GPUShaderStage.COMPUTE;
+      this._decalClusterBgl = device.createBindGroupLayout({
+        label: 'cluster-decals-bgl',
+        entries: [
+          { binding: 0, visibility: C, buffer: { type: 'uniform' } },
+          { binding: 1, visibility: C, buffer: { type: 'uniform' } },
+          { binding: 2, visibility: C, buffer: { type: 'storage' } },
+          { binding: 3, visibility: C, buffer: { type: 'storage' } },
+        ],
+      });
+      const mod = device.createShaderModule({ label: 'cluster-decals-wgsl', code: this._clusterDecalsWgsl });
+      this._decalClusterPipe = device.createComputePipeline({
+        label: 'cluster-decals-pipe',
+        layout: device.createPipelineLayout({ bindGroupLayouts: [this._decalClusterBgl] }),
+        compute: { module: mod, entryPoint: 'cs_cluster_decals' },
+      });
+      this._decalClusterBg = null;
+    }
+    const ck = this._decalClusterRefs;
+    if (!this._decalClusterBg || !ck || ck[0] !== frameBuf || ck[1] !== uniBuf || ck[2] !== clusterBuf || ck[3] !== clusterListBuf) {
+      this._decalClusterRefs = [frameBuf, uniBuf, clusterBuf, clusterListBuf];
+      this._decalClusterBg = device.createBindGroup({
+        label: 'cluster-decals-bg',
+        layout: this._decalClusterBgl,
+        entries: [
+          { binding: 0, resource: { buffer: frameBuf } },
+          { binding: 1, resource: { buffer: uniBuf } },
+          { binding: 2, resource: { buffer: clusterBuf } },
+          { binding: 3, resource: { buffer: clusterListBuf } },
+        ],
+      });
+    }
+    const pass = enc.beginComputePass({ label: 'cluster-decals' });
+    pass.setPipeline(this._decalClusterPipe);
+    pass.setBindGroup(0, this._decalClusterBg);
+    pass.dispatchWorkgroups(Math.ceil(clusterCount / 64), 1, 1);
+    pass.end();
+    this.stats.decals++;
+    return 1;
+  }
+
+  /** Post-opaque live overlays: local reflection probes onto rt.hv (decals & LTC area lights now evaluate directly in surface shaders). */
   encodePostOpaque(enc, r, { depthView, opaqueView, targetView, gb0View = null, gb1View = null, width, height, drsW, drsH }) {
     let calls = 0;
     const d = this.host.getDevice();
     if (!d || !depthView || !targetView) return 0;
-    if (this.state.decals?.count) {
-      const n = this.state.decals.encodeOverlay(enc, d, {
-        frameBuf: r._frameBuffer, depthView, targetView, width, height, drsW, drsH,
-        rteOrigin: r._rteActive ? r._rteOrigin : null,
-      });
-      if (n > 0) { calls += n; this.stats.decals++; }
-    }
     const activeRte = r._rteActive ? r._rteOrigin : null;
     if (this.state.reflectionProbes?.pool?.count && opaqueView) {
       const rp = this.state.reflectionProbes;
@@ -798,6 +922,10 @@ export class Phase3Extension {
 
   destroy() {
     this._setMotionReq('taau', false);
+    this._decalTexWorld?.setDecalMaterials?.([]);
+    this._decalTexMats = [];
+    this._decalTexWorld = null;
+    this._decalClusterPipe = this._decalClusterBgl = this._decalClusterBg = this._decalClusterRefs = this._decalClusterDev = null;
     try { this.state.pathTracer?.packedScene?.destroy?.(); } catch { /* gone */ }
     for (const k of Object.keys(this.state)) {
       try { this.state[k]?.destroy?.(); } catch { /* gone */ }

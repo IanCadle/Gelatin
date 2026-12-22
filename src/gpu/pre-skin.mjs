@@ -449,12 +449,13 @@ export class PreSkinSystem {
     const isWgTrans = Boolean(opts?.gbufTrans);
     const csOn = Boolean(!isShadow && !isPick && !rttFormat && pipes._contactShadowActive);
     const gb = Boolean(!isShadow && !isPick && !rttFormat && (!opts?.isTransparent || isWgTrans) && (!blend || isWgTrans) && pipes._gbufActive && pipes._isGbufKey?.(baseKey));
-    const cacheKey = `${baseKey}:${rttFormat ?? ''}:${eff}:${dsFmt}:${sc}:${opts?.fmt ?? ''}:${+Boolean(pipes._sunVisActive)}:${+csOn}:${+gb}:${+customState}:${+dt}:${dwOverride ?? ''}:${cw}:${bias}:${slope}:${blend ? JSON.stringify(blend) : ''}:${st ? JSON.stringify(st) : ''}`;
+    const dcOn = Boolean(!isShadow && !isPick && pipes._decalsActive);
+    const cacheKey = `${baseKey}:${rttFormat ?? ''}:${eff}:${dsFmt}:${sc}:${opts?.fmt ?? ''}:${+Boolean(pipes._sunVisActive)}:${+csOn}:${+gb}:${+dcOn}:${+customState}:${+dt}:${dwOverride ?? ''}:${cw}:${bias}:${slope}:${blend ? JSON.stringify(blend) : ''}:${st ? JSON.stringify(st) : ''}`;
     let p = this._drawPipes.get(cacheKey);
     if (p) return p;
 
     const fn = pipes.described[baseKey];
-    const baseDesc = pipes._desc ? pipes._desc(fn, eff, pipes._sunVisActive, csOn, gb) : fn();
+    const baseDesc = pipes._desc ? pipes._desc(fn, eff, pipes._sunVisActive, csOn, gb, dcOn) : fn();
     const rawCode = baseDesc._code ?? baseDesc.vertex?.module?.code ?? fn.code;
     const vsScalarCode = patchPreSkinVertexScalarWgsl(rawCode);
     const scalarMod = vsScalarCode ? pipes._mod(vsScalarCode) : null;

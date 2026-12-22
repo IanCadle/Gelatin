@@ -4,7 +4,7 @@
  * accessible `OrbitCameraController`. The renderers are loaded when one is mounted.
  */
 
-import type { AreaLightDesc, AreaLightEntry, Bounds, ClipPlaneInput, ColorInput, EnvironmentInput, MeshData, NumericArray, PresetName, RenderLayer, ResolvedEnvironment, TimeOfDayOptions, Vec2, Vec2Input, Vec3, Vec3Input, Vec4 } from './core.js';
+import type { AreaLightDesc, AreaLightEntry, Bounds, ClipPlaneInput, ColorInput, DecalDesc, DecalEntry, EnvironmentInput, MeshData, NumericArray, PresetName, RenderLayer, ResolvedEnvironment, TimeOfDayOptions, Vec2, Vec2Input, Vec3, Vec3Input, Vec4 } from './core.js';
 import type {
   AddSpriteOptions, AOVModeName, CustomComputePassDesc, CustomComputePassHandle, CustomPickPassDesc, CustomPickPassHandle, CustomRenderPassDesc,
   CustomRenderPassHandle, CustomShadowPassDesc, CustomShadowPassHandle, DrawLinesOptions, DrawPointsOptions, ExternalTextureHandle,
@@ -638,6 +638,8 @@ export interface ViewerHandle extends SceneEdits {
   setRvt(opts?: boolean | Record<string, unknown> | null): Promise<unknown>;
   /** Toggle orbital Hillaire planetary atmosphere (`true`/`false` or atmosphere parameters, WebGPU). */
   setPlanetAtmosphere(opts?: boolean | Record<string, unknown> | null): Promise<unknown>;
+  /** Set projected OBB surface decals evaluated before PBR lighting across all surface routes (WebGPU; warns once on WebGL 2 / Software). */
+  setDecals(list: readonly DecalDesc[] | readonly DecalEntry[] | null): Promise<unknown>;
   /** Bake a shore bathymetry distance/depth texture for breaking surf & shallow refraction (WebGPU; resolves `null` on fallbacks). */
   bakeShoreBathymetry(source: ShoreBathymetrySource, opts?: ShoreBathymetryOptions): Promise<ShoreBathymetryResult | null>;
   /** Return live GPU ocean spectrum/displacement/slope/foam/caustic/shore debug views (WebGPU; `null` on fallbacks). */

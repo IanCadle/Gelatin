@@ -1762,6 +1762,15 @@ export async function mountViewerImpl(host, sceneOrFactory, opts, loaders) {
       taauOn = Boolean(payload && (typeof payload !== 'object' || payload.enabled !== false));
       return later('setTAAU', null)(payload);
     },
+    setDecals(list) {
+      if (disposed) return Promise.resolve(null);
+      if (renderer.setDecals) return later('setDecals', null)(list);
+      const arr = Array.isArray(list) ? list : (Array.isArray(list?.items) ? list.items : []);
+      if (arr.some((d) => d && d.visible !== false)) {
+        warnOnce(`The ${backend === 'webgl2' ? 'WebGL 2' : 'software'} backend does not draw "decals": projected decals are not drawn. WebGPU draws it.`);
+      }
+      return Promise.resolve(null);
+    },
     setShadows(enabled, strength) {
       return setViewerShadows({
         isDisposed: () => disposed, renderer: () => renderer, setVsm: later('setVsm', null), note,

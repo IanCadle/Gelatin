@@ -621,7 +621,7 @@ export function createScene(environment = {}, opts = null) {
       color: desc.color != null ? parseColorLinear(desc.color, [1, 1, 1], `${where} color`) : [1, 1, 1],
       opacity: finiteNumber(desc.opacity, 1, where, 'opacity', 0, 1),
       priority: Number.isFinite(desc.priority) ? Math.round(desc.priority) : 0,
-      fadeAngleDeg: finiteNumber(desc.fadeAngleDeg, 75, where, 'fadeAngleDeg', 1, 180),
+      fadeAngleDeg: finiteNumber(desc.fadeAngle ?? desc.angleFade ?? desc.fadeAngleDeg, 75, where, 'fadeAngleDeg', 1, 180),
       layerMask: (desc.layerMask ?? -1) >>> 0,
       visible: desc.visible !== false,
     };
@@ -629,7 +629,7 @@ export function createScene(environment = {}, opts = null) {
     if (desc.metallic != null) entry.metallic = clamp(Number(desc.metallic), 0, 1);
     if (desc.emissive != null) entry.emissive = parseColorLinear(desc.emissive, [0, 0, 0], `${where} emissive`);
     if (desc.normalStrength != null) entry.normalStrength = clamp(Number(desc.normalStrength), 0, 4);
-    for (const k of ['baseColorTexture', 'texture', 'normalTexture', 'userData']) if (desc[k] != null) entry[k] = desc[k];
+    for (const k of ['baseColorTexture', 'texture', 'normalTexture', 'metallicRoughnessTexture', 'emissiveTexture', 'userData']) if (desc[k] != null) entry[k] = desc[k];
     decals.push(entry);
     return entry;
   }
