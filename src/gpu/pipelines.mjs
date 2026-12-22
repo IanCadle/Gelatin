@@ -6,8 +6,9 @@ import { SHADOW_WGSL, SHADOW_OPAQUE_WGSL, SKY_WGSL, PBR_MESH_WGSL, PBR_DIRECT_ME
 
 const HDRI_TRAIT_BIT = traitBits({ HDRI: true }), KHR_EXT_BIT = traitBits({ KHR_EXT: true }), CLIP_TRAIT_BIT = traitBits({ CLIP: true }), LIGHTMAP_BIT = traitBits({ LIGHTMAP: true }), LIGHT_EXT_BIT = traitBits({ LIGHT_EXT: true });
 const TRIM_FS_RE = /^fs_(pbr|sky|meshlet|glass|wboit_accum|shadow_catcher)/;
-/** Integer pipeline-key span per shader name (`2^26`): `_key()` packs and `_evictFieldKey()` unpacks with this one constant. */
-export const KEY_SPAN = 67108864;
+const TRAIT_SPAN = 4294967296;
+/** Integer pipeline-key span per shader name (`2^38`): `_key()` packs and `_evictFieldKey()` unpacks with this one constant. */
+export const KEY_SPAN = 274877906944;
 const trimDesc = (desc, eff) => {
   const vc = /^vs_pbr/.test(desc.vertex?.entryPoint)
     ? filterStageConstants(desc.vertex.module, desc.vertex.entryPoint, { G4_KHR_EXT: (eff & KHR_EXT_BIT) ? 1 : 0 })
@@ -290,16 +291,17 @@ export class Pipelines {
    */
   _effTraits(k, traits) {
     if (traits < 0 || this._isLeanCandidate(k, traits)) return traits;
-    return traits & ~HDRI_TRAIT_BIT;
+    return (traits & ~HDRI_TRAIT_BIT) >>> 0;
   }
 
-  /** Integer key `(nameId * 0x4000000) + (svBit << 25) + (leanBit << 24) + (simpleFlags << 21) + effTraits` (21 traits, zero collision). */
+  /** Integer key `(nameId * 2^38) + (flags * 2^32) + effTraits` (32 unsigned trait bits + simpleFlags + lean + sunVis + untrimmed, zero collision). */
   _key(name, traits) {
     let id = this._nameIds.get(name);
     if (id === undefined) { id = this._nextId++; this._nameIds.set(name, id); }
     const isLean = this._isLeanCandidate(name, traits);
     const eff = this._effTraits(name, traits);
-    return id * KEY_SPAN + (this._sunVisActive ? 33554432 : 0) + (eff < 0 ? 33554431 : ((eff & 0x1fffff) | ((this.simpleFlags & 7) << 21) | (isLean ? 16777216 : 0)));
+    const flags = (this._sunVisActive ? 16 : 0) + (eff < 0 ? 32 : ((this.simpleFlags & 7) + (isLean ? 8 : 0)));
+    return id * KEY_SPAN + flags * TRAIT_SPAN + (eff < 0 ? 0 : (eff >>> 0));
   }
 
   hasKnownName(k) { return k in this.described || POST_RE.test(k) || TRANS_RE.test(k) || EXTRA_RE.test(k) || this.ownerOf.has(k); }
