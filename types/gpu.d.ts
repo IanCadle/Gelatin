@@ -598,6 +598,8 @@ export interface WebGpuCinemaRendererOptions {
   compactTextures?: boolean;
   /** Cap uncompressed external material textures at a power of two, 256 through 2048. Defaults to 2048. */
   maxExternalTextureSize?: number;
+  /** Texture sampler anisotropic filtering level (`4 | 8 | 16`, default `4` in 1.x). Recommended: `16` on desktop, `8` on medium, `4` on mobile. */
+  anisotropy?: 4 | 8 | 16;
   /** TAA current-frame weight at full motion, 0.1 to 0.5. Defaults to 0.1. */
   taaMotionWeight?: number;
   /** Multiplier for the Halton sub-pixel TAA jitter spread (default `1`). */
@@ -1490,6 +1492,10 @@ export declare class WebGpuCinemaRenderer {
   getMsaaCount(): number;
   /** Switch runtime MSAA sample count (`1 | 4`), rebuilding pipelines, render targets, and registered custom passes cleanly. */
   setMsaaCount(count: 1 | 4): number;
+  /** Active texture sampler anisotropy level (`4 | 8 | 16`, default `4` in 1.x). */
+  getAnisotropy(): 4 | 8 | 16;
+  /** Switch runtime texture sampler anisotropy (`4 | 8 | 16`, default `4` in 1.x; recommended: `16` on desktop, `8` on medium, `4` on mobile). */
+  setAnisotropy(level: 4 | 8 | 16): 4 | 8 | 16;
   /** Return the shared `queue.onSubmittedWorkDone()` promise for the most recently submitted frame. */
   getLastSubmissionPromise(): Promise<void>;
 

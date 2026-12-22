@@ -1185,6 +1185,7 @@ export class OceanIfftSimulation {
     this.clipmapLock = true;
     this.seed = 1337;
     this.timeScale = 1.0;
+    this._anisotropy = opts.anisotropy === 16 ? 16 : opts.anisotropy === 8 ? 8 : 4;
 
     this._lastTime = 0;
     this._shoreInfo = { center: [0, 0], extent: 0, hasShore: false };
@@ -1256,9 +1257,9 @@ export class OceanIfftSimulation {
     this.foamTex = this._track(d.createTexture({ size: [this.foamSize, this.foamSize, 1], mipLevelCount: this.foamMips, format: 'rgba8unorm', usage: STO_TEX }));
     this.foamView = this.foamTex.createView({ dimension: '2d', baseMipLevel: 0, mipLevelCount: this.foamMips });
 
-    // Samplers (4x aniso + analytical LEAN slope-variance mips halving grazing-angle rgba16float bandwidth)
+    // Samplers (aniso + analytical LEAN slope-variance mips halving grazing-angle rgba16float bandwidth)
     this.linSmp = d.createSampler({ magFilter: 'linear', minFilter: 'linear', mipmapFilter: 'linear', addressModeU: 'repeat', addressModeV: 'repeat' });
-    this.anisoSmp = d.createSampler({ magFilter: 'linear', minFilter: 'linear', mipmapFilter: 'linear', addressModeU: 'repeat', addressModeV: 'repeat', maxAnisotropy: 4 });
+    this.anisoSmp = d.createSampler({ magFilter: 'linear', minFilter: 'linear', mipmapFilter: 'linear', addressModeU: 'repeat', addressModeV: 'repeat', maxAnisotropy: this._anisotropy });
 
     // Compute layouts & pipelines
     const CS = GPUShaderStage.COMPUTE;
@@ -1749,6 +1750,14 @@ export class OceanIfftSimulation {
   async readbackHeight(x, z) {
     const res = await this.readbackHeights([[x, z]]);
     return res[0] ?? { height: this.waterLevel, displacement: [0, 0, 0], waterLevel: this.waterLevel };
+  }
+
+  setAnisotropy(level) {
+    const next = level === 16 ? 16 : level === 8 ? 8 : 4;
+    if (this._anisotropy === next || this.disposed || !this.device) return next;
+    this._anisotropy = next;
+    this.anisoSmp = this.device.createSampler({ magFilter: 'linear', minFilter: 'linear', mipmapFilter: 'linear', addressModeU: 'repeat', addressModeV: 'repeat', maxAnisotropy: next });
+    return next;
   }
 
   destroy() {

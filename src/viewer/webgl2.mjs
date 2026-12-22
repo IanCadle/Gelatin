@@ -1,6 +1,6 @@
 // @gelatin/engine/viewer/webgl2: WebGL 2 parity renderer (normal/ORM/AO/emissive maps, 64 forward lights, lazy L2 SH + HDRI IBL,
 // auto-instancing, UBOs & WebGLSampler pool, CPU frustum culling, GL state cache, Float64 RTE, multi-view, ortho, O(1) glass AgX).
-import { AOV_MODES, applyCameraRoll, frustumFromViewProj, mat4, VERTEX_STRIDE_BYTES, VERTEX_STRIDE_FLOATS, warnOnce, wornMaterial } from '../core/index.mjs';
+import { AOV_MODES, applyCameraRoll, frustumFromViewProj, mat4, normalizeAnisotropy, VERTEX_STRIDE_BYTES, VERTEX_STRIDE_FLOATS, warnOnce, wornMaterial } from '../core/index.mjs';
 let glPrimMod = null, glIoMod = null;
 const loadGlPrims = () => glPrimMod ? Promise.resolve(glPrimMod) : import('../gpu/point-cloud.mjs').then((m) => (glPrimMod = m));
 const loadGlIo = () => glIoMod ? Promise.resolve(glIoMod) : import('./viewer-io.mjs').then((m) => (glIoMod = m));
@@ -455,6 +455,7 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     this.canvas = canvas?.getContext ? canvas : null;
     this.gl = null;
     this.shadowSize = this.opts.shadows === false ? 0 : this.opts.shadowSize ?? 1024;
+    this._anisotropy = normalizeAnisotropy(this.opts.anisotropy);
     this._h = { src: null, opts: {}, seq: 0, ready: Promise.resolve(null), env: null };
     this._b = {
       fr: new Float32Array(24), fb: new Float32Array(108), lb: new Float32Array(4 + MAX_LT * 16),
@@ -481,6 +482,7 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
   async init(canvas = null, opts = {}) {
     if (canvas?.getContext) this.canvas = canvas;
     Object.assign(this.opts, opts);
+    if (opts.anisotropy !== undefined) this._anisotropy = normalizeAnisotropy(opts.anisotropy);
     if (!this.canvas) throw new Error('WebGL 2 needs a canvas.');
     const { antialias, preserveDrawingBuffer, powerPreference } = this.opts;
     this.gl = this.canvas.getContext('webgl2', { antialias: antialias !== false, alpha: false, preserveDrawingBuffer: preserveDrawingBuffer === true, powerPreference: powerPreference ?? 'high-performance' });
@@ -507,8 +509,12 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     const ps = typeof gl.createSampler === 'function' && typeof gl.bindSampler === 'function' ? gl.createSampler() : null;
     if (ps) { gl.deleteSampler?.(ps); s.hasS = true; }
     s.inst = typeof gl.drawElementsInstanced === 'function' && typeof gl.vertexAttribDivisor === 'function';
-    s.aniso = gl.getExtension?.('EXT_texture_filter_anisotropic') ?? gl.getExtension?.('WEBKIT_EXT_texture_filter_anisotropic') ?? null;
-    s.maxA = s.aniso?.MAX_TEXTURE_MAX_ANISOTROPY_EXT ? Math.min(8, gl.getParameter?.(s.aniso.MAX_TEXTURE_MAX_ANISOTROPY_EXT) || 1) : 1;
+    s.aniso = gl.getExtension?.('EXT_texture_filter_anisotropic') ?? gl.getExtension?.('WEBKIT_EXT_texture_filter_anisotropic') ?? gl.getExtension?.('MOZ_EXT_texture_filter_anisotropic') ?? null;
+    s.hwMaxA = s.aniso?.MAX_TEXTURE_MAX_ANISOTROPY_EXT ? Math.max(1, Number(gl.getParameter?.(s.aniso.MAX_TEXTURE_MAX_ANISOTROPY_EXT)) || 1) : 1;
+    s.maxA = s.aniso ? Math.min(this._anisotropy, s.hwMaxA) : 1;
+    if (!s.aniso && this.opts.anisotropy !== undefined) {
+      warnOnce(`WebGL 2: EXT_texture_filter_anisotropic is unavailable; anisotropy: ${this._anisotropy} falls back to 1x filtering.`);
+    }
     s.blank = this._mk('Texture');
     gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, s.blank);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([255, 255, 255, 255]));
@@ -530,6 +536,30 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
   get _live() { return Boolean(this.gl && !this.deviceLost); }
   _mk(kind, owner = this._s.own) { const o = this.gl[`create${kind}`](); owner.push([kind, o]); return o; }
   _free(owner) { if (this._live) for (const [k, o] of owner) this.gl[`delete${k}`]?.(o); owner.length = 0; }
+
+  getAnisotropy() { return this._anisotropy; }
+
+  setAnisotropy(level) {
+    const next = normalizeAnisotropy(level);
+    this._anisotropy = next;
+    this.opts.anisotropy = next;
+    const s = this._s;
+    if (!this._live || !s) return next;
+    if (!s.aniso) {
+      warnOnce(`WebGL 2: EXT_texture_filter_anisotropic is unavailable; anisotropy: ${next} falls back to 1x filtering.`);
+      s.maxA = 1;
+      return next;
+    }
+    const nextA = Math.min(next, s.hwMaxA ?? 1);
+    if (s.maxA !== nextA) {
+      s.maxA = nextA;
+      if (s.aniso.TEXTURE_MAX_ANISOTROPY_EXT && s.samp?.size) {
+        for (const [k, smp] of s.samp) if (k & 16) this.gl.samplerParameterf?.(smp, s.aniso.TEXTURE_MAX_ANISOTROPY_EXT, s.maxA);
+      }
+      this.opts.onNeedsFrame?.();
+    }
+    return next;
+  }
 
   _samp(ws, wt, mip = true) {
     const s = this._s;
