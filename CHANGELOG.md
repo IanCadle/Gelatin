@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Corrected WebGPU sun shadow receiver depth gradients for inverted texture Y and clip-to-UV scaling, and retained a minimum filter footprint on close blockers.
 - WebGPU opaque depth prepass and selection-mask passes now apply the dynamic render scale viewport, and TAAU/SGSR2 copy complete `depth32float` subresources (expiring invalid depth history cleanly).
 - WebGPU scatter layers now follow floating-origin changes alongside ordinary meshes. Culling, shadows, picking and partial updates use the same rebased positions.
 - Added one-time honest warnings (and updated `llms.txt` and JSDoc) for experimental or non-effective options: `shadows: 'vsm'` / `setVsm()`, `rvt` / `setRvt()`, `scene.addGiVolume()` / `setGI({ volumes })`, `localShadowAtlas`, `ssrVndf` (no-op), and `cameraExposure` requests clamped by the `0.05` composite exposure floor.
