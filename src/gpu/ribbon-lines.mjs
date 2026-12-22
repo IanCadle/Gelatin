@@ -149,7 +149,7 @@ ${pick ? `@fragment fn fs_ribbon_pick(i:RibbonVsOut)->@location(0)u32{
   let cov=evalRibbonCov(i);
   if(cov<0.04){discard;}
   return i.pickId;
-}` : `@fragment fn fs_ribbon_line(i:RibbonVsOut)->@location(0)vec4f{
+}` : `fn evalRibbonFrag(i:RibbonVsOut)->vec4f{
   let m=materials[i.materialId];
   let xF=u32(round(max(m.windFlags.z,0.0)));
   if(ribClipDiscard(i.worldPos,xF)){discard;}
@@ -167,7 +167,10 @@ ${pick ? `@fragment fn fs_ribbon_pick(i:RibbonVsOut)->@location(0)u32{
     return vec4f(directTm(col,i.clip.xy,u_frame.viewport.zw,select(u_frame.renderParams.x,1.0,ul),select(u_frame.renderParams.w,0.0,ul),(u_frame.modeParams.w>>24u)&3u),alpha);
   }
   return vec4f(col,alpha);
-}`}`;
+}
+struct RibbonGbufOut{@location(0)c:vec4f,@location(2)gb1:vec4f};
+@fragment fn fs_ribbon_line(i:RibbonVsOut)->@location(0)vec4f{return evalRibbonFrag(i);}
+@fragment fn fs_ribbon_line_gbuf(i:RibbonVsOut)->RibbonGbufOut{return RibbonGbufOut(evalRibbonFrag(i),vec4f(0.0));}`}`;
 }
 
 export const RIBBON_LINE_WGSL = /* @__PURE__ */ buildRibbonWgsl(false);
@@ -277,9 +280,10 @@ export class RibbonLineDrawer {
     return this._pipeline(format, msaa, 'depth32float', true, true, 'normal', resolveBlendState('normal', null).blend, false, null, null);
   }
 
-  _pipeline(format, msaa, depthFormat, depthTest, depthWrite, blendKey, blend, pick, pickLayout, stencil) {
+  _pipeline(format, msaa, depthFormat, depthTest, depthWrite, blendKey, blend, pick, pickLayout, stencil, gbuf = false) {
+    const gb = !pick && Boolean(gbuf);
     const stKey = stencil && depthFormat === 'depth24plus-stencil8' ? JSON.stringify(stencil) : '';
-    const key = `${format}:${msaa}:${depthFormat}:${depthTest ? 1 : 0}:${depthWrite ? 1 : 0}:${pick ? 'pk' : blendKey}:${stKey}`;
+    const key = `${format}:${msaa}:${depthFormat}:${depthTest ? 1 : 0}:${depthWrite ? 1 : 0}:${pick ? 'pk' : blendKey}:${stKey}:${gb ? 1 : 0}`;
     let p = this._pipes.get(key);
     if (p) return p;
     if (pick) {
@@ -299,11 +303,18 @@ export class RibbonLineDrawer {
         multisample: { count: 1 },
       });
     } else {
+      const clearGb = Boolean(gb && depthWrite);
+      const t0Blend = clearGb && blend
+        ? { color: blend.color, alpha: { srcFactor: 'zero', dstFactor: 'zero', operation: 'add' } }
+        : blend;
+      const targets = gb
+        ? [{ format, blend: t0Blend }, { format: 'rgba8unorm', writeMask: 0 }, clearGb ? { format: 'rgb10a2unorm' } : { format: 'rgb10a2unorm', writeMask: 0 }]
+        : [{ format, blend }];
       p = this.device.createRenderPipeline({
         label: `ribbon-line-${key}`,
         layout: this._pl,
         vertex: { module: this._mod, entryPoint: 'vs_ribbon_line' },
-        fragment: { module: this._mod, entryPoint: 'fs_ribbon_line', targets: [{ format, blend }] },
+        fragment: { module: this._mod, entryPoint: clearGb ? 'fs_ribbon_line_gbuf' : 'fs_ribbon_line', targets },
         primitive: { topology: 'triangle-list', cullMode: 'none' },
         depthStencil: buildDepthStencil(depthFormat, depthTest, depthWrite, stencil),
         multisample: { count: msaa },
@@ -363,7 +374,7 @@ export class RibbonLineDrawer {
     const depthFormat = opts?.depthFormat ?? 'depth32float';
     const stencil = opts?.stencil ?? look?.stencil ?? raw?.stencil ?? null;
 
-    const pipe = this._pipeline(format, pick ? 1 : msaa, depthFormat, depthTest, depthWrite, blendKey, blend, pick, opts?.pickLayout ?? null, stencil);
+    const pipe = this._pipeline(format, pick ? 1 : msaa, depthFormat, depthTest, depthWrite, blendKey, blend, pick, opts?.pickLayout ?? null, stencil, Boolean(opts?.gbuf));
     if (!pipe) return 0;
 
     this._ensureSlot(slotIndex);

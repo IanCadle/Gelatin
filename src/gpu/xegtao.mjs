@@ -13,6 +13,23 @@ export function gtsoSpecularOcclusion(nDotV, ao, roughness) {
   return Math.max(0.0, Math.min(1.0, so));
 }
 
+/**
+ * Receiver-tinted SSGI helper (F22): when the lazy 2-target surface G-buffer is active,
+ * tint bounced irradiance by the receiving surface's diffuse albedo `baseColor * (1 - metallic)`.
+ * When G-buffers are absent (`hasSurfaceGbuf === false`), return the default SSGI untouched.
+ */
+export function tintSsgiByReceiverAlbedo(giRgb, baseColor, metallic = 0, hasSurfaceGbuf = false) {
+  const r = Math.max(0, Number(giRgb?.[0]) || 0);
+  const g = Math.max(0, Number(giRgb?.[1]) || 0);
+  const b = Math.max(0, Number(giRgb?.[2]) || 0);
+  if (!hasSurfaceGbuf) return [r, g, b];
+  const diffScale = 1 - Math.max(0, Math.min(1, Number(metallic) || 0));
+  const ar = Math.max(0, Math.min(1, Number(baseColor?.[0]) || 0)) * diffScale;
+  const ag = Math.max(0, Math.min(1, Number(baseColor?.[1]) || 0)) * diffScale;
+  const ab = Math.max(0, Math.min(1, Number(baseColor?.[2]) || 0)) * diffScale;
+  return [r * ar, g * ag, b * ab];
+}
+
 /** 64x64 spatial Hilbert curve index for XeGTAO spatiotemporal noise. */
 export function hilbertIndex(x, y) {
   let px = x & 63;

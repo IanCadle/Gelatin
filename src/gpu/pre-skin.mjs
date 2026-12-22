@@ -446,12 +446,14 @@ export class PreSkinSystem {
     const cw = customState && look.colorWrite === false ? 0 : (globalThis.GPUColorWrite?.ALL ?? 15);
     const dt = customState ? look.depthTest !== false : true;
     const dwOverride = customState && typeof look.depthWrite === 'boolean' ? look.depthWrite : null;
-    const cacheKey = `${baseKey}:${rttFormat ?? ''}:${eff}:${dsFmt}:${sc}:${opts?.fmt ?? ''}:${+Boolean(pipes._sunVisActive)}:${+customState}:${+dt}:${dwOverride ?? ''}:${cw}:${bias}:${slope}:${blend ? JSON.stringify(blend) : ''}:${st ? JSON.stringify(st) : ''}`;
+    const isWgTrans = Boolean(opts?.gbufTrans);
+    const gb = Boolean(!isShadow && !isPick && !rttFormat && (!opts?.isTransparent || isWgTrans) && (!blend || isWgTrans) && pipes._gbufActive && pipes._isGbufKey?.(baseKey));
+    const cacheKey = `${baseKey}:${rttFormat ?? ''}:${eff}:${dsFmt}:${sc}:${opts?.fmt ?? ''}:${+Boolean(pipes._sunVisActive)}:${+gb}:${+customState}:${+dt}:${dwOverride ?? ''}:${cw}:${bias}:${slope}:${blend ? JSON.stringify(blend) : ''}:${st ? JSON.stringify(st) : ''}`;
     let p = this._drawPipes.get(cacheKey);
     if (p) return p;
 
     const fn = pipes.described[baseKey];
-    const baseDesc = pipes._desc ? pipes._desc(fn, eff) : fn();
+    const baseDesc = pipes._desc ? pipes._desc(fn, eff, pipes._sunVisActive, gb) : fn();
     const rawCode = baseDesc._code ?? baseDesc.vertex?.module?.code ?? fn.code;
     const vsScalarCode = patchPreSkinVertexScalarWgsl(rawCode);
     const scalarMod = vsScalarCode ? pipes._mod(vsScalarCode) : null;
@@ -468,7 +470,7 @@ export class PreSkinSystem {
     let targets = baseDesc.fragment?.targets;
     if (targets) {
       if (rttFormat) targets = [{ format: rttFormat }];
-      else if (customState) targets = targets.map((t, idx) => ({ ...t, ...(idx === 0 && opts?.fmt ? { format: opts.fmt } : null), ...(blend ? { blend } : null), writeMask: cw }));
+      else if (customState) targets = targets.map((t, idx) => ({ ...t, ...(idx === 0 && opts?.fmt ? { format: opts.fmt } : null), ...(idx === 0 && blend ? { blend } : null), writeMask: cw === 0 ? 0 : (t.writeMask ?? cw) }));
     }
     let depthStencil = baseDesc.depthStencil;
     if (depthStencil) {

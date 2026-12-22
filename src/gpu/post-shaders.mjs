@@ -9,11 +9,166 @@ fn resolveMinMax(p:vec4f)->vec2f{let c=vec2i(p.xy);let n=textureNumSamples(dM);v
 @fragment fn fs_resolve_depth(@builtin(position)p:vec4f)->@builtin(frag_depth)f32{return resolveMinMax(p).x;}
 @fragment fn fs_resolve_depth_minmax(@builtin(position)p:vec4f)->DMinMax{let mm=resolveMinMax(p);return DMinMax(mm.x,mm);}`;
 
+// Single-sample MSAA resolve for the 2-target surface G-buffer (sample 0 only — zero MSAA averaging of normals/roughness/metalness!).
+export const GBUF_RESOLVE_WGSL = `@group(0)@binding(0)var gb0M:texture_multisampled_2d<f32>;@group(0)@binding(1)var gb1M:texture_multisampled_2d<f32>;
+struct GbufResOut{@location(0)gb0:vec4f,@location(1)gb1:vec4f};
+@vertex fn vs_resolve_gbuf(@builtin(vertex_index)v:u32)->@builtin(position)vec4f{return vec4f(vec2f(f32((v<<1u)&2u),f32(v&2u))*2.0-1.0,0.0,1.0);}
+@fragment fn fs_resolve_gbuf(@builtin(position)p:vec4f)->GbufResOut{let mx=max(vec2i(textureDimensions(gb0M))-vec2i(1),vec2i(0));let c=clamp(vec2i(p.xy),vec2i(0),mx);return GbufResOut(textureLoad(gb0M,c,0),textureLoad(gb1M,c,0));}`;
+
+const GBUF_OCT_DEC_WGSL = `fn g4OctDec(e:vec2f)->vec3f{let f=e*2.0-1.0;var n=vec3f(f.x,f.y,1.0-abs(f.x)-abs(f.y));let t=max(-n.z,0.0);n.x+=select(t,-t,n.x>=0.0);n.y+=select(t,-t,n.y>=0.0);return safeNormalize(n,vec3f(0.0,1.0,0.0));}`;
+const GBUF_SSR_WGSL = `${GBUF_OCT_DEC_WGSL}
+fn evalEnvSpecFb(R:vec3f,rg:f32)->vec3f{let hA=u_frame.hdriParams.w>0.75;let uE=hA||u_frame.hdriParams.w>0.25;let aS=select(max(u_frame.sunColorAmb.w,0.05),1.0,hA);var envC:vec3f;if(uE){let m=u_frame.hdriParams.z;envC=textureSampleLevel(hdriEnvT,hdriSmp,hdriUv(R,u_frame.hdriParams.y),clamp(rg*m,0.0,m)).rgb*u_frame.hdriParams.x;}else{envC=skyMirror(R,rg,clamp(rg*rg*1.15,0.0,1.0),u_frame);}return max(envC,vec3f(0.0))*aS;}
+fn evalGbufSpecPair(sr:vec4f,gb0:vec4f,gb1:vec4f,d0:f32,uv:vec2f)->array<vec3f,2>{let ndc=vec2f(uv.x*2.0-1.0,1.0-uv.y*2.0);let wpH=u_frame.invViewProj*vec4f(ndc,d0,1.0);let wp=wpH.xyz/max(wpH.w,1e-6);let V=safeNormalize(u_frame.camPosTime.xyz-wp,vec3f(0.0,0.0,1.0));var N=g4OctDec(gb1.rg);if(dot(N,V)<0.0){N=-N;}let nv=max(dot(N,V),1e-4);let rg=clamp(gb1.b,0.03,0.98);let al=clamp(gb0.rgb,vec3f(0.0),vec3f(1.0));let mt=clamp(gb0.a,0.0,1.0);let F0=mix(vec3f(0.04),al,mt);let FssEss=specE(F0,envBrdfAB(rg,nv));let R=reflect(-V,N);return array<vec3f,2>(evalEnvSpecFb(R,rg)*FssEss,max(sr.rgb,vec3f(0.0))*FssEss);}
+fn applyGbufSsr(h:vec3f,sr:vec4f,gb0:vec4f,gb1:vec4f,d0:f32,uv:vec2f,ssrStr:f32,ssrW:f32)->vec3f{let conf=clamp(sr.a*clamp(ssrStr,0.0,1.0),0.0,1.0);if(conf<=0.0005){return h;}if(u_frame.reserved0.x>0.5&&gb1.a>0.5&&d0>1e-6){let sp=evalGbufSpecPair(sr,gb0,gb1,d0,uv);let oldSpec=min(sp[0],h);return max(h-oldSpec*conf+sp[1]*conf,vec3f(0.0));}if(ssrW<0.02){return h;}return max(mix(h,max(sr.rgb,vec3f(0.0)),conf),vec3f(0.0));}`;
+
+const GBUF_INJECT_DECL = `struct G4GbufOut{@location(0)c:vec4f,@location(1)gb0:vec4f,@location(2)gb1:vec4f};
+var<private> g4_gb0:vec4f=vec4f(0.0);var<private> g4_gb1:vec4f=vec4f(0.0);
+fn g4OctEnc(nIn:vec3f)->vec2f{let n=safeNormalize(nIn,vec3f(0.0,1.0,0.0));let p=n.xy*(1.0/max(abs(n.x)+abs(n.y)+abs(n.z),1e-6));let f=select(p,(vec2f(1.0)-abs(p.yx))*vec2f(select(-1.0,1.0,p.x>=0.0),select(-1.0,1.0,p.y>=0.0)),n.z<0.0);return clamp(f*0.5+0.5,vec2f(0.0),vec2f(1.0));}`;
+
+/** Inject lazy 2-target surface G-buffer MRT outputs (`gb0: rgba8unorm`, `gb1: rgb10a2unorm`) into opaque PBR/field shaders. */
+export function injectGbufWgsl(code) {
+  if (!code || !code.includes('fn shadePbrSurfaceEx(') || code.includes('struct G4GbufOut{')) return code;
+  let out = code;
+  out = out.replace('fn shadePbrSurfaceEx(', `${GBUF_INJECT_DECL}\nfn shadePbrSurfaceEx(`);
+  out = out.replace(
+    'let wp=i.worldPos;var al=alIn;var rg=clamp(rgIn,0.03,0.98);var cc=ccIn;var cr=crIn;',
+    'g4_gb0=vec4f(0.0);g4_gb1=vec4f(0.0);let wp=i.worldPos;var al=alIn;var rg=clamp(rgIn,0.03,0.98);var cc=ccIn;var cr=crIn;',
+  );
+  out = out.replace(
+    'return vec4f(max(rd,vec3f(0.0)),select(indShare,floor(indShare*15.0+0.5)*2.0+sW,u_frame.postParams.x>0.001));}',
+    'g4_gb0=vec4f(clamp(al,vec3f(0.0),vec3f(1.0)),clamp(mt,0.0,1.0));g4_gb1=vec4f(g4OctEnc(N),clamp(rg,0.03,0.98),1.0);return vec4f(max(rd,vec3f(0.0)),select(indShare,floor(indShare*15.0+0.5)*2.0+sW,u_frame.postParams.x>0.001));}',
+  );
+  out = out
+    .replace(
+      '@fragment fn fs_pbr(i:MeshVsOut,@builtin(front_facing)ff:bool)->@location(0)vec4f{return evalPbrCore(i,ff,false,false);}',
+      '@fragment fn fs_pbr(i:MeshVsOut,@builtin(front_facing)ff:bool)->G4GbufOut{let c=evalPbrCore(i,ff,false,false);return G4GbufOut(c,g4_gb0,g4_gb1);}',
+    )
+    .replace(
+      '@fragment fn fs_pbr_cutout(i:MeshVsOut,@builtin(front_facing)ff:bool)->@location(0)vec4f{return evalPbrCore(i,ff,false,true);}',
+      '@fragment fn fs_pbr_cutout(i:MeshVsOut,@builtin(front_facing)ff:bool)->G4GbufOut{let c=evalPbrCore(i,ff,false,true);return G4GbufOut(c,g4_gb0,g4_gb1);}',
+    )
+    .replace(
+      '@fragment fn fs_pbr(i:MeshVsOut,@builtin(front_facing)ff:bool)->@location(0)vec4f{return evalCfCore(i,ff,false);}',
+      '@fragment fn fs_pbr(i:MeshVsOut,@builtin(front_facing)ff:bool)->G4GbufOut{let c=evalCfCore(i,ff,false);return G4GbufOut(c,g4_gb0,g4_gb1);}',
+    )
+    .replace(
+      '@fragment fn fs_meshlet(i:MO,@builtin(front_facing)ff:bool)->@location(0)vec4f{return evalMeshletShade(i,ff);}',
+      '@fragment fn fs_meshlet(i:MO,@builtin(front_facing)ff:bool)->G4GbufOut{g4_gb0=vec4f(0.0);g4_gb1=vec4f(0.0);let c=evalMeshletShade(i,ff);return G4GbufOut(c,g4_gb0,g4_gb1);}',
+    )
+    .replace(
+      /@fragment\s+fn\s+fs_pbr\s*\(((?:[^()]|\([^)]*\))*)\)\s*->\s*@location\(0\)\s*vec4f\s*\{([\s\S]*?)return\s+r\s*;\s*\}/,
+      '@fragment fn fs_pbr($1)->G4GbufOut{$2return G4GbufOut(r,g4_gb0,g4_gb1);}',
+    );
+  return out;
+}
+
+/** Wrap a non-PBR fragment entry point so covered pixels clear `@location(2) gb1` to `vec4f(0.0)` (`gb1.a = 0`). */
+export function injectGbufClearWgsl(code, entryPoint) {
+  if (!code || !entryPoint || code.includes('struct G4GbClrOut{')) return code;
+  const re = new RegExp(`@fragment\\s+fn\\s+${entryPoint}\\s*\\(((?:[^()]|\\([^)]*\\))*)\\)\\s*->\\s*@location\\(0\\)\\s*vec4f\\s*\\{`);
+  const m = re.exec(code);
+  if (!m) return code;
+  const rawParams = m[1].trim();
+  const parts = rawParams ? rawParams.split(',').map((s) => s.trim()).filter(Boolean) : [];
+  const cleanParams = parts.map((p) => p.replace(/@[A-Za-z_]\w*(?:\([^)]*\))?\s*/g, '').trim()).join(',');
+  const argNames = parts.map((p) => p.replace(/@[A-Za-z_]\w*(?:\([^)]*\))?\s*/g, '').split(':')[0].trim()).join(',');
+  const orig = `g4_orig_${entryPoint}`;
+  const out = code.replace(re, `fn ${orig}(${cleanParams})->vec4f{`);
+  return `${out}\nstruct G4GbClrOut{@location(0)c:vec4f,@location(2)gb1:vec4f};\n@fragment fn ${entryPoint}(${rawParams})->G4GbClrOut{return G4GbClrOut(${orig}(${argNames}),vec4f(0.0));}`;
+}
+
+/** Octahedral normal encoder matching `g4OctEnc` in WGSL (`rgb10a2unorm` `.rg` 10+10-bit packing). */
+export function encodeOctNormal10(n) {
+  const len = Math.hypot(n[0], n[1], n[2]);
+  const nx = len > 1e-15 ? n[0] / len : 0;
+  const ny = len > 1e-15 ? n[1] / len : 1;
+  const nz = len > 1e-15 ? n[2] / len : 0;
+  const invL1 = 1 / Math.max(Math.abs(nx) + Math.abs(ny) + Math.abs(nz), 1e-6);
+  let px = nx * invL1;
+  let py = ny * invL1;
+  if (nz < 0) {
+    const ox = px;
+    const oy = py;
+    px = (1 - Math.abs(oy)) * (ox >= 0 ? 1 : -1);
+    py = (1 - Math.abs(ox)) * (oy >= 0 ? 1 : -1);
+  }
+  return [Math.max(0, Math.min(1, px * 0.5 + 0.5)), Math.max(0, Math.min(1, py * 0.5 + 0.5))];
+}
+
+/** Octahedral normal decoder matching `g4OctDec` in WGSL. */
+export function decodeOctNormal10(e) {
+  let x = e[0] * 2 - 1;
+  let y = e[1] * 2 - 1;
+  const z = 1 - Math.abs(x) - Math.abs(y);
+  const t = Math.max(-z, 0);
+  x += x >= 0 ? -t : t;
+  y += y >= 0 ? -t : t;
+  const len = Math.hypot(x, y, z);
+  return len > 1e-15 ? [x / len, y / len, z / len] : [0, 1, 0];
+}
+
+function envBrdfAbCpu(r, nv) {
+  const a = r * r;
+  const a2 = a * a;
+  const t = a / (nv + a);
+  const x = 1 - nv;
+  const x2 = x * x;
+  const E = Math.max(0.05, Math.min(1, 1 - (a2 * (0.4 * nv + 0.2 * a) + 2 * t * (1 - t) * (0.1 + a)) / (1 + 0.5 * a)));
+  const B = Math.min((x2 * x2 * x + 2.6 * a * x2 * x) / (1 + 80 * a2 + 5 * t * r), E);
+  return [E - B, B];
+}
+
+/**
+ * Pure CPU reference matching `applyGbufSsr` in `COMPOSITE_AGX_WGSL` & `TAA_WGSL` (F20 energy conservation).
+ * Replaces fallback specular IBL proportionally to hit confidence without exceeding 100% reflected energy.
+ */
+export function evaluateEnergyConservingSsr({
+  baseColor = [1, 1, 1],
+  metallic = 1,
+  roughness = 0.03,
+  nDotV = 1,
+  diffuseIbl = [0, 0, 0],
+  fallbackSpecEnv = [0, 0, 0],
+  ssrHitRadiance = [0, 0, 0],
+  hitConfidence = 1,
+  ssrStrength = 1,
+} = {}) {
+  const nv = Math.max(1e-4, Math.min(1, nDotV));
+  const rg = Math.max(0.03, Math.min(0.98, roughness));
+  const mt = Math.max(0, Math.min(1, metallic));
+  const conf = Math.max(0, Math.min(1, hitConfidence * Math.max(0, Math.min(1, ssrStrength))));
+  const [abX, abY] = envBrdfAbCpu(rg, nv);
+  const sumAb = Math.max(abX + abY, 0.05);
+  const out = [0, 0, 0];
+  let skyNum = 0;
+  let skyDen = 0;
+  for (let c = 0; c < 3; c++) {
+    const al = Math.max(0, Math.min(1, baseColor[c] ?? 0));
+    const f0 = 0.04 * (1 - mt) + al * mt;
+    const ms = 1 + f0 * (1 / sumAb - 1);
+    const fssEss = Math.max(0, Math.min(1, (f0 * abX + abY) * ms));
+    const diff = Math.max(0, 1 - fssEss) * (1 - mt) * al * Math.max(0, diffuseIbl[c] ?? 0);
+    const fbSpec = Math.max(0, fallbackSpecEnv[c] ?? 0) * fssEss;
+    const h = diff + fbSpec;
+    const oldSpec = Math.min(fbSpec, h);
+    const ssrSpec = Math.max(0, ssrHitRadiance[c] ?? 0) * fssEss;
+    out[c] = Math.max(0, h - oldSpec * conf + ssrSpec * conf);
+    skyNum += Math.max(0, fbSpec - oldSpec * conf);
+    skyDen += fbSpec;
+  }
+  return {
+    out,
+    confidence: conf,
+    oldSkyFraction: skyDen > 1e-8 ? skyNum / skyDen : 0,
+  };
+}
+
 // Composite with selectable AgX / Khronos PBR Neutral / None tone mapping, triangular-PDF IGN dithering,
 // indirect-only SSAO modulation, energy-conserving SSR replacement, and seamless volumetric underwater Beer-Lambert + 8-step Mie god-rays.
 export const COMPOSITE_AGX_WGSL = `${COMMON_WGSL}${G0_F}
 struct WaterUniforms{cascadeLengths:vec4f,waterLevel:vec4f,absorption:vec4f,scatter:vec4f,foamParams:vec4f,foamTint:vec4f,optics:vec4f,shoreBox:vec4f,swellDir:vec4f,flags:vec4u,rteUv01:vec4f,rteUv2C:vec4f,gerstPhase0:vec4f,gerstPhase1:vec4f};
-@group(0)@binding(1)var hT:texture_2d<f32>;@group(0)@binding(2)var bT:texture_2d<f32>;@group(0)@binding(3)var sL:sampler;@group(0)@binding(4)var aT:texture_2d<f32>;@group(0)@binding(5)var ssrT:texture_2d<f32>;@group(0)@binding(6)var csT:texture_2d<f32>;@group(0)@binding(7)var dT:texture_depth_2d;@group(0)@binding(8)var causticT:texture_2d<f32>;@group(0)@binding(9)var<uniform>u_water:WaterUniforms;@group(0)@binding(10)var<storage,read>u_autoExp:vec4f;${POST_VS}
+@group(0)@binding(1)var hT:texture_2d<f32>;@group(0)@binding(2)var bT:texture_2d<f32>;@group(0)@binding(3)var sL:sampler;@group(0)@binding(4)var aT:texture_2d<f32>;@group(0)@binding(5)var ssrT:texture_2d<f32>;@group(0)@binding(6)var csT:texture_2d<f32>;@group(0)@binding(7)var dT:texture_depth_2d;@group(0)@binding(8)var causticT:texture_2d<f32>;@group(0)@binding(9)var<uniform>u_water:WaterUniforms;@group(0)@binding(10)var<storage,read>u_autoExp:vec4f;@group(0)@binding(11)var gb0T:texture_2d<f32>;@group(0)@binding(12)var gb1T:texture_2d<f32>;@group(0)@binding(13)var hdriEnvT:texture_2d<f32>;@group(0)@binding(14)var hdriSmp:sampler;${POST_VS}
+${GBUF_SSR_WGSL}
 fn edgeLuma(c:vec3f)->f32{
 let l=max(dot(c,vec3f(.2126,.7152,.0722)),0.0);
 return sqrt(l/(.35+l));
@@ -46,9 +201,12 @@ let isUnlit=raw.a<-0.5;
 let isStrand=raw.a>=31.5;
 let indShare=select(select(clamp(raw.a,0.0,1.0),clamp(floor(raw.a*0.5)/15.0,0.0,1.0),u_frame.postParams.x>0.001),0.35,isStrand);
 if(!isUnlit){
+let hasGb=u_frame.reserved0.x>0.5;
+let gDim=vec2i(textureDimensions(gb0T));let gPx=clamp(vec2i(dUv*vec2f(gDim)),vec2i(0),max(gDim-vec2i(1),vec2i(0)));
+let gb0=textureLoad(gb0T,gPx,0);let gb1=textureLoad(gb1T,gPx,0);
+if(!isStrand&&u_frame.postParams.x>0.001&&u_frame.postParams.y<=0.001){let ssrW=clamp(raw.a-floor(raw.a*0.5)*2.0,0.0,1.0);let dDim=vec2i(textureDimensions(dT));let dPx=clamp(vec2i(dUv*vec2f(dDim)),vec2i(0),max(dDim-vec2i(1),vec2i(0)));let sr=textureSampleLevel(ssrT,sL,dUv,0.0);h=applyGbufSsr(h,sr,gb0,gb1,textureLoad(dT,dPx,0),i.uv,u_frame.postParams.x,ssrW);}
 if((u_frame.modeParams.w&(1u<<26u))!=0u){let cs=clamp(textureSampleLevel(csT,sL,dUv,0.0).r,0.0,1.0);h*=mix(cs,1.0,indShare);}
-if(u_frame.ssaoParams.x>0.5){let sa=textureSampleLevel(aT,sL,dUv,0.0);let hasGi=u_frame.ssaoParams.z>0.001;let aoF=mix(1.0,clamp(select(sa.r,sa.a,u_frame.ssaoParams.x>1.5),0.0,1.0),u_frame.ssaoParams.y);h*=mix(1.0,aoF,indShare);if(hasGi){h+=max(sa.rgb,vec3f(0.0))*u_frame.ssaoParams.z;}}
-if(!isStrand&&u_frame.postParams.x>0.001&&u_frame.postParams.y<=0.001){let sr=textureSampleLevel(ssrT,sL,dUv,0.0);let sw=clamp(sr.a*u_frame.postParams.x,0.0,0.92);h=max(h*(1.0-sw*indShare*0.55)+sr.rgb*sw,vec3f(0.0));}
+if(u_frame.ssaoParams.x>0.5){let sa=textureSampleLevel(aT,sL,dUv,0.0);let hasGi=u_frame.ssaoParams.z>0.001;let aoF=mix(1.0,clamp(select(sa.r,sa.a,u_frame.ssaoParams.x>1.5),0.0,1.0),u_frame.ssaoParams.y);h*=mix(1.0,aoF,indShare);if(hasGi){let giTint=select(vec3f(1.0),clamp(gb0.rgb,vec3f(0.0),vec3f(1.0))*(1.0-clamp(gb0.a,0.0,1.0)),hasGb&&gb1.a>0.5);h+=max(sa.rgb,vec3f(0.0))*giTint*u_frame.ssaoParams.z;}}
 }
 if(u_water.flags.x!=0u&&u_frame.camPosTime.y<u_water.waterLevel.x+0.12){
   let camSub=u_water.waterLevel.x-u_frame.camPosTime.y;
@@ -253,30 +411,39 @@ fn cs_bloom_up(@builtin(global_invocation_id)gid:vec3u){
   textureStore(dstOut,gid.xy,vec4f(max(c0*0.24+c1*0.42+c2*0.34,vec3f(0.0)),1.0));
 }`;
 
-export const SSR_WGSL = `${COMMON_WGSL}${G0_F}@group(0)@binding(1)var cT:texture_2d<f32>;@group(0)@binding(2)var dT:texture_depth_2d;@group(0)@binding(3)var sL:sampler;${POST_VS}
+export const SSR_WGSL = `${COMMON_WGSL}${G0_F}@group(0)@binding(1)var cT:texture_2d<f32>;@group(0)@binding(2)var dT:texture_depth_2d;@group(0)@binding(3)var sL:sampler;@group(0)@binding(4)var gb0T:texture_2d<f32>;@group(0)@binding(5)var gb1T:texture_2d<f32>;${POST_VS}
+${GBUF_OCT_DEC_WGSL}
 fn unpW(uv:vec2f,dz:f32)->vec3f{let h=u_frame.invViewProj*vec4f(uv.x*2.0-1.0,1.0-uv.y*2.0,dz,1.0);return h.xyz/max(h.w,1e-6);}
 fn prjS(wp:vec3f)->vec3f{let h=u_frame.viewProj*vec4f(wp,1.0);let iw=1.0/max(h.w,1e-6);return vec3f(h.x*iw*0.5+0.5,0.5-h.y*iw*0.5,h.z*iw);}
 @fragment fn fs_ssr(i:PostOut)->@location(0)vec4f{let vp=u_frame.viewport.xy;let mx=vec2i(vp)-vec2i(1);let fp=clamp(vec2i(i.uv*vp),vec2i(0),mx);
 let d0=textureLoad(dT,fp,0);if(d0<=1e-6){return vec4f(0.0);}
-let c0=textureLoad(cT,fp,0);let ssrW=clamp(c0.a-floor(c0.a*0.5)*2.0,0.0,1.0);if(ssrW<0.02){return vec4f(0.0);}
+let gDim=vec2i(textureDimensions(gb1T));let gPx=clamp(fp,vec2i(0),max(gDim-vec2i(1),vec2i(0)));
+let gb1=textureLoad(gb1T,gPx,0);let useGb=u_frame.reserved0.x>0.5&&gb1.a>0.5;
+let c0=textureLoad(cT,fp,0);let ssrW=clamp(c0.a-floor(c0.a*0.5)*2.0,0.0,1.0);
+let gbRough=clamp(gb1.b,0.03,0.98);let roughFade=1.0-smoothstep(0.08,0.55,gbRough);
+if(useGb){if(roughFade<0.01){return vec4f(0.0);}}else if(ssrW<0.02){return vec4f(0.0);}
 let np=u_frame.camRightNear.w;let fpl=u_frame.camUpFar.w;let z0=rzLin(d0,np,fpl);
 let iv=u_frame.viewport.zw;let u0=(vec2f(fp)+0.5)*iv;let wp0=unpW(u0,d0);
-let dL=textureLoad(dT,max(fp-vec2i(1,0),vec2i(0)),0);let dR=textureLoad(dT,min(fp+vec2i(1,0),mx),0);let dU=textureLoad(dT,max(fp-vec2i(0,1),vec2i(0)),0);let dD=textureLoad(dT,min(fp+vec2i(0,1),mx),0);
-let zL=select(fpl,rzLin(dL,np,fpl),dL>1e-6);let zR=select(fpl,rzLin(dR,np,fpl),dR>1e-6);let zU=select(fpl,rzLin(dU,np,fpl),dU>1e-6);let zD=select(fpl,rzLin(dD,np,fpl),dD>1e-6);
-// Guard thin silhouette edges AND non-planar curved-mesh facets using world-space dihedral normal coherence over +-3px!
-// Flat/planar glossy floors, walls, mirrors & water have coplanarity == 1.000 at any angle; curved sculptures transition smoothly to IBL.
-let dZx=min(abs(zR-z0),abs(zL-z0));let dZy=min(abs(zD-z0),abs(zU-z0));
-let edgeGuard=1.0-smoothstep(max(z0*0.015,0.012),max(z0*0.055,0.05),max(dZx,dZy));if(edgeGuard<0.02){return vec4f(0.0);}
-let wpL=unpW(u0-vec2f(iv.x,0.0),dL);let wpR=unpW(u0+vec2f(iv.x,0.0),dR);let wpU=unpW(u0-vec2f(0.0,iv.y),dU);let wpD=unpW(u0+vec2f(0.0,iv.y),dD);
-let dx=select(wp0-wpL,wpR-wp0,abs(zR-z0)<abs(zL-z0));
-let dy=select(wp0-wpU,wpD-wp0,abs(zD-z0)<abs(zU-z0));
-let V=safeNormalize(u_frame.camPosTime.xyz-wp0,vec3f(0.0,0.0,1.0));var N=safeNormalize(cross(dy,dx),V);if(dot(N,V)<0.0){N=-N;}
-let dL3=textureLoad(dT,max(fp-vec2i(3,0),vec2i(0)),0);let dR3=textureLoad(dT,min(fp+vec2i(3,0),mx),0);let dU3=textureLoad(dT,max(fp-vec2i(0,3),vec2i(0)),0);let dD3=textureLoad(dT,min(fp+vec2i(0,3),mx),0);
-let wpL3=unpW(u0-vec2f(iv.x*3.0,0.0),dL3);let wpR3=unpW(u0+vec2f(iv.x*3.0,0.0),dR3);let wpU3=unpW(u0-vec2f(0.0,iv.y*3.0),dU3);let wpD3=unpW(u0+vec2f(0.0,iv.y*3.0),dD3);
-let stepX=max(length(dx),1e-4)*3.0;let stepY=max(length(dy),1e-4)*3.0;
-let devX=min(abs(dot(wpR3-wp0,N)),abs(dot(wpL3-wp0,N)))/stepX;
-let devY=min(abs(dot(wpD3-wp0,N)),abs(dot(wpU3-wp0,N)))/stepY;
-let curvGuard=1.0-smoothstep(0.025,0.095,max(devX,devY));if(curvGuard<0.02){return vec4f(0.0);}
+let V=safeNormalize(u_frame.camPosTime.xyz-wp0,vec3f(0.0,0.0,1.0));
+var N:vec3f;var edgeGuard=1.0;var curvGuard=1.0;
+if(useGb){
+  N=g4OctDec(gb1.rg);if(dot(N,V)<0.0){N=-N;}
+}else{
+  let dL=textureLoad(dT,max(fp-vec2i(1,0),vec2i(0)),0);let dR=textureLoad(dT,min(fp+vec2i(1,0),mx),0);let dU=textureLoad(dT,max(fp-vec2i(0,1),vec2i(0)),0);let dD=textureLoad(dT,min(fp+vec2i(0,1),mx),0);
+  let zL=select(fpl,rzLin(dL,np,fpl),dL>1e-6);let zR=select(fpl,rzLin(dR,np,fpl),dR>1e-6);let zU=select(fpl,rzLin(dU,np,fpl),dU>1e-6);let zD=select(fpl,rzLin(dD,np,fpl),dD>1e-6);
+  let dZx=min(abs(zR-z0),abs(zL-z0));let dZy=min(abs(zD-z0),abs(zU-z0));
+  edgeGuard=1.0-smoothstep(max(z0*0.015,0.012),max(z0*0.055,0.05),max(dZx,dZy));if(edgeGuard<0.02){return vec4f(0.0);}
+  let wpL=unpW(u0-vec2f(iv.x,0.0),dL);let wpR=unpW(u0+vec2f(iv.x,0.0),dR);let wpU=unpW(u0-vec2f(0.0,iv.y),dU);let wpD=unpW(u0+vec2f(0.0,iv.y),dD);
+  let dx=select(wp0-wpL,wpR-wp0,abs(zR-z0)<abs(zL-z0));
+  let dy=select(wp0-wpU,wpD-wp0,abs(zD-z0)<abs(zU-z0));
+  N=safeNormalize(cross(dy,dx),V);if(dot(N,V)<0.0){N=-N;}
+  let dL3=textureLoad(dT,max(fp-vec2i(3,0),vec2i(0)),0);let dR3=textureLoad(dT,min(fp+vec2i(3,0),mx),0);let dU3=textureLoad(dT,max(fp-vec2i(0,3),vec2i(0)),0);let dD3=textureLoad(dT,min(fp+vec2i(0,3),mx),0);
+  let wpL3=unpW(u0-vec2f(iv.x*3.0,0.0),dL3);let wpR3=unpW(u0+vec2f(iv.x*3.0,0.0),dR3);let wpU3=unpW(u0-vec2f(0.0,iv.y*3.0),dU3);let wpD3=unpW(u0+vec2f(0.0,iv.y*3.0),dD3);
+  let stepX=max(length(dx),1e-4)*3.0;let stepY=max(length(dy),1e-4)*3.0;
+  let devX=min(abs(dot(wpR3-wp0,N)),abs(dot(wpL3-wp0,N)))/stepX;
+  let devY=min(abs(dot(wpD3-wp0,N)),abs(dot(wpU3-wp0,N)))/stepY;
+  curvGuard=1.0-smoothstep(0.025,0.095,max(devX,devY));if(curvGuard<0.02){return vec4f(0.0);}
+}
 let R=reflect(-V,N);let awayFade=1.0-smoothstep(0.55,0.92,dot(R,V));if(awayFade<0.02){return vec4f(0.0);}
 let camD=length(u_frame.camPosTime.xyz-wp0);let rLen=clamp(camD*2.2,6.0,64.0);
 let pStart=wp0+N*max(camD*0.008,0.025);
@@ -298,13 +465,13 @@ let rz=rzLin(sp.z,np,fpl);let gz=select(fpl,rzLin(sz,np,fpl),sz>1e-6);
 if(rz>=gz){hi=md;hitUv=sp.xy;}else{lo=md;}}
 let edge=smoothstep(0.0,0.12,min(min(hitUv.x,1.0-hitUv.x),min(hitUv.y,1.0-hitUv.y)));
 let distFade=1.0-smoothstep(0.75,1.0,tCur/max(rLen,1e-4));
+let rawHit=clamp(textureSampleLevel(cT,sL,hitUv*select(vec2f(1.0),min(u_frame.timeInfo.zw,vec2f(1.0)),u_frame.timeInfo.zw>vec2f(1e-4)),0.0).rgb,vec3f(0.0),vec3f(24.0));
+if(useGb){return vec4f(rawHit,clamp(edge*distFade*awayFade*roughFade,0.0,1.0));}
 let fres=0.18+0.82*pow(clamp(1.0-max(dot(N,V),0.0),0.0,1.0),4.0);
-// Preserve dielectric neutral Fresnel while tinting metallic reflections by surface chromaticity (prevents chalky gray blotches on bronze/gold).
 let cPeak=max(c0.r,max(c0.g,c0.b));
 let cTint=select(vec3f(1.0),clamp(c0.rgb/max(cPeak,0.05),vec3f(0.32),vec3f(1.0)),cPeak>0.015);
 let metalTint=mix(vec3f(1.0),cTint,smoothstep(0.34,0.72,ssrW));
-let col=clamp(textureSampleLevel(cT,sL,hitUv*select(vec2f(1.0),min(u_frame.timeInfo.zw,vec2f(1.0)),u_frame.timeInfo.zw>vec2f(1e-4)),0.0).rgb,vec3f(0.0),vec3f(14.0))*metalTint;
-return vec4f(col,clamp(edge*distFade*awayFade*edgeGuard*curvGuard*fres*ssrW,0.0,1.0));}`;
+return vec4f(min(rawHit,vec3f(14.0))*metalTint,clamp(edge*distFade*awayFade*edgeGuard*curvGuard*fres*ssrW,0.0,1.0));}`;
 
 // Separable depth-guided confidence-weighted bilateral filter for half-res SSR (silky smooth even with TAA off, 0 silhouette bleed, fast empty-pixel early-out!).
 export const SSR_BLUR_WGSL = `${COMMON_WGSL}${G0_F}@group(0)@binding(1)var sT:texture_2d<f32>;@group(0)@binding(2)var dT:texture_depth_2d;@group(0)@binding(3)var<uniform>uB:vec4f;@group(0)@binding(4)var sL:sampler;${POST_VS}
@@ -337,7 +504,8 @@ for(var t=0u;t<4u;t++){
 return vec4f(select(vec3f(0.0),cSum/max(cW,1e-5),cW>1e-5),clamp(aSum/max(wSum,1e-4),0.0,1.0));}`;
 
 // Fixed TAA: zero double-jitter + single ssrT fetch + fused AO/SSGI/bloom taaComp MRT (`26.04`) + DRS sub-rect support!
-export const TAA_WGSL = `${COMMON_WGSL}${G0_F}@group(0)@binding(1)var curT:texture_2d<f32>;@group(0)@binding(2)var histT:texture_2d<f32>;@group(0)@binding(3)var dT:texture_depth_2d;@group(0)@binding(4)var ssrT:texture_2d<f32>;@group(0)@binding(5)var sL:sampler;@group(0)@binding(6)var aT:texture_2d<f32>;@group(0)@binding(7)var bT:texture_2d<f32>;${POST_VS}
+export const TAA_WGSL = `${COMMON_WGSL}${G0_F}@group(0)@binding(1)var curT:texture_2d<f32>;@group(0)@binding(2)var histT:texture_2d<f32>;@group(0)@binding(3)var dT:texture_depth_2d;@group(0)@binding(4)var ssrT:texture_2d<f32>;@group(0)@binding(5)var sL:sampler;@group(0)@binding(6)var aT:texture_2d<f32>;@group(0)@binding(7)var bT:texture_2d<f32>;@group(0)@binding(8)var gb0T:texture_2d<f32>;@group(0)@binding(9)var gb1T:texture_2d<f32>;@group(0)@binding(10)var hdriEnvT:texture_2d<f32>;@group(0)@binding(11)var hdriSmp:sampler;${POST_VS}
+${GBUF_SSR_WGSL}
 fn rgbToYCoCg(c:vec3f)->vec3f{return vec3f(0.25*c.r+0.5*c.g+0.25*c.b,0.5*c.r-0.5*c.b,-0.25*c.r+0.5*c.g-0.25*c.b);}
 fn yCoCgToRgb(y:vec3f)->vec3f{return max(vec3f(y.x+y.y-y.z,y.x+y.z,y.x-y.y-y.z),vec3f(0.0));}
 fn tMap(c:vec3f)->vec3f{return c/(1.0+dot(c,vec3f(0.2126,0.7152,0.0722)));}
@@ -355,10 +523,11 @@ o+=textureSampleLevel(histT,sL,vec2f(t12.x,t3.y),0.0).rgb*(w12.x*w3.y);
 return max(o/max(w12.x*w0.y+w0.x*w12.y+w12.x*w12.y+w3.x*w12.y+w12.x*w3.y,1e-4),vec3f(0.0));}
 fn evalTaa(i:PostOut)->vec4f{let vp=u_frame.viewport.xy;let iv=u_frame.viewport.zw;let dSc=select(vec2f(1.0),min(u_frame.timeInfo.zw,vec2f(1.0)),u_frame.timeInfo.zw>vec2f(1e-4));let mx=vec2i(vp)-vec2i(1);let fp=clamp(vec2i(i.clip.xy),vec2i(0),mx);
 let cRaw=textureLoad(curT,fp,0);var cur=max(cRaw.rgb,vec3f(0.0));
-var ssrAdd=vec3f(0.0);var ssrMix=0.0;let indShare=clamp(floor(cRaw.a*0.5)/15.0,0.0,1.0);
-if(u_frame.postParams.x>0.001&&cRaw.a>=-0.5&&cRaw.a<31.5){let sr=textureSampleLevel(ssrT,sL,i.uv*dSc,0.0);ssrMix=clamp(sr.a*u_frame.postParams.x,0.0,0.92);ssrAdd=sr.rgb;cur=max(cur*(1.0-ssrMix*indShare*0.55)+ssrAdd*ssrMix,vec3f(0.0));}
+var ssrConf=0.0;var ssrFbSpec=vec3f(0.0);var ssrNewSpec=vec3f(0.0);var ssrUseGb=false;var ssrRawRgb=vec3f(0.0);
+let d0C=textureLoad(dT,fp,0);
+if(u_frame.postParams.x>0.001&&cRaw.a>=-0.5&&cRaw.a<31.5){let ssrW=clamp(cRaw.a-floor(cRaw.a*0.5)*2.0,0.0,1.0);let sr=textureSampleLevel(ssrT,sL,i.uv*dSc,0.0);ssrConf=clamp(sr.a*clamp(u_frame.postParams.x,0.0,1.0),0.0,1.0);ssrRawRgb=max(sr.rgb,vec3f(0.0));let gDim=vec2i(textureDimensions(gb0T));let gPx=clamp(fp,vec2i(0),max(gDim-vec2i(1),vec2i(0)));let gb0=textureLoad(gb0T,gPx,0);let gb1=textureLoad(gb1T,gPx,0);cur=applyGbufSsr(cur,sr,gb0,gb1,d0C,(vec2f(fp)+0.5)*iv,u_frame.postParams.x,ssrW);if(ssrConf>0.0005&&u_frame.reserved0.x>0.5&&gb1.a>0.5&&d0C>1e-6){let sp=evalGbufSpecPair(sr,gb0,gb1,d0C,(vec2f(fp)+0.5)*iv);ssrFbSpec=sp[0];ssrNewSpec=sp[1];ssrUseGb=true;}else if(ssrW<0.02){ssrConf=0.0;}}
 if(u_frame.postParams.y>=0.99||u_frame.modeParams.y!=0u){return vec4f(cur,cRaw.a);}
-var bestD=textureLoad(dT,fp,0);var bestP=fp;
+var bestD=d0C;var bestP=fp;
 let d00=clamp(fp+vec2i(-1,-1),vec2i(0),mx);let z00=textureLoad(dT,d00,0);if(z00>bestD){bestD=z00;bestP=d00;}
 let d10=clamp(fp+vec2i(1,-1),vec2i(0),mx);let z10=textureLoad(dT,d10,0);if(z10>bestD){bestD=z10;bestP=d10;}
 let d01=clamp(fp+vec2i(-1,1),vec2i(0),mx);let z01=textureLoad(dT,d01,0);if(z01>bestD){bestD=z01;bestP=d01;}
@@ -373,7 +542,7 @@ let pUv=uCur+(pBest-uBestUnj);
 if(prevH.w<=1e-5||pUv.x<=0.001||pUv.x>=0.999||pUv.y<=0.001||pUv.y>=0.999){return vec4f(cur,cRaw.a);}
 let yc0=rgbToYCoCg(tMap(cur));var m1=yc0;var m2=yc0*yc0;
 for(var oy=-1;oy<=1;oy++){for(var ox=-1;ox<=1;ox++){if(ox==0&&oy==0){continue;}let q=clamp(fp+vec2i(ox,oy),vec2i(0),mx);var s=max(textureLoad(curT,q,0).rgb,vec3f(0.0));
-if(ssrMix>0.0){s=max(s*(1.0-ssrMix*indShare*0.55)+ssrAdd*ssrMix,vec3f(0.0));}
+if(ssrConf>0.0005){if(ssrUseGb){s=max(s-min(ssrFbSpec,s)*ssrConf+ssrNewSpec*ssrConf,vec3f(0.0));}else{s=max(mix(s,ssrRawRgb,ssrConf),vec3f(0.0));}}
 let yc=rgbToYCoCg(tMap(s));m1+=yc;m2+=yc*yc;}}
 m1*=1.0/9.0;let sig=sqrt(max(m2*(1.0/9.0)-m1*m1,vec3f(0.0)));let mnC=m1-sig*1.25;let mxC=m1+sig*1.25;
 let hDim=vec2f(textureDimensions(histT));
@@ -394,7 +563,7 @@ struct TaaCompOut{@location(0)hist:vec4f,@location(1)out:vec4f};
 @fragment fn fs_taa_composite(i:PostOut)->TaaCompOut{
 let h=evalTaa(i);var col=h.rgb;let isUnlit=h.a<-0.5;let isStrand=h.a>=31.5;
 let indShare=select(select(clamp(h.a,0.0,1.0),clamp(floor(h.a*0.5)/15.0,0.0,1.0),u_frame.postParams.x>0.001),0.35,isStrand);
-if(!isUnlit&&u_frame.ssaoParams.x>0.5){let sa=textureSampleLevel(aT,sL,i.uv,0.0);let hasGi=u_frame.ssaoParams.z>0.001;let aoF=mix(1.0,clamp(select(sa.r,sa.a,u_frame.ssaoParams.x>1.5),0.0,1.0),u_frame.ssaoParams.y);col*=mix(1.0,aoF,indShare);if(hasGi){col+=max(sa.rgb,vec3f(0.0))*u_frame.ssaoParams.z;}}
+if(!isUnlit&&u_frame.ssaoParams.x>0.5){let sa=textureSampleLevel(aT,sL,i.uv,0.0);let hasGi=u_frame.ssaoParams.z>0.001;let aoF=mix(1.0,clamp(select(sa.r,sa.a,u_frame.ssaoParams.x>1.5),0.0,1.0),u_frame.ssaoParams.y);col*=mix(1.0,aoF,indShare);if(hasGi){let hasGb=u_frame.reserved0.x>0.5;let gDim=vec2i(textureDimensions(gb0T));let gPx=clamp(vec2i(i.clip.xy),vec2i(0),max(gDim-vec2i(1),vec2i(0)));let gb0=textureLoad(gb0T,gPx,0);let gb1=textureLoad(gb1T,gPx,0);let giTint=select(vec3f(1.0),clamp(gb0.rgb,vec3f(0.0),vec3f(1.0))*(1.0-clamp(gb0.a,0.0,1.0)),hasGb&&gb1.a>0.5);col+=max(sa.rgb,vec3f(0.0))*giTint*u_frame.ssaoParams.z;}}
 if(u_frame.renderParams.y>0.001){col+=max(textureSampleLevel(bT,sL,i.uv,0.0).rgb,vec3f(0.0))*u_frame.renderParams.y;}
 let v=i.uv*2.0-1.0;let vg=select(clamp(1.0-dot(v,v)*u_frame.renderParams.w,0.72,1.0),1.0,isUnlit);let expS=select(max(u_frame.renderParams.x,0.05),1.0,isUnlit);
 return TaaCompOut(h,vec4f(tonemap(col*expS*vg,(u_frame.modeParams.w>>24u)&3u,i.clip.xy),1.0));}`;

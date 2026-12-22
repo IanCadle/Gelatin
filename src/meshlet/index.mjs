@@ -277,7 +277,7 @@ export const MESHLET_PICK_WGSL = `${SKY_STRUCTS}${SHARED_WGSL}${QPULL_TYPES}${QP
 
 export const MESHLET_VIEW_UNPACK_WGSL = `${SHARED_WGSL}struct G4MeshletVert{valid:bool,worldPos:vec3f,worldNorm:vec3f,localPos:vec3f,localNorm:vec3f,uv:vec2f,attr:vec4f,materialIndex:u32,pickId:u32,clusterId:u32,lodLevel:u32,instanceIndex:u32};${gB(1, ['visibleBuf:array<vec2u>', 'descriptorsBuf:array<MD>', 'instanceBuf:array<MI>', 'quantVertsBuf:array<u32>', 'meshletVertsBuf:array<u32>', 'meshletTrisBuf:array<u32>', 'assetInfoBuf:array<AI>'].map((d) => `var<storage,read>${d}`))}fn g4UnpackMeshletVertex(vi:u32,ii:u32)->G4MeshletVert{let v=visibleBuf[ii];let n=instanceBuf[v.x];let m=descriptorsBuf[v.y];let tc=(m.packed>>8u)&0xffu;let tri=vi/3u;if(tri>=tc){return G4MeshletVert();}${QPULL_LANE}let gv=meshletVertsBuf[m.vo+extractBits(meshletTrisBuf[m.to+tri],wL*8u,8u)];let o=gv*4u;let w0=quantVertsBuf[o];let w1=quantVertsBuf[o+1u];let w2=quantVertsBuf[o+2u];let w3=quantVertsBuf[o+3u];let qb=assetInfoBuf[n.w.w].qb;let lp=${QPOS};let ln=oD(w2);let ex=unpack4x8unorm(w1);return G4MeshletVert(true,xP(n,lp),xN(n,ln),lp,ln,unpack2x16float(w3),vec4f(ex.z,ex.w,0.0,1.0),n.d.z,n.d.w,m.ci,(m.packed>>16u)&0xffu,v.x);}`;
 
-const MESHLET_VIZ = `let dx=dpdx(i.worldPos);let dy=dpdy(i.worldPos);let ux=dpdx(i.uv);let uy=dpdy(i.uv);let Ng0=safeNormalize(i.worldNorm,vec3f(0.0,1.0,0.0));let vz=u32(round(up.r.x));if(vz!=0u){let Nv=select(Ng0,-Ng0,!ff);let Vv=safeNormalize(u_frame.camPosTime.xyz-i.worldPos,vec3f(0.0,0.0,1.0));let sd=safeNormalize(u_frame.sunDirPower.xyz,vec3f(0.4,0.5,0.7));var c=mC(i.mdata.z);if(vz==2u){var pal=array<u32,8>(0x38bd08u,0xeb8f05u,0x0570f2u,0x940dd1u,0x0dd6f5u,0xf22e8cu,0x3838f2u,0xebebebu);c=unpack4x8unorm(pal[min(i.mdata.w,7u)]).rgb*(0.9+0.2*f32(mP(i.mdata.z)&255u)/255.0);}return vec4f(c*(0.28+0.72*max(dot(Nv,sd),0.0)+0.22*(Nv.y*0.5+0.5))*(0.46+0.54*clamp(i.attr.y,0.08,1.0))+c*(pow(1.0-max(dot(Nv,Vv),0.0),3.0)*0.16),1.0);}var m:MaterialGpu;if(up.r.y>0.5){let mN=select(max(arrayLength(&meshletMaterials),1u),u32(round(up.r.w)),up.r.w>0.5);m=meshletMaterials[min(i.mdata.x,mN-1u)];}else{m=materials[min(i.mdata.x,max(arrayLength(&materials),1u)-1u)];}let Ng=select(Ng0,-Ng0,!ff&&(u32(round(max(m.windFlags.z,0.0)))&1u)!=0u);`;
+const MESHLET_VIZ = `let dx=dpdx(i.worldPos);let dy=dpdy(i.worldPos);let ux=dpdx(i.uv);let uy=dpdy(i.uv);let Ng0=safeNormalize(i.worldNorm,vec3f(0.0,1.0,0.0));let vz=u32(round(up.r.x));if(vz!=0u){let Nv=select(Ng0,-Ng0,!ff);let Vv=safeNormalize(u_frame.camPosTime.xyz-i.worldPos,vec3f(0.0,0.0,1.0));let sd=safeNormalize(u_frame.sunDirPower.xyz,vec3f(0.4,0.5,0.7));var c=mC(i.mdata.z);if(vz==2u){var pal=array<u32,8>(0x38bd08u,0xeb8f05u,0x0570f2u,0x940dd1u,0x0dd6f5u,0xf22e8cu,0x3838f2u,0xebebebu);c=unpack4x8unorm(pal[min(i.mdata.w,7u)]).rgb*(0.9+0.2*f32(mP(i.mdata.z)&255u)/255.0);}return vec4f(c*(0.28+0.72*max(dot(Nv,sd),0.0)+0.22*(Nv.y*0.5+0.5))*(0.46+0.54*clamp(i.attr.y,0.08,1.0))+c*(pow(1.0-max(dot(Nv,Vv),0.0),3.0)*0.16),select(1.0,30.0,u_frame.postParams.x>0.001));}var m:MaterialGpu;if(up.r.y>0.5){let mN=select(max(arrayLength(&meshletMaterials),1u),u32(round(up.r.w)),up.r.w>0.5);m=meshletMaterials[min(i.mdata.x,mN-1u)];}else{m=materials[min(i.mdata.x,max(arrayLength(&materials),1u)-1u)];}let Ng=select(Ng0,-Ng0,!ff&&(u32(round(max(m.windFlags.z,0.0)))&1u)!=0u);`;
 
 const MESHLET_TEX_FNS = [
   ['A', 'A', 'Albedo', 'albedo', ''],
@@ -833,7 +833,7 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
     lastDdgiWgsl = dgWgsl;
     if (dgWgsl) wgsl = injectDdgiWgsl(wgsl, dgWgsl);
     const fwdEntry = renderer.addRenderPass({
-      id: drawId, stage: 'postOpaque', includeMainSceneBindGroup: true,
+      id: drawId, stage: 'postOpaque', builtinOpaqueGbuf: true, includeMainSceneBindGroup: true,
       depthWrite, depthCompare: depthTest ? 'greater-equal' : 'always',
       ...(depthBias || depthBiasSlopeScale ? { depthBias, depthBiasSlopeScale } : null),
       ...(colorWrite ? null : { colorWrite: false }),
@@ -843,11 +843,11 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
       traits: () => traits | (hasLightmap ? LIGHTMAP_BIT : 0),
       onDdgiChanged: () => { if (!disposed && attached && !state.visBufferActive && (host?.getDdgiWgsl?.() || '') !== lastDdgiWgsl) registerForwardDraw(true); },
       bindGroupLayoutEntries: [...fwdLay(), tex2d(7), tex2d(8), tex2d(9)],
-      createResources({ bindGroupLayout, pipeline, directPipeline, described, directDescribed, stencilRef }) { g.dL = bindGroupLayout; g.fwd = pipeline || described ? { pipeline, directPipeline, described, directDescribed, stencilRef } : null; g.lastPipe = null; g.groups = null; g.p2P = []; return { get triangles() { return lastStats?.visibleTriangles || batch.lod0Tris; } }; },
+      createResources({ bindGroupLayout, pipeline, directPipeline, described, directDescribed, stencilRef }) { g.dL = bindGroupLayout; g.fwd = pipeline || described ? { pipeline, directPipeline, described, directDescribed, stencilRef } : null; g.lastPipe = null; g.lastGbufPipe = null; g.groups = null; g.p2P = []; g.p2PGb = null; return { get triangles() { return lastStats?.visibleTriangles || batch.lod0Tris; } }; },
       draw(pass, pCtx) {
         const bg = groups().draw;
         if (!drawable() || state.visBufferActive || !bg) return;
-        if (pCtx?.pipeline) g.lastPipe = pCtx.pipeline;
+        if (pCtx?.pipeline) { if (pCtx.isGbuf) g.lastGbufPipe = pCtx.pipeline; else g.lastPipe = pCtx.pipeline; }
         pass.setBindGroup(1, bg);
         pass.drawIndirect(g.draw, 0);
       },
@@ -862,19 +862,36 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
         const isMsaa = (ctx.msaa ?? 1) > 1, dd = isMsaa ? dv : (t?.depthView ?? dv);
         const curFwd = g.fwd ?? fwdEntry;
         const bd = isD ? curFwd?.directDescribed : curFwd?.described;
-        let pipe = (!isMsaa && g.lastPipe) || (isD ? curFwd?.directPipeline : curFwd?.pipeline);
-        if (isMsaa && bd && device) {
-          const ds1 = bd.depthStencil?.format === 'depth24plus-stencil8'
-            ? { format: 'depth32float', depthWriteEnabled: bd.depthStencil.depthWriteEnabled, depthCompare: bd.depthStencil.depthCompare, ...(bd.depthStencil.depthBias ? { depthBias: bd.depthStencil.depthBias } : null), ...(bd.depthStencil.depthBiasSlopeScale ? { depthBiasSlopeScale: bd.depthStencil.depthBiasSlopeScale } : null) }
-            : bd.depthStencil;
-          pipe = ((g.p2P ??= [])[+isD] ??= device.createRenderPipeline({ ...bd, ...(ds1 ? { depthStencil: ds1 } : null), multisample: { count: 1 } }));
+        const wantGbP2 = !isD && Boolean(t?.gbufAlbedoMetalView && t?.gbufNormalRoughView);
+        let pipe = null, useGbP2 = false;
+        if (wantGbP2) {
+          const gbd = curFwd?.gbufDescribed;
+          if (!isMsaa && g.lastGbufPipe) { pipe = g.lastGbufPipe; useGbP2 = true; }
+          else if (isMsaa && gbd && device) {
+            const ds1 = gbd.depthStencil?.format === 'depth24plus-stencil8'
+              ? { format: 'depth32float', depthWriteEnabled: gbd.depthStencil.depthWriteEnabled, depthCompare: gbd.depthStencil.depthCompare, ...(gbd.depthStencil.depthBias ? { depthBias: gbd.depthStencil.depthBias } : null), ...(gbd.depthStencil.depthBiasSlopeScale ? { depthBiasSlopeScale: gbd.depthStencil.depthBiasSlopeScale } : null) }
+              : gbd.depthStencil;
+            pipe = (g.p2PGb ??= device.createRenderPipeline({ ...gbd, ...(ds1 ? { depthStencil: ds1 } : null), multisample: { count: 1 } }));
+            useGbP2 = Boolean(pipe);
+          }
+        }
+        if (!pipe) {
+          pipe = (!isMsaa && g.lastPipe) || (isD ? curFwd?.directPipeline : curFwd?.pipeline);
+          if (isMsaa && bd && device) {
+            const ds1 = bd.depthStencil?.format === 'depth24plus-stencil8'
+              ? { format: 'depth32float', depthWriteEnabled: bd.depthStencil.depthWriteEnabled, depthCompare: bd.depthStencil.depthCompare, ...(bd.depthStencil.depthBias ? { depthBias: bd.depthStencil.depthBias } : null), ...(bd.depthStencil.depthBiasSlopeScale ? { depthBiasSlopeScale: bd.depthStencil.depthBiasSlopeScale } : null) }
+              : bd.depthStencil;
+            pipe = ((g.p2P ??= [])[+isD] ??= device.createRenderPipeline({ ...bd, ...(ds1 ? { depthStencil: ds1 } : null), multisample: { count: 1 } }));
+          }
         }
         if (!cv || !dd || !pipe) return;
         const ddFmt = dd?.v?.format ?? dd?.format ?? dd?.tex?.format ?? dd?.texture?.format ?? (isMsaa ? 'depth32float' : (t?.depthFormat ?? (host?.stencilActive ? 'depth24plus-stencil8' : 'depth32float')));
         const hasSt = ddFmt === 'depth24plus-stencil8' || ddFmt === 'depth32float-stencil8';
         enc.copyBufferToBuffer?.(g.draw, 4, g.pullCfg, 268, 4);
         const rp = enc.beginRenderPass({
-          colorAttachments: [{ view: cv, loadOp: 'load', storeOp: 'store' }],
+          colorAttachments: useGbP2
+            ? [{ view: cv, loadOp: 'load', storeOp: 'store' }, { view: t.gbufAlbedoMetalView, loadOp: 'load', storeOp: 'store' }, { view: t.gbufNormalRoughView, loadOp: 'load', storeOp: 'store' }]
+            : [{ view: cv, loadOp: 'load', storeOp: 'store' }],
           depthStencilAttachment: { view: dd, depthLoadOp: 'load', depthStoreOp: 'store', ...(hasSt ? { stencilLoadOp: 'load', stencilStoreOp: 'store' } : null) },
         });
         rp.setPipeline(pipe);

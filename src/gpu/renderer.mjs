@@ -87,6 +87,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     this._settings = { environment: normalizeEnvironment(opts.environment), lights: [], aov: AOV_MODES.beauty, msaa: 4, anisotropy: 4, ssao: true, ssgi: true, ssr: false, taa: false, shadows: true, shadowSize: 1536, sunCascades: 2, contactShadows: false };
     this._preferredMsaa = 4;
     this._toneName = 'agx'; this._toneMode = 0; this._hdrCanvas = false; this._isMobileTbdr = false; this._isTbdr = false; this._hadLights = false;
+    this._ssrVndfOpt = null;
     this.opts = {};
     this._authorSetSun = false;
     this._readOptions(opts);
@@ -165,6 +166,14 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     const s = this._settings;
     this.opts = { ...this.opts, ...opts };
     for (const k of ['ssao', 'ssgi', 'ssr', 'taa', 'shadows', 'contactShadows']) if (opts[k] !== undefined) s[k] = Boolean(opts[k]);
+    if (opts.ssrVndf !== undefined) {
+      if (opts.ssrVndf && opts.ssrVndf !== 'off') {
+        this._ssrVndfOpt = typeof opts.ssrVndf === 'object' ? { ...opts.ssrVndf } : {};
+        if (opts.ssr !== false) s.ssr = true;
+      } else {
+        this._ssrVndfOpt = null;
+      }
+    }
     if (opts.toneMapping !== undefined && opts.toneMapping in TONE_MODES) {
       this._toneName = opts.toneMapping;
       this._toneMode = TONE_MODES[opts.toneMapping];
@@ -401,7 +410,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     this._skyBaker = this._skyLoading = this._culler = this._cullerLoading = this._ribbons = this._ribbonsLoading
       = this._pointCloud = this._sprites = this._pointCloudLoading = this._ext = this._extLoading
       = this._worldPasses = this._worldPassesProm = this._preSkin = this._preSkinLoading = this._motionPass = this._motionPassLoading
-      = this._ssss = this._ssssLoading = this._tsProf
+      = this._ssss = this._ssssLoading = this._ssrVndfPass = this._ssrVndfLoading = this._tsProf
       = this._lightCookies = this._lightCookiesLoading = this._liveTexLoading = this._selectionPass = null;
   }
   _destroyCaches() {
@@ -538,6 +547,19 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     return true;
   }
 
+  _wantSsrVndf() { return Boolean(this._ssrVndfOpt && this._settings.ssr); }
+  _wantSurfaceGbuf() { return Boolean(this._settings.ssr || this._wantSsrVndf() || this._ext?.state?.reflectionProbes?.pool?.count > 0); }
+  _syncGbufState() {
+    const want = this._wantSurfaceGbuf();
+    if (this._pipes && this._pipes._gbufActive !== want) { this._pipes.setGbufActive(want); this._invalidateBundles(); }
+    if (!this._wantSsrVndf() && this._ssrVndfPass) {
+      try { this._ssrVndfPass.destroy?.(); } catch { /* gone */ }
+      this._cacheRegistry.delete(this._ssrVndfPass);
+      this._ssrVndfPass = null;
+    }
+    return want;
+  }
+
   _setPost(name, on) {
     const enabled = Boolean(on);
     this._settings[name] = enabled;
@@ -545,10 +567,18 @@ export class WebGpuCinemaRenderer extends SceneEdits {
       if (this._world) this._world.motionActive = this._motionRequests > 0 || enabled;
       if (enabled && this._settings.msaa > 1) this._rebuildForMsaa(1);
     }
+    if (name === 'ssr') {
+      this._syncGbufState();
+      if (!enabled && this._pipes) { this._ensureOptionalTargets(); this._bind(); }
+    }
     const post = !enabled || !this._pipes ? Promise.resolve() : this._hdr('runSetPost', name);
     return this._rebuildReady ? this._rebuildReady.then(() => post) : post;
   }
-  _has(name) { return this._settings[name] && this._settings.aov === 0 && this._pipes.use(name) !== null; }
+  _has(name) {
+    if (!this._settings[name] || this._settings.aov !== 0) return false;
+    if (name === 'ssr' && this._wantSsrVndf()) return Boolean(!this._aside && this._ssrVndfPass && !this._ssrVndfPass.disposed);
+    return this._pipes.use(name) !== null;
+  }
   setTAA(enabled) { return this._setPost('taa', enabled); }
   setSSR(enabled, strength) {
     if (strength !== undefined) this.setEnvironment({ ssrStrength: strength });
@@ -591,7 +621,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     const s = this._settings, e = s.environment;
     const visNeedsHdr = this._visProviders.size > 0 && (s.msaa > 1 || this._activeVisProviders().some((p) => !p.supportsDirectSwapchain));
     return Boolean(
-      s.ssao || s.ssgi || s.ssr || s.taa || s.contactShadows || this.opts?.edgeSmoothing || (checkBloom && e.bloomStrength > 0.001)
+      s.ssao || s.ssgi || s.ssr || this._wantSsrVndf() || s.taa || s.contactShadows || this.opts?.edgeSmoothing || (checkBloom && e.bloomStrength > 0.001)
       || s.aov !== 0 || this._hasHdrRenderPass() || visNeedsHdr || this._drsScale < 0.999
       || this._preLightingHook || this._motionRequests > 0 || this._ext?.needsHdr || this._oceanIfft || this._worldPasses?.vsmActive || this._worldPasses?.rvtActive || Boolean(this._selectionIds?.size) || this._worldHasSsss() || Boolean(this._strands?.hasActive) || (this._preSkinActive && Boolean(this._world?.skinned?.length))
     );
@@ -759,7 +789,8 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     const fmt = isPick ? 'r32uint' : (rttFormat ?? (direct ? this.swapFormat : 'rgba16float')), dr = Boolean(direct || rttFormat);
     const ms = passOpts?.sampleCount ?? (isShadow || isPick || rttFormat ? 1 : this._settings.msaa);
     const dsFmt = passOpts?.depthFormat ?? (isShadow ? 'depth16unorm' : isPick || rttFormat ? 'depth32float' : this._depthFormat);
-    const dOpt = isPick ? { depthFormat: dsFmt, pick: true, pickLayout: passOpts.pickLayout } : { depthFormat: dsFmt };
+    const gbufDraw = Boolean(!dr && !isShadow && !isPick && !passOpts?.isTransparent && this._pipes?._gbufActive);
+    const dOpt = isPick ? { depthFormat: dsFmt, pick: true, pickLayout: passOpts.pickLayout } : { depthFormat: dsFmt, gbuf: gbufDraw };
     const camMask = (passOpts?.layerMask ?? this._activeLayerMask ?? 1) >>> 0;
     const filterL = Boolean(w.hasCustomLayers || camMask !== 1);
     const getG3 = !isShadow && !isPick ? (l) => this._getGroup3ForLayout(l) : null;
@@ -787,7 +818,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
         if (isPick && (sub || isLine)) continue;
       }
       if (preSkin && it.sk) {
-        const pc = opsMod ? opsMod.drawPreSkinOp(this, pass, it, w, rttFormat, { look, isShadow, isPick, clipSh, dsFmt, fmt, ms, getGroup3ForLayout: getG3, isTransparent: passOpts?.isTransparent }) : -1;
+        const pc = opsMod ? opsMod.drawPreSkinOp(this, pass, it, w, rttFormat, { look, isShadow, isPick, clipSh, dsFmt, fmt, ms, getGroup3ForLayout: getG3, isTransparent: passOpts?.isTransparent, gbufTrans: passOpts?.gbufTrans }) : -1;
         if (pc >= 0) { calls += pc; rst(); continue; }
       }
       if (!vbBound) { pass.setVertexBuffer(0, w.vertexBuffer); vbBound = true; }
@@ -805,7 +836,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
       for (const p of pipeNames) {
         let made;
         if (rttFormat) made = this._pipes.rtt(p, rttFormat);
-        else if (customState) made = this._pipes.stateVariant(p, look, { sampleCount: ms, depthFormat: dsFmt, colorFormat: fmt });
+        else if (customState) made = this._pipes.stateVariant(p, look, { sampleCount: ms, depthFormat: dsFmt, colorFormat: fmt, isTransparent: Boolean(passOpts?.isTransparent), gbufTrans: Boolean(passOpts?.gbufTrans) });
         else {
           made = specialize && it.n === 1 && !it.uniforms && /^p[OCD](CW)?$/.test(p)
             ? this._pipes.useMaterial(p, it.r?.material, it.mesh) : this._pipes.use(p);
@@ -1011,21 +1042,30 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     if (computes.length && opsMod) calls += opsMod.runStageComputes(this, enc, 'preOpaque', ctx);
 
     const worldDepth = Boolean(this._worldPasses?.needsDepth && !this._aside);
-    const drawCustom = (pass, stage, depthWrite, isDirect = false) => {
+    const drawCustom = (pass, stage, depthWrite, isDirect = false, gbufMode = null) => {
       let n = 0;
       for (const c of custom) {
         if (c.stage !== stage || (depthWrite !== undefined && c.depthWrite !== depthWrite)) continue;
-        const baseP = isDirect && c.directPipeline ? c.directPipeline : c.pipeline;
-        const descFn = isDirect ? (c.directDescribedFn ?? (c.directDescribed ? () => c.directDescribed : null)) : (c.describedFn ?? (c.described ? () => c.described : null));
-        const tag = isDirect && (c.directDescribed || c.directDescribedFn) ? `passD ${c.serial}` : `pass ${c.serial}`;
-        const activeP = c.desc.traits && descFn ? pipes.trimmed(tag, baseP, descFn) : baseP;
+        if (gbufMode === 'builtin' && !c.desc?.builtinOpaqueGbuf) continue;
+        if (gbufMode === 'user' && c.desc?.builtinOpaqueGbuf) continue;
+        const useGbuf = !isDirect && gbufMode === 'builtin';
+        let activeP;
+        if (useGbuf && opsMod?.getCustomGbufPipeOp) {
+          activeP = opsMod.getCustomGbufPipeOp(this, c);
+          if (!activeP) continue;
+        } else {
+          const baseP = isDirect && c.directPipeline ? c.directPipeline : c.pipeline;
+          const descFn = isDirect ? (c.directDescribedFn ?? (c.directDescribed ? () => c.directDescribed : null)) : (c.describedFn ?? (c.described ? () => c.described : null));
+          const tag = isDirect && (c.directDescribed || c.directDescribedFn) ? `passD ${c.serial}` : `pass ${c.serial}`;
+          activeP = c.desc.traits && descFn ? pipes.trimmed(tag, baseP, descFn) : baseP;
+        }
         pass.setPipeline(activeP);
         if (c.stencilRef != null && this._stencilActive) {
           pass.setStencilReference?.(c.stencilRef);
           if (stage === 'postOpaque' && c.stencilWriteMask) this._opaqueStencilMask |= c.stencilWriteMask;
         }
         if (c.includeMainSceneBindGroup) pass.setBindGroup(0, bg.mainScene); else if (c.includeFrameBindGroup) pass.setBindGroup(0, bg.frameOnly);
-        c.draw?.(pass, opsMod ? opsMod.makePassCtx(this, ctx, { pipeline: activeP, resources: c.resources, isDirect, stencilReference: c.stencilRef ?? 0 }) : { ...ctx, pipeline: activeP, resources: c.resources, isDirect, stencilReference: c.stencilRef ?? 0 }); n++;
+        c.draw?.(pass, opsMod ? opsMod.makePassCtx(this, ctx, { pipeline: activeP, resources: c.resources, isDirect, isGbuf: useGbuf, stencilReference: c.stencilRef ?? 0 }) : { ...ctx, pipeline: activeP, resources: c.resources, isDirect, isGbuf: useGbuf, stencilReference: c.stencilRef ?? 0 }); n++;
       }
       return n;
     };

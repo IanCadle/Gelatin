@@ -561,11 +561,12 @@ export class InstanceCuller {
     const cutout = baseKey === 'pC' || baseKey === 'pCCW';
     const dw = depthWrite || cutout;
     const sv = Boolean(pipes?._sunVisActive);
+    const gb = !direct && Boolean(pipes?._gbufActive);
     const effTraits = traitsKey >= 0 ? (traitsKey & ~8) : -1;
     const effConsts = effTraits >= 0 ? traitConstants(effTraits) : (constants ? { ...constants, G4_HDRI: 0 } : null);
     const k = effTraits >= 0
-      ? `${baseKey}:${direct ? 1 : 0}:${dw ? 1 : 0}:${effTraits}:${sv ? 1 : 0}`
-      : `${baseKey}:${direct ? 1 : 0}:${dw ? 1 : 0}:${effConsts ? JSON.stringify(effConsts) : ''}:${sv ? 1 : 0}`;
+      ? `${baseKey}:${direct ? 1 : 0}:${dw ? 1 : 0}:${effTraits}:${sv ? 1 : 0}:${gb ? 1 : 0}`
+      : `${baseKey}:${direct ? 1 : 0}:${dw ? 1 : 0}:${effConsts ? JSON.stringify(effConsts) : ''}:${sv ? 1 : 0}:${gb ? 1 : 0}`;
     const p = this._drawPipes.get(k);
     if (p) return p;
     if (this._pendingDraw.has(k)) return null;
@@ -589,7 +590,7 @@ export class InstanceCuller {
           multisample,
         };
       }, { fs: entryPoint, code: modCode });
-      const rawDesc = pipes._desc(fn, effTraits, sv);
+      const rawDesc = pipes._desc(fn, effTraits, sv, gb);
       const { _code: _ignored, ...baseDesc } = rawDesc;
       hasG3 = baseDesc.layout !== baseLayout;
       const stageConsts = filterStageConstants(baseDesc.fragment.module, entryPoint, effConsts);

@@ -87,6 +87,8 @@ export interface GelatinCanvasProps {
   sunCascades?: 2 | 3 | 4;
   /** Enable screen-space short-ray sun contact shadows on WebGPU (default `false`). */
   contactShadows?: boolean;
+  /** Opt-in WebGPU GGX VNDF importance-sampled glossy SSR (uses the lazy 2-target surface G-buffer). */
+  ssrVndf?: boolean | Record<string, unknown>;
   /** TAA current-frame weight at full motion, 0.1 to 0.5. Defaults to 0.1. */
   taaMotionWeight?: number;
   /** Multiplier for the Halton sub-pixel TAA jitter spread (default `1`). */

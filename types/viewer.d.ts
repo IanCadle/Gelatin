@@ -387,6 +387,8 @@ export interface MountViewerOptions {
   contactShadows?: boolean;
   ssgi?: boolean;
   ssr?: boolean;
+  /** Opt-in WebGPU GGX VNDF importance-sampled glossy SSR (uses the lazy 2-target surface G-buffer; warns on WebGL 2 / Software). */
+  ssrVndf?: boolean | Record<string, unknown>;
   taa?: boolean;
   /** Shadow rendering mode (`true`/`false` for standard CSM, or experimental `'vsm'` / VSM config which warns once; prefer `shadows: true` with optional `shadowBounds`). */
   shadows?: boolean | 'vsm' | Record<string, unknown>;

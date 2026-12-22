@@ -669,7 +669,7 @@ fn shadeStrand(i:StrandVsOut)->vec3f{
   col+=(envD*bodyCol*0.45+envS*0.08)*(u_frame.sunColorAmb.w*ambVis);
   return max(col,vec3f(0.0));
 }
-@fragment fn fs_strand_opaque(i:StrandVsOut)->@location(0)vec4f{
+fn evalStrandOpaque(i:StrandVsOut)->vec4f{
   let tipStart=clamp(u_strand.extra.z,0.05,0.99);
   let soft=u_strand.flags.y!=0u;
   if(soft&&i.uvCov.y>=tipStart){discard;}
@@ -679,7 +679,7 @@ fn shadeStrand(i:StrandVsOut)->vec3f{
   if(a<=0.002||a<th){discard;}
   return vec4f(shadeStrand(i),160.0);
 }
-@fragment fn fs_strand_opaque_a2c(i:StrandVsOut)->@location(0)vec4f{
+fn evalStrandOpaqueA2c(i:StrandVsOut)->vec4f{
   let tipStart=clamp(u_strand.extra.z,0.05,0.99);
   if(u_strand.flags.y!=0u&&i.uvCov.y>=tipStart){discard;}
   let a=clamp(i.uvCov.z*u_strand.radii.y*i.pigMeta.y*2.0*max(1.0-abs(i.uvCov.x),0.0),0.0,1.0);
@@ -688,6 +688,11 @@ fn shadeStrand(i:StrandVsOut)->vec3f{
   let d=(strandIgn(i.clip.xy,select(0u,u_frame.modeParams.w&255u,temporal),i.strandId)-0.5)*0.25;
   return vec4f(shadeStrand(i),clamp(a+d,0.0,1.0));
 }
+struct StrandGbufOut{@location(0)c:vec4f,@location(2)gb1:vec4f};
+@fragment fn fs_strand_opaque(i:StrandVsOut)->@location(0)vec4f{return evalStrandOpaque(i);}
+@fragment fn fs_strand_opaque_gbuf(i:StrandVsOut)->StrandGbufOut{return StrandGbufOut(evalStrandOpaque(i),vec4f(0.0));}
+@fragment fn fs_strand_opaque_a2c(i:StrandVsOut)->@location(0)vec4f{return evalStrandOpaqueA2c(i);}
+@fragment fn fs_strand_opaque_a2c_gbuf(i:StrandVsOut)->StrandGbufOut{return StrandGbufOut(evalStrandOpaqueA2c(i),vec4f(0.0));}
 @fragment fn fs_strand_blend(i:StrandVsOut)->@location(0)vec4f{
   let tipStart=clamp(u_strand.extra.z,0.05,0.99);
   if(u_strand.flags.y!=0u&&i.uvCov.y>=tipStart){discard;}
@@ -1253,13 +1258,16 @@ export class StrandSystem {
     });
   }
 
-  _getMainPipe(msaa, depthFormat, temporal = false) {
+  _getMainPipe(msaa, depthFormat, temporal = false, gbuf = false) {
     const mode = msaa > 1 ? 'a2c' : (temporal ? 'taa' : 'blend');
-    const k = `${msaa}:${depthFormat}:${mode}`;
+    const k = `${msaa}:${depthFormat}:${mode}:${gbuf ? 1 : 0}`;
     let p = this._mainPipes.get(k);
     if (!p) {
       const isBlend = mode === 'blend';
-      const ep = mode === 'a2c' ? 'fs_strand_opaque_a2c' : (isBlend ? 'fs_strand_blend' : 'fs_strand_opaque');
+      const clearGb = Boolean(gbuf && !isBlend);
+      const ep = mode === 'a2c'
+        ? (clearGb ? 'fs_strand_opaque_a2c_gbuf' : 'fs_strand_opaque_a2c')
+        : (isBlend ? 'fs_strand_blend' : (clearGb ? 'fs_strand_opaque_gbuf' : 'fs_strand_opaque'));
       const target = isBlend
         ? {
           format: 'rgba16float',
@@ -1268,12 +1276,23 @@ export class StrandSystem {
             alpha: { srcFactor: 'zero', dstFactor: 'one', operation: 'add' },
           },
         }
-        : { format: 'rgba16float' };
+        : (clearGb && mode === 'a2c')
+          ? {
+            format: 'rgba16float',
+            blend: {
+              color: { srcFactor: 'one', dstFactor: 'zero', operation: 'add' },
+              alpha: { srcFactor: 'zero', dstFactor: 'zero', operation: 'add' },
+            },
+          }
+          : { format: 'rgba16float' };
+      const targets = gbuf
+        ? [target, { format: 'rgba8unorm', writeMask: 0 }, clearGb ? { format: 'rgb10a2unorm' } : { format: 'rgb10a2unorm', writeMask: 0 }]
+        : [target];
       p = this.device.createRenderPipeline({
         label: `strand-opaque-${k}`,
         layout: this._mainPl,
         vertex: { module: this._mainMod, entryPoint: 'vs_strand' },
-        fragment: { module: this._mainMod, entryPoint: ep, targets: [target] },
+        fragment: { module: this._mainMod, entryPoint: ep, targets },
         primitive: { topology: 'triangle-list', cullMode: 'none' },
         depthStencil: { format: depthFormat, depthWriteEnabled: !isBlend, depthCompare: 'greater-equal' },
         multisample: mode === 'a2c' ? { count: msaa, alphaToCoverageEnabled: true } : { count: msaa },
@@ -2005,7 +2024,7 @@ export class StrandSystem {
   encodeOpaque(pass, r, layerMask = 1) {
     if (this.disposed || !this.entries.size || !r._bg?.mainScene) return 0;
     const temporal = Boolean((r._settings?.taa && r._settings?.aov === 0) || r._ext?.state?.taau);
-    const pipe = this._getMainPipe(r._settings.msaa, r._depthFormat, temporal);
+    const pipe = this._getMainPipe(r._settings.msaa, r._depthFormat, temporal, Boolean(r._pipes?._gbufActive));
     let calls = 0;
     for (const e of this.entries.values()) {
       if (!e.visible || e.segCount <= 0 || ((e.layerMask & layerMask) === 0)) continue;

@@ -509,6 +509,12 @@ export interface FrameGraphTargets {
   motionView: GPUTextureView | null;
   normalTexture: GPUTexture | null;
   normalView: GPUTextureView | null;
+  /** Lazy surface G-buffer target 1 (`rgba8unorm`: `.rgb` = baseColor, `.a` = metallic); `null` when SSR and reflection probes are off. */
+  gbufAlbedoMetalTexture?: GPUTexture | null;
+  gbufAlbedoMetalView?: GPUTextureView | null;
+  /** Lazy surface G-buffer target 2 (`rgb10a2unorm`: `.rg` = 10-bit octahedral world normal, `.b` = 10-bit roughness, `.a` = valid flag); `null` when SSR and reflection probes are off. */
+  gbufNormalRoughTexture?: GPUTexture | null;
+  gbufNormalRoughView?: GPUTextureView | null;
   reactiveTexture: GPUTexture | null;
   reactiveView: GPUTextureView | null;
   frameUniformBuffer: GPUBuffer | null;
@@ -616,7 +622,7 @@ export interface WebGpuCinemaRendererOptions {
   areaLights?: readonly AreaLightDesc[] | readonly AreaLightEntry[];
   dof?: boolean | Record<string, unknown>;
   reflectionProbes?: readonly Record<string, unknown>[];
-  /** Currently has no effect (warns once; standard `ssr: true` runs). */
+  /** Opt-in GGX VNDF importance-sampled glossy SSR (`SsrHybridPass` reading the lazy 2-target surface G-buffer; supports `{ samples, maxRoughness, maxSteps, thickness, halfRes, temporalBlend }`). */
   ssrVndf?: boolean | Record<string, unknown>;
   preSkin?: boolean | Record<string, unknown>;
   style?: SceneStyleInput;
