@@ -127,6 +127,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     this._time = this._prevTime = this._inFlight = 0; this._benchmarking = false; this._camera = this._lastPose = this._lastSubmitDone = null;
     this._uncapturedErrors = 0; this._lastUncapturedError = null; this._detachDeviceError = null;
     this._live = { gi: null, vsm: null, rvt: null, planetAtmo: null, oceanIfft: null, shoreMap: null, preSkin: null, selection: null, ext: new Map() };
+    this._sceneOwned = new Set();
     this._pickQueue = Promise.resolve(); this._recovery = null; this._backoffTimer = null; this._lostCount = 0; this._pendingScene = null;
     // Pre-allocated typed buffers & scratch arrays (zero per-frame GC allocations).
     this._lightData = new Float32Array(MAX_CLUSTER_LIGHTS * 16); this._lightMatrices = new Float32Array(MAX_LOCAL_SHADOWS * 16);
@@ -299,8 +300,8 @@ export class WebGpuCinemaRenderer extends SceneEdits {
   setTAAU(o) { return this._extOp('taau', o); }
   setXeGTAO(o) { return this._extOp('xegtao', o); }
   setFroxelFog(o) { return this._extOp('froxelFog', o); }
-  setDecals(o) { return this._extOp('decals', o); }
-  setAreaLights(o) { return this._extOp('areaLights', o); }
+  setDecals(o) { this._sceneOwned.delete('decals'); return this._extOp('decals', o); }
+  setAreaLights(o) { this._sceneOwned.delete('areaLights'); return this._extOp('areaLights', o); }
   setDoF(o) { return this._extOp('dof', o); }
   setAutoExposure(o) { return this._extOp('autoExposure', o); }
   setReflectionProbes(o) { return this._extOp('reflectionProbes', o); }
@@ -317,7 +318,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
   createPlanarReflection(opts) { return this._op('runCreatePlanarReflection', opts); }
   addPlanarMirror(id, opts) { this._ensureWorld(); return this._op('runAddPlanarMirror', id, opts); }
   setSelection(ids, opts) { return this._op('runSetSelection', ids, opts); }
-  setStyle(o) { return this._extOp('style', o); }
+  setStyle(o) { this._sceneOwned.delete('style'); return this._extOp('style', o); }
   setGI(mode, opts) {
     if (mode === 'ddgi' || mode === true || mode?.mode === 'ddgi') {
       this._live.gi = { mode: typeof mode === 'object' ? { ...mode } : mode, opts: opts ? { ...opts } : undefined };

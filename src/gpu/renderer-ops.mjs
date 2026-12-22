@@ -3578,18 +3578,38 @@ export function runSetSceneOp(r, input, { asScene, normalizeEnvironment, loadHdr
   r._scValid = r._lcValid = false; r._localShadowCache.length = 0;
   r._taaReset = true; r._hasDepth = false; r._fullWarmed = false; r._sunShadowDirty = r._sunShadowInvalid = r._localShadowInvalid = true; r._staticSunCount = 0; r._lastShadowVer = -1;
   if (r._clipGrids) for (const g of r._clipGrids) g.invalidateAll();
+  const owned = (r._sceneOwned ??= new Set()), sceneWaits = [];
   const sm = typeof scene.style === 'string' ? scene.style : scene.style?.mode;
-  if (sm && sm !== 'pbr') r.setStyle(scene.style);
+  if (sm && sm !== 'pbr') {
+    sceneWaits.push(r.setStyle(scene.style));
+    owned.add('style');
+  } else if (owned.has('style')) {
+    owned.delete('style');
+    const initSm = typeof r.opts.style === 'string' ? r.opts.style : r.opts.style?.mode;
+    sceneWaits.push(r.setStyle(initSm && initSm !== 'pbr' ? r.opts.style : null));
+  }
   if (scene.giVolumes?.length) r.setGI({ volumes: scene.giVolumes });
-  if (scene.decals?.length) r.setDecals(scene.decals);
-  if (scene.areaLights?.length) r.setAreaLights(scene.areaLights);
+  if (scene.decals?.length) {
+    sceneWaits.push(r.setDecals(scene.decals));
+    owned.add('decals');
+  } else if (owned.has('decals')) {
+    owned.delete('decals');
+    sceneWaits.push(r.setDecals(r.opts.decals ?? null));
+  }
+  if (scene.areaLights?.length) {
+    sceneWaits.push(r.setAreaLights(scene.areaLights));
+    owned.add('areaLights');
+  } else if (owned.has('areaLights')) {
+    owned.delete('areaLights');
+    sceneWaits.push(r.setAreaLights(r.opts.areaLights ?? null));
+  }
   const wantDirectBoot = !r._wantHdr() && !r._working('render').length
     && r._world.scatter.every((sc) => !sc.material.look.fieldGraph?.wgsl)
     && [...r._world.records].every((rec) => !rec.visible || (!rec.mesh.deforms && !rec.material.look.fieldGraph?.wgsl && (rec.layer ?? rec.material.look.layer) === 'opaque'));
   r._preferDirect = wantDirectBoot;
   let syncWait;
   try { syncWait = r._sync(); } finally { r._preferDirect = false; }
-  const bootWaits = [];
+  const bootWaits = [...sceneWaits];
   syncAutoPhase0Op(r, r._world, bootWaits);
   const lists = r._world.lists, direct = r._canUseDirectPath(lists, r._working('render'), {}, null);
   const { trimNeed, plainNeed } = planBootPipesOp(r, direct, lists, DIRECT_PIPE_RE, DIRECT_SCATTER_RE, ZPRE_MAP, MAX_UNIFORM_LIGHTS);
