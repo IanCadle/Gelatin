@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Compact WebGPU material arrays (`compactTextures`, `maxExternalTextureSize`) can split small maps into separate 1024-pixel slots alongside 2K/compressed pages (including half-size 1K ORM with matched normal-mip filtering, 32 MiB clipmap headroom, shared roughness/occlusion upload dedup, page-guarded MRT sampling, and accurate dual-page telemetry/compaction), and no longer double-count procedural base layers when selecting photograph resolution.
+- Opt-in opaque WebGPU material flags `deriveRoughness` (inferring local relief into unused albedo alpha at upload, or accepting offline `packedScanRelief: true` BC7 scans), `surfaceMicro`, and `terrainClip`.
+- React now forwards `compactTextures` and `maxExternalTextureSize` alongside `shadowRefreshMs` directly to the viewer without leaking them onto HTML.
 - Opt-in scatter plant options (`rangeFromOrigin`, `minDistance`, `leafLighting`, and material `scatterCollapse`, including stationary world-space coverage transitions) and shared WebGPU scatter cull uniform atlases with layer-filtered culling.
 - Scene snapshots retain scatter visibility masks independently of shadow masks (`layerMask` and `shadowLayerMask`).
 - React now forwards `shadowRefreshMs` directly to the viewer without leaking it onto HTML.

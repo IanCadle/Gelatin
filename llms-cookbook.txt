@@ -518,6 +518,10 @@ viewer.setTexture('screen', 'baseColorTexture', picture);
 ```
 On WebGL 2 and software the picture is drawn on the processor, so keep it small there. After a loss of the graphics card, draw and set it again.
 
+Set `maxExternalTextureSize` to limit the edge length of uncompressed external material arrays on memory-constrained devices. The value rounds down to a power of two between 256 and 2048 (default). Compressed layers retain their native upload requirements. `pbrTexSize` separately controls procedural baking.
+
+For static scenes, set `compactTextures: true` to preserve map resolution without reserving unused texture layers. Extra normal and ORM slices are omitted when unused in separate, uncompressed arrays. Later texture additions can rebuild the arrays. The default retains spare capacity for editing.
+
 A fixed sun projection can reuse a shadow map for short intervals while casters move with `shadowRefreshMs: 20`. Its default is zero. Manual invalidation still refreshes immediately.
 
 For WebGPU reflections, pass `{ format: 'rgba16float', opaqueOnly: true }` to `renderToTexture`, `createPlanarReflection` or `addPlanarMirror` to capture opaque meshes, scatter and sky in linear HDR. This skips transparency and post effects on a single target with `msaa: 1` and stencil disabled. Other settings keep the regular capture.
@@ -727,9 +731,16 @@ const cam = new OrbitCameraController({ eye: [0, 1, 0], target: [0, 1, -10], red
 mixer.update(1 / 60, { cameraPos: [0, 1, 0], frustum: cam.getCameraState(16 / 9), position: [0, 1, -60], lodDistances: [20, 50, 100] });
 ```
 
-WebGPU vegetation
+WebGPU vegetation and stone
   On scatter with an opaque or masked material, `leafLighting: true` chooses
   two-sided diffuse light, transmitted sunlight, ambient sky and sun shadows.
   Intended for UV0 base colour foliage only. It bypasses normal maps, local
   lamps and metallic or clearcoat shading. Leave it off for all other surfaces.
   Custom material graphs take precedence.
+  For aligned, repeating base colour and normal scans, `deriveRoughness: true`
+  on an opaque WebGPU PBR material uses local normal divergence and colour
+  contrast to estimate crevices and wear. At upload, this signed detail is
+  stored in base alpha and mip-filtered along with colour. No extra texture
+  fetch is needed. Different opacity needs can require a separate atlas layer.
+  Cutout, dynamic, compressed and independently transformed maps use normal
+  slope only. Explicit metal roughness or occlusion maps take precedence.

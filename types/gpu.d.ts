@@ -592,6 +592,10 @@ export interface WebGpuCinemaRendererOptions {
   gpuCull?: boolean;
   /** Minimum interval for fixed sun map updates from moving objects. Default 0. */
   shadowRefreshMs?: number;
+  /** Pack external maps tightly. Adding more maps may require rebuilding the arrays. */
+  compactTextures?: boolean;
+  /** Cap uncompressed external material textures at a power of two, 256 through 2048. Defaults to 2048. */
+  maxExternalTextureSize?: number;
   /** Exponential-backoff delays (ms) for TDR device-loss recovery (default `[200, 600, 1500]`). */
   recoveryBackoffMs?: readonly number[];
   /** Maximum cached custom field material pipelines before LRU eviction. */

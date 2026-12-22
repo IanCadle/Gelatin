@@ -53,6 +53,8 @@ test('react v1.1.0: GelatinCanvas forwards all tested MountViewerOptions and nev
     grid: { size: 20, divisions: 20 },
     forceBaseline: true,
     gpuCull: false,
+    compactTextures: true,
+    maxExternalTextureSize: 1024,
     shadowRefreshMs: 20,
     recoveryBackoffMs: 750,
     maxFieldPipelines: 12,
@@ -90,7 +92,9 @@ test('react v1.1.0: GelatinCanvas forwards all tested MountViewerOptions and nev
 
     assert.equal(captured.length, 1);
     const forwarded = captured[0].opts;
-    assert.equal(forwarded.shadowRefreshMs, 20);
+    for (const name of ['compactTextures', 'maxExternalTextureSize', 'shadowRefreshMs']) {
+      assert.equal(forwarded[name], v4Props[name]);
+    }
     assert.equal(forwarded.drs, true);
     assert.equal(forwarded.targetFrameMs, 16.6);
     assert.deepEqual(forwarded.grid, { size: 20, divisions: 20 });

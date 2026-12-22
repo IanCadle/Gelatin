@@ -26,7 +26,10 @@ export function packMaterialGpu(m, out, o = 0, { images = null, customLayerMap =
     m.anisoMode, m.anisoAngle, irid, shMax, m.transmission, Math.max(0, m.thickness), Math.min(0.18, m.dispersion), m.alphaCutoff,
     m.absorption[0], m.absorption[1], m.absorption[2], m.sss, m.wind, m.windFreq,
     Number(m.doubleSided) | (m.hashedAlpha ? 2 : 0) | (m.bakedVertexLight ? 4 : 0) | (m.lightmapUv1 ? 8 : 0) | (m.geometricAA === false ? 16 : 0) | (m.clearcoatMode === 'additive' ? 32 : 0) | (m.ssss ? 64 : 0) | (m.scatterCollapse ? 128 : 0) | (Math.round(sheen * 255) << 8) | cm,
-    (images?.flags ?? 0) | (m.unlit ? 4 : 0) | opacity,
+    // The last exactly representable flag in an f32. Respect authored ORM.
+    // Bit 8 is the first opacity bit. Only reuse it when bit 3 is clear.
+    (images?.flags ?? 0) | (m.unlit ? 4 : 0) | (opacity || (images?.scanRelief ? 256 : 0)) |
+      (m.deriveRoughness && (images?.flags & 193) === 129 ? 8388608 : 0),
   ], o);
   return out;
 }

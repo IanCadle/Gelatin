@@ -17,7 +17,7 @@ export const VIEWER_PROFILES = /* @__PURE__ */ Object.freeze({
   cinema: { maxDpr: 2, shadowSize: 2048, softwareMaxDim: 640, drs: false },
 });
 
-const RENDERER_OPTIONS = 'environment antialias powerPreference extraFieldMaterials msaa ssao ssgi ssr taa shadows shadowSize pbrTexSize pbrLayers preserveDrawingBuffer prewarmPipelines gpu alphaMode forceBaseline gpuCull recoveryBackoffMs maxFieldPipelines toneMapping gi rvt atmosphere swRaster floatingOrigin timestampQueries shadowRefreshMs trackVram'.split(' ');
+const RENDERER_OPTIONS = 'environment antialias powerPreference extraFieldMaterials msaa ssao ssgi ssr taa shadows shadowSize pbrTexSize maxExternalTextureSize compactTextures pbrLayers preserveDrawingBuffer prewarmPipelines gpu alphaMode forceBaseline gpuCull recoveryBackoffMs maxFieldPipelines toneMapping gi rvt atmosphere swRaster floatingOrigin timestampQueries shadowRefreshMs trackVram'.split(' ');
 const MOUNT_OPTIONS = /* @__PURE__ */ new Set([
   ...RENDERER_OPTIONS,
   ...'preferredBackend strictBackend quality maxDpr aov interactive ignoreAddressBarResize resizeDebounceMs softwareMaxDim camera autoFrame continuous pauseWhenHidden reducedMotion ariaLabel debug onPick onAovChange onBackendSelected onTick onDeviceLost onDeviceRestored onDeviceLostPermanent signal drs targetFrameMs grid'.split(' '),
