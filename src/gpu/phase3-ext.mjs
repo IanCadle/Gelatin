@@ -103,6 +103,7 @@ export class Phase3Extension {
       preSkin: null, autoExposure: null, pathTracer: null,
     };
     this._areaLightList = [];
+    this._turns = {};
     this._taauMotionReq = false;
     this._prevInstanceBuf = null;
     this._prevInstanceBytes = 0;
@@ -279,6 +280,7 @@ export class Phase3Extension {
     }
 
     if (name === 'decals') {
+      const turn = (this._turns.decals = (this._turns.decals ?? 0) + 1);
       const list = Array.isArray(arg) ? arg : (Array.isArray(arg?.items) ? arg.items : []);
       if (!list.length) {
         this.state.decals?.destroy?.(); this.state.decals = null;
@@ -287,7 +289,7 @@ export class Phase3Extension {
         return null;
       }
       const { DecalManager } = await import('./ltc-decals.mjs');
-      if (this.host.getDevice() !== device) return null;
+      if (this.host.getDevice() !== device || this._turns.decals !== turn) return null;
       this.state.decals?.destroy?.();
       const mgr = new DecalManager();
       for (const d of list) mgr.addDecal({ ...d, position: d.position ?? d.pos ?? [0, 0, 0], rotation: d.rotation ?? d.rot ?? [0, 0, 0] });
@@ -299,6 +301,7 @@ export class Phase3Extension {
     }
 
     if (name === 'areaLights') {
+      const turn = (this._turns.areaLights = (this._turns.areaLights ?? 0) + 1);
       this._areaLightList = Array.isArray(arg) ? arg : (Array.isArray(arg?.items) ? arg.items : []);
       if (!this._areaLightList.length) {
         this.state.areaLights?.destroy?.(); this.state.areaLights = null;
@@ -307,7 +310,7 @@ export class Phase3Extension {
         return null;
       }
       const { LtcAreaLightManager } = await import('./ltc-decals.mjs');
-      if (this.host.getDevice() !== device) return null;
+      if (this.host.getDevice() !== device || this._turns.areaLights !== turn) return null;
       if (this.state.areaLights && !this.state.areaLights.disposed) {
         this.state.areaLights.setLights(this._areaLightList);
       } else {
@@ -419,6 +422,7 @@ export class Phase3Extension {
     }
 
     if (name === 'style') {
+      const turn = (this._turns.style = (this._turns.style ?? 0) + 1);
       const mode = typeof arg === 'string' ? arg : arg?.mode;
       if (!mode || mode === 'pbr') {
         this.state.style?.destroy?.(); this.state.style = null;
@@ -427,7 +431,7 @@ export class Phase3Extension {
         return null;
       }
       const mod = await import('./style-toon.mjs');
-      if (this.host.getDevice() !== device) return null;
+      if (this.host.getDevice() !== device || this._turns.style !== turn) return null;
       this.state.style?.destroy?.();
       const raw = typeof arg === 'object' && arg !== null ? arg : { mode };
       if (mode === 'lowpoly') warnOnce('setStyle("lowpoly"): low-poly flat-normal surface shading is not yet wired into mesh PBR pipelines; skipping no-op post pass unless outlines/bands are requested.');

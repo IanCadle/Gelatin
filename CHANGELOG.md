@@ -2,9 +2,14 @@
 
 ## Unreleased
 
->>>>>>> 504fe1a (fix(gpu): filter hidden/non-depth objects, clip depth shaders, and key zPre bundles per layerMask)
-=======
->>>>>>> 83fd941 (fix(gpu): sort glass, blend, and overlay panes using unshifted world eye far from origin (F11))
+- Added one-time honest warnings (and updated `llms.txt` and JSDoc) for experimental or non-effective options: `shadows: 'vsm'` / `setVsm()`, `rvt` / `setRvt()`, `scene.addGiVolume()` / `setGI({ volumes })`, `localShadowAtlas`, `ssrVndf` (no-op), and `cameraExposure` requests clamped by the `0.05` composite exposure floor.
+- Fixed the `defineMaterial()` channel name in the `CHANGELOG.md` migration table (`specular` instead of `specularFactor`/`specularColor`).
+- Fixed local lamp shadow map caching in night/indoor scenes (when sun shadows are disabled or `shadowStrength: 0`) by tracking `_localShadowInvalid` separately from `_sunShadowInvalid`, avoiding redundant per-frame local shadow redraws when lamps and shadow casters are still.
+- **WebGPU `@group(2)` / `@group(3)` Pipeline Layout Binding (`bindPipelineGroups23`):** Recorded exact bind-group layouts on every compiled pipeline, cached the last live `@group(3)` bind group per layout (`lightExt`, `domVis`, `lxDomVis`), unified `@group(2)`/`@group(3)` binding across mesh, scatter, SSSS, and PreSkin draw paths, preserved `@group(2)` for pipelines that own it (fixing water + patterned-lamp draws), and skipped draws cleanly when a required `@group(3)` bind group is unavailable during slow shader transitions.
+- Fixed `setMsaaCount()`, `setTAA()`, runtime `stencil`/`ssss` depth-format upgrades, and `setToneMapping('extended')` canvas-format switches dropping live post/lighting effects (froxel fog, area lights, decals, DoF, DDGI, planar mirrors, lamp patterns) or leaving stale swapchain pipelines; all state rebuilds now share one replay path awaited by `whenReady()`.
+- Fixed opaque Z-prepass (`hdr-frame.mjs` and `cull-instances.mjs`) to skip objects hidden by `layerMask` / mirror `excludeIds` or using `depthWrite: false` / `depthTest: false`, clip objects using clip-aware depth shaders (`zPre*Clip` / `fs_depth_culled_clip`), and cache `r._bundles.zPre` per `layerMask` and clip-plane state.
+- Fixed back-to-front sorting of glass, alpha-blended, and ordered overlay objects far from the world origin (`> 256 m` RTE floating origin) by passing the unshifted world eye position (`r._eye64`) to `sortedItems()` in `hdr-frame.mjs`.
+- **Scene Switch Isolation (`setScene`):** Tracked scene-owned `areaLights`, `decals`, and `style` on `WebGpuCinemaRenderer` so `setScene()` clears only what the previous scene set and restores start-up options, leaving start-up options, imperative settings, and `reflectionProbes` intact across scene switches.
 
 ## v1.7.4 — Full Safari 26 / iOS 26 WebGPU Compatibility & Engine Hardening
 
