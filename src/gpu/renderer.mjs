@@ -194,6 +194,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
   get stencilActive() { return this._stencilActive; }
   get depthFormat() { return this._depthFormat; }
   getDdgiWgsl() { return this._pipes?.ddgiWgsl || ''; }
+  getLightmapInjector() { return this._pipes?._lmInject ?? opsMod?.injectLightmapWgsl ?? null; }
   get aovMode() { return this._settings.aov; }
   get opaqueVersion() { return this._world?.shadowVersion ?? 0; }
   get activeSunCascades() { return this._activeSunCascades; }
@@ -296,6 +297,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
       this._pipes.traits = this._world.traits;
     }
     this._bind();
+    for (const c of [...this._passes.render.values()]) c.desc?.onDdgiChanged?.();
     this.opts.onNeedsFrame?.();
   }
   setTAAU(o) { return this._extOp('taau', o); }
@@ -962,13 +964,14 @@ export class WebGpuCinemaRenderer extends SceneEdits {
         const baseP = isDirect && c.directPipeline ? c.directPipeline : c.pipeline;
         const descP = isDirect && c.directDescribed ? c.directDescribed : c.described;
         const tag = isDirect && c.directDescribed ? `passD ${c.serial}` : `pass ${c.serial}`;
-        pass.setPipeline(c.desc.traits ? pipes.trimmed(tag, baseP, () => descP) : baseP);
+        const activeP = c.desc.traits ? pipes.trimmed(tag, baseP, () => descP) : baseP;
+        pass.setPipeline(activeP);
         if (c.stencilRef != null && this._stencilActive) {
           pass.setStencilReference?.(c.stencilRef);
           if (stage === 'postOpaque' && c.stencilWriteMask) this._opaqueStencilMask |= c.stencilWriteMask;
         }
         if (c.includeMainSceneBindGroup) pass.setBindGroup(0, bg.mainScene); else if (c.includeFrameBindGroup) pass.setBindGroup(0, bg.frameOnly);
-        c.draw?.(pass, opsMod ? opsMod.makePassCtx(this, ctx, { pipeline: baseP, resources: c.resources, isDirect, stencilReference: c.stencilRef ?? 0 }) : { ...ctx, pipeline: baseP, resources: c.resources, isDirect, stencilReference: c.stencilRef ?? 0 }); n++;
+        c.draw?.(pass, opsMod ? opsMod.makePassCtx(this, ctx, { pipeline: activeP, resources: c.resources, isDirect, stencilReference: c.stencilRef ?? 0 }) : { ...ctx, pipeline: activeP, resources: c.resources, isDirect, stencilReference: c.stencilRef ?? 0 }); n++;
       }
       return n;
     };
@@ -1006,7 +1009,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
               colorAttachments: [msaa && rt.smv ? { view: rt.smv, resolveTarget: swapView, clearValue, loadOp: 'clear', storeOp: 'discard' } : { view: swapView, clearValue, loadOp: 'clear', storeOp: 'store' }],
               depthStencilAttachment: {
                 view: rt.dv, depthClearValue: 0, depthLoadOp: 'clear', depthStoreOp: keepDepth ? 'store' : 'discard',
-                ...(this._stencilActive ? { stencilClearValue: 0, stencilLoadOp: 'clear', stencilStoreOp: wantCullPass2 ? 'store' : 'discard' } : null),
+                ...(this._stencilActive ? { stencilClearValue: 0, stencilLoadOp: 'clear', stencilStoreOp: (wantCullPass2 || hasDirectPostOpq) ? 'store' : 'discard' } : null),
               },
             });
             solid.setBindGroup(0, bg.mainScene);

@@ -31,6 +31,7 @@
 - **Large-Scene GPU Culling Shader & State Parity (Fixes F3, F49, part of F6):**
   - Built `InstanceCuller` draw and depth pipelines through shared `Pipelines._desc()` (with active depth format, swap format, MSAA count, cutout alpha-to-coverage, and registered `_plGroups` layouts) so large scenes (`>= 512` objects in `>= 16` batches or `>= 250k` triangles) keep clip planes, `@group(3)` lamp patterns/cookies/IES/strand DOM visibility, UV2 lightmaps, and late-enabled DDGI bounced light.
   - Bound `@group(2)` and `@group(3)` via shared `bindPipelineGroups23` / `tagPipeline` in both GPU culling passes (`drawMain`), cleared culled pipeline/shader caches whenever shared `Pipelines` caches invalidate, preserved stencil load/store across `hdr-opaque`/`hdr-opaque-pass2` and `direct-opaque`/`direct-opaque-pass2` when stencil or SSSS skin is active, and routed `polygonOffset`, `depthWrite: false`, `colorWrite: false`, and `stencil` materials down the ordinary non-culled path.
+- **Meshlet Material & Pass Parity (`@gelatin/engine/meshlet`):** Honoured `lightmapTexture` (both scene and own meshlet materials, across forward 1× and VisBuffer), `polygonOffset`, `depthWrite`, `colorWrite`, and `stencil` on `attachMeshletRuntime()`, added `stencilLoadOp`/`stencilStoreOp` on Pass-2 Hi-Z rescue passes when the active depth attachment has a stencil aspect, and enabled automatic DDGI (`setGI('ddgi')`) pick-up when switched on after attaching.
 
 ## v1.7.4 — Full Safari 26 / iOS 26 WebGPU Compatibility & Engine Hardening
 

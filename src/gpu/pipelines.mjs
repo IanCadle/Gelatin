@@ -578,7 +578,7 @@ export class Pipelines {
     this.small.set(id, full);
     let target = this._leanDesc(name, describe, this.traits);
     if (!target) {
-      if (!this.isTrimmable(name)) return full;
+      if (!this.isTrimmable(name) && !/^passD? /.test(name)) return full;
       const eff = this._effTraits(name, this.traits), desc = this._desc(describe, this.traits, sv);
       if (eff === -1 || !TRIM_FS_RE.test(desc.fragment?.entryPoint)) return full;
       target = trimDesc(desc, eff);

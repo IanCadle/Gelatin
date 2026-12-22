@@ -7,7 +7,7 @@
 //   - Lazy Phase 5 Unique-Geometry DAG-Page Streaming (`stream.mjs`)
 // 100% Baseline WebGPU 1.0 legal (<= 8 storage buffers/stage, <= 16 sampled textures/stage, <= 16 KB workgroup mem).
 
-import { SKY_STRUCTS, PBR_SHADING_CORE_WGSL, materialTraits, injectDdgiWgsl } from '../gpu/pbr-include.mjs';
+import { SKY_STRUCTS, PBR_SHADING_CORE_WGSL, materialTraits, traitBits, injectDdgiWgsl } from '../gpu/pbr-include.mjs';
 import { extractReversedZFrustumPlanes } from '../gpu/frustum.mjs';
 import { packMaterialGpu } from '../gpu/material-pack.mjs';
 import {
@@ -42,6 +42,7 @@ export {
   packMultiSlabAssets,
 };
 
+const LIGHTMAP_BIT = /* @__PURE__ */ traitBits({ LIGHTMAP: true });
 const MAX_VISIBLE_CLUSTERS = 1 << 20;
 const DEFAULT_HIZ_MIN_CLUSTERS = 500;
 const DEFAULT_BVH_MIN_CLUSTERS = 128;
@@ -276,7 +277,7 @@ export const MESHLET_PICK_WGSL = `${SKY_STRUCTS}${SHARED_WGSL}${QPULL_TYPES}${QP
 
 export const MESHLET_VIEW_UNPACK_WGSL = `${SHARED_WGSL}struct G4MeshletVert{valid:bool,worldPos:vec3f,worldNorm:vec3f,localPos:vec3f,localNorm:vec3f,uv:vec2f,attr:vec4f,materialIndex:u32,pickId:u32,clusterId:u32,lodLevel:u32,instanceIndex:u32};${gB(1, ['visibleBuf:array<vec2u>', 'descriptorsBuf:array<MD>', 'instanceBuf:array<MI>', 'quantVertsBuf:array<u32>', 'meshletVertsBuf:array<u32>', 'meshletTrisBuf:array<u32>', 'assetInfoBuf:array<AI>'].map((d) => `var<storage,read>${d}`))}fn g4UnpackMeshletVertex(vi:u32,ii:u32)->G4MeshletVert{let v=visibleBuf[ii];let n=instanceBuf[v.x];let m=descriptorsBuf[v.y];let tc=(m.packed>>8u)&0xffu;let tri=vi/3u;if(tri>=tc){return G4MeshletVert();}${QPULL_LANE}let gv=meshletVertsBuf[m.vo+extractBits(meshletTrisBuf[m.to+tri],wL*8u,8u)];let o=gv*4u;let w0=quantVertsBuf[o];let w1=quantVertsBuf[o+1u];let w2=quantVertsBuf[o+2u];let w3=quantVertsBuf[o+3u];let qb=assetInfoBuf[n.w.w].qb;let lp=${QPOS};let ln=oD(w2);let ex=unpack4x8unorm(w1);return G4MeshletVert(true,xP(n,lp),xN(n,ln),lp,ln,unpack2x16float(w3),vec4f(ex.z,ex.w,0.0,1.0),n.d.z,n.d.w,m.ci,(m.packed>>16u)&0xffu,v.x);}`;
 
-const MESHLET_VIZ = `let dx=dpdx(i.worldPos);let dy=dpdy(i.worldPos);let ux=dpdx(i.uv);let uy=dpdy(i.uv);let Ng0=safeNormalize(i.worldNorm,vec3f(0.0,1.0,0.0));let vz=u32(round(up.r.x));if(vz!=0u){let Nv=select(Ng0,-Ng0,!ff);let Vv=safeNormalize(u_frame.camPosTime.xyz-i.worldPos,vec3f(0.0,0.0,1.0));let sd=safeNormalize(u_frame.sunDirPower.xyz,vec3f(0.4,0.5,0.7));var c=mC(i.mdata.z);if(vz==2u){var pal=array<u32,8>(0x38bd08u,0xeb8f05u,0x0570f2u,0x940dd1u,0x0dd6f5u,0xf22e8cu,0x3838f2u,0xebebebu);c=unpack4x8unorm(pal[min(i.mdata.w,7u)]).rgb*(0.9+0.2*f32(mP(i.mdata.z)&255u)/255.0);}return vec4f(c*(0.28+0.72*max(dot(Nv,sd),0.0)+0.22*(Nv.y*0.5+0.5))*(0.46+0.54*clamp(i.attr.y,0.08,1.0))+c*(pow(1.0-max(dot(Nv,Vv),0.0),3.0)*0.16),1.0);}var m:MaterialGpu;if(up.r.y>0.5){m=meshletMaterials[min(i.mdata.x,max(arrayLength(&meshletMaterials),1u)-1u)];}else{m=materials[min(i.mdata.x,max(arrayLength(&materials),1u)-1u)];}let Ng=select(Ng0,-Ng0,!ff&&(u32(round(max(m.windFlags.z,0.0)))&1u)!=0u);`;
+const MESHLET_VIZ = `let dx=dpdx(i.worldPos);let dy=dpdy(i.worldPos);let ux=dpdx(i.uv);let uy=dpdy(i.uv);let Ng0=safeNormalize(i.worldNorm,vec3f(0.0,1.0,0.0));let vz=u32(round(up.r.x));if(vz!=0u){let Nv=select(Ng0,-Ng0,!ff);let Vv=safeNormalize(u_frame.camPosTime.xyz-i.worldPos,vec3f(0.0,0.0,1.0));let sd=safeNormalize(u_frame.sunDirPower.xyz,vec3f(0.4,0.5,0.7));var c=mC(i.mdata.z);if(vz==2u){var pal=array<u32,8>(0x38bd08u,0xeb8f05u,0x0570f2u,0x940dd1u,0x0dd6f5u,0xf22e8cu,0x3838f2u,0xebebebu);c=unpack4x8unorm(pal[min(i.mdata.w,7u)]).rgb*(0.9+0.2*f32(mP(i.mdata.z)&255u)/255.0);}return vec4f(c*(0.28+0.72*max(dot(Nv,sd),0.0)+0.22*(Nv.y*0.5+0.5))*(0.46+0.54*clamp(i.attr.y,0.08,1.0))+c*(pow(1.0-max(dot(Nv,Vv),0.0),3.0)*0.16),1.0);}var m:MaterialGpu;if(up.r.y>0.5){let mN=select(max(arrayLength(&meshletMaterials),1u),u32(round(up.r.w)),up.r.w>0.5);m=meshletMaterials[min(i.mdata.x,mN-1u)];}else{m=materials[min(i.mdata.x,max(arrayLength(&materials),1u)-1u)];}let Ng=select(Ng0,-Ng0,!ff&&(u32(round(max(m.windFlags.z,0.0)))&1u)!=0u);`;
 
 const MESHLET_TEX_FNS = [
   ['A', 'A', 'Albedo', 'albedo', ''],
@@ -378,6 +379,7 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
   const rteOrigin = new Float64Array(3);
   let disposed = false, attached = false, reading = false, depthAsked = false, shadowDirty = true, runShadowCull = true, drawPassRegistered = false, visPending = false;
   let cullMode = 'back', holes = false, field = null, traits = 0, runHiZ = false, pass2Pending = false, skipMainCull = false, device = null, queue = null;
+  let depthTest = true, depthWrite = true, colorWrite = true, depthBias = 0, depthBiasSlopeScale = 0, stencil = null, stencilKey = '', hasLightmap = false, ownHasLm = false, visEligible = true, lastDdgiWgsl = '';
   let batchVer = 1, lastCullKey = '', steadyCullHits = 0, lastPullKey = '';
   let g = {}, textures = null, texturesProm = null, texturesDirty = false, ownMatData = null, lastStats = null;
   let visController = null, vShared = null, vLayout = null, vLayoutDev = null;
@@ -480,7 +482,7 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
     fit('instances', instBytes, S | CD); fit('visible', visible, S); fit('occluded', visible, S); fit('prevVis', prevVisBytes, S | CD);
     if (!selectionOnly) {
       g.dynB = [instBytes, infoOff, matOff];
-      fit('dynSlab', matOff + (own?.length ?? 1) * 160, S | CD);
+      fit('dynSlab', matOff + Math.max((own?.length ?? 1) * 160, ownMatData?.byteLength ?? 0), S | CD);
       queue.writeBuffer(g.dynSlab, infoOff, multiSlab.assetInfo);
       if (ownMatData) queue.writeBuffer(g.dynSlab, matOff, ownMatData);
     }
@@ -509,14 +511,33 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
   const placeMaterials = () => {
     texturesDirty = false;
     if (textures?.place(own).replaced) g.groups = null;
-    const data = new Float32Array(own.length * 40);
+    ownHasLm = own.some((m) => m.look.lightmapTexture != null);
+    const data = new Float32Array(own.length * (ownHasLm ? 80 : 40));
     own.forEach((m, i) => {
       packMaterialGpu(m.look, data, i * 40, { images: m.images, customLayerMap: core.pbrBaker.customLayerMap });
       traits |= materialTraits(data, i * 40, Boolean(m.look.fieldGraph));
+      if (ownHasLm) {
+        const l = m.look, lmT = l.lightmapTexture, lmOff = m.images?.lightmapOffset ?? (lmT ? (l.emissiveTexture ? 2 : 1) : 0);
+        if (lmOff > 0) {
+          const lmO = l.lightmapUvOffset ?? lmT?.uvOffset, lmS = l.lightmapUvScale ?? lmT?.uvScale, lo = (own.length + i) * 40;
+          data[lo] = lmOff;
+          data[lo + 1] = Number(l.lightmapIntensity ?? 1) || 0;
+          data[lo + 2] = (lmOff & 3) | ((l.lightmapTexCoord ?? lmT?.texCoord) === 0 ? 4 : 0) | (l.lightmapReplacesAmbient ? 8 : 0);
+          data[lo + 3] = Number(l.lightmapUvRotation ?? lmT?.uvRotation) || 0;
+          data[lo + 4] = lmO?.[0] || 0; data[lo + 5] = lmO?.[1] || 0;
+          data[lo + 6] = (typeof lmS === 'number' ? lmS : lmS?.[0]) ?? 1;
+          data[lo + 7] = (typeof lmS === 'number' ? lmS : lmS?.[1]) ?? 1;
+          traits |= LIGHTMAP_BIT;
+        }
+      }
     });
     ownMatData = data;
+    if (g.materials && g.materials.size < data.byteLength) { g.materials.destroy?.(); g.materials = makeBuffer(data.byteLength, S | CD); g.groups = null; }
     queue.writeBuffer(g.materials, 0, data);
-    if (g.dynSlab && g.dynB) queue.writeBuffer(g.dynSlab, g.dynB[2], data);
+    if (g.dynSlab && g.dynB) {
+      if (g.dynSlab.size < g.dynB[2] + data.byteLength) fitBuffers();
+      else queue.writeBuffer(g.dynSlab, g.dynB[2], data);
+    }
   };
 
   const syncSceneMaterials = () => {
@@ -599,11 +620,11 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
       const myDev = device;
       dagStreamerProm = loadStatsMod().then((s) => s.loadDagStreamerImpl(loadDagStreamerModule, dagOpt, device, caps, () => !disposed && device === myDev, (d) => (ownsDagStreamer = true, dagStreamer = d), warnRt)).catch(() => { dagStreamerProm = null; return null; });
     }
-    const wantVis = !holes && (opts.visBuffer === true || (opts.visBuffer !== false && !caps.isMobileTbdr && !caps.isTbdr && (host?.getFrameGraphTargets?.()?.msaa ?? 1) <= 1 && batch.totalWork >= (opts.visBufferMinClusters ?? 256) && typeof host?.registerVisBufferProvider === 'function'));
+    const wantVis = visEligible && (opts.visBuffer === true || (opts.visBuffer !== false && !caps.isMobileTbdr && !caps.isTbdr && (host?.getFrameGraphTargets?.()?.msaa ?? 1) <= 1 && batch.totalWork >= (opts.visBufferMinClusters ?? 256) && typeof host?.registerVisBufferProvider === 'function'));
     const fallFwd = () => { if (!disposed && attached && !state.visBufferActive && !drawPassRegistered) registerForwardDraw(); };
     const mountVis = (visMod, statsMod) => {
-      if (disposed || !attached || visController) return;
-      visController = statsMod.mountMeshletVisBufferImpl(visMod, id, device, queue, host, opts, () => ({ batch, field, cullMode, g, textures, looks: looks() }), multiSlab, core, useSceneMaterials, state, TEXTURE_SLOTS, encodePass2HiZ, dropFwd, changed);
+      if (disposed || !attached || visController || !visEligible) return;
+      visController = statsMod.mountMeshletVisBufferImpl(visMod, id, device, queue, host, opts, () => ({ batch, field, cullMode, g, textures, looks: looks(), ownMatCount: !useSceneMaterials && ownHasLm && own ? own.length : 0 }), multiSlab, core, useSceneMaterials, state, TEXTURE_SLOTS, encodePass2HiZ, dropFwd, changed);
     };
     if (wantVis) {
       if (loadVisBufferModule.s.m && loadStatsMod.s.m) mountVis(loadVisBufferModule.s.m, loadStatsMod.s.m);
@@ -636,7 +657,8 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
     }
     if (texturesDirty) placeMaterials();
     if (useSceneMaterials) syncSceneMaterials();
-    if (readLooks()) queueMicrotask(() => { if (attached && !disposed) { attach(); changed(); } });
+    const lookCh = readLooks();
+    if (lookCh) queueMicrotask(() => { if (attached && !disposed) { applyLookChange(lookCh); changed(); } });
     if (ctx.rteOrigin64) setRteOrigin(ctx.rteOrigin64[0], ctx.rteOrigin64[1], ctx.rteOrigin64[2]);
     if (dagStreamer) {
       dagStreamer.beginFrame?.();
@@ -702,12 +724,12 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
       }
     }
 
-    const slab0 = multiSlab.slabs[0], ownFlag = useSceneMaterials ? 0 : 1;
-    const pKey = `${slab0.qVertWordOff}:${slab0.mVertWordOff}:${slab0.mTriWordOff}:${state.vizMode}:${ownFlag}`;
+    const slab0 = multiSlab.slabs[0], ownFlag = useSceneMaterials ? 0 : 1, lmCount = ownFlag && ownHasLm && own ? own.length : 0;
+    const pKey = `${slab0.qVertWordOff}:${slab0.mVertWordOff}:${slab0.mTriWordOff}:${state.vizMode}:${ownFlag}:${lmCount}`;
     if (pKey !== lastPullKey) {
       lastPullKey = pKey;
       pullU32.set([slab0.qVertWordOff, slab0.mVertWordOff, slab0.mTriWordOff, 0]);
-      pullF32.set([state.vizMode, ownFlag, ownFlag, 0], 4);
+      pullF32.set([state.vizMode, ownFlag, ownFlag, lmCount], 4);
       queue.writeBuffer(g.pullCfg, 0, pullU32);
       queue.writeBuffer(g.pullCfg, 256, pullU32);
     }
@@ -751,12 +773,38 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
 
   const looks = () => (own && !useSceneMaterials ? own.map((m) => m.look) : batch.usedMaterials.map((i) => core.sceneMaterial(i)?.look).filter(Boolean));
   const readLooks = () => {
-    const now = looks(), was = [cullMode, holes, field];
+    const now = looks();
+    const was = [cullMode, holes, field?.fieldGraph?.wgsl, field?.normalSpace, field?.clearcoatIor, depthTest, depthWrite, colorWrite, depthBias, depthBiasSlopeScale, stencilKey, hasLightmap, visEligible, lastDdgiWgsl];
     cullMode = opts.cullMode ?? (opts.doubleSided || now.some((m) => m.doubleSided) ? 'none' : 'back');
     holes = now.some((m) => m.alphaCutoff > 0.001);
     field = sharedField(now, id);
     if (field) traits |= materialTraits([], 0, true);
-    return cullMode !== was[0] || holes !== was[1] || field?.fieldGraph?.wgsl !== was[2]?.fieldGraph?.wgsl || field?.normalSpace !== was[2]?.normalSpace || field?.clearcoatIor !== was[2]?.clearcoatIor;
+    depthTest = !now.some((m) => m.depthTest === false);
+    depthWrite = depthTest && !now.some((m) => m.depthWrite === false);
+    colorWrite = !now.some((m) => m.colorWrite === false);
+    const po = now.find((m) => m.polygonOffset);
+    depthBias = po ? -Math.round(po.polygonOffsetUnits || 0) : 0;
+    depthBiasSlopeScale = po ? -(po.polygonOffsetFactor || 0) : 0;
+    stencil = now.find((m) => m.stencil)?.stencil ?? null;
+    stencilKey = stencil ? JSON.stringify(stencil) : '';
+    hasLightmap = now.some((m) => m.lightmapTexture != null);
+    if (hasLightmap) traits |= LIGHTMAP_BIT;
+    visEligible = !holes && now.every((m) => !(m.wireframe || m.stencil || m.polygonOffset || m.billboard || m.depthTest === false || m.depthWrite === false || m.colorWrite === false || (m.blending && m.blending !== 'normal') || m.blend || m.clipPlanes?.length));
+    const curDg = host?.getDdgiWgsl?.() || '';
+    const structCh = cullMode !== was[0] || holes !== was[1] || field?.fieldGraph?.wgsl !== was[2] || field?.normalSpace !== was[3] || field?.clearcoatIor !== was[4];
+    const fwdCh = depthTest !== was[5] || depthWrite !== was[6] || colorWrite !== was[7] || depthBias !== was[8] || depthBiasSlopeScale !== was[9] || stencilKey !== was[10] || hasLightmap !== was[11] || visEligible !== was[12] || curDg !== was[13];
+    return structCh ? 2 : (fwdCh ? 1 : 0);
+  };
+  const applyLookChange = (ch) => {
+    if (ch === 2) { attach(); return; }
+    if (state.visBufferActive && !visEligible && visController) {
+      host?.unregisterVisBufferProvider?.(id);
+      visController.destroy?.();
+      visController = null;
+      state.visBufferActive = false;
+      state.renderPath = 'forward-1x';
+    }
+    if (!state.visBufferActive) registerForwardDraw(true);
   };
 
   const dropFwd = () => { if (drawPassRegistered) { renderer.removeCustomPass?.(drawId); renderer.removeCustomPass?.(pass2Id); drawPassRegistered = false; } };
@@ -769,19 +817,34 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
   const regLay = (k) => ({ bindGroupLayout }) => { g[k] = bindGroupLayout; g.groups = null; return {}; };
   const registerForwardDraw = (force = false) => {
     if (disposed || state.visBufferActive || (!force && drawPassRegistered)) return;
-    if (field && !loadStatsMod.s.m) { needStats(() => { if (!state.visBufferActive) registerForwardDraw(true); }); return; }
+    const needOwnLm = hasLightmap && !useSceneMaterials;
+    if ((field || needOwnLm) && !loadStatsMod.s.m) { needStats(() => { if (!state.visBufferActive) registerForwardDraw(true); }); return; }
     const drawable = () => batch.count > 0 && batch.totalWork > 0;
-    const rawWgsl = field ? loadStatsMod.s.m.buildMeshletFieldRenderWgsl(field.fieldGraph.wgsl, MESHLET_RENDER_PRE, MESHLET_VIZ, MESHLET_FS_ENTRIES, field) : holes ? MESHLET_RENDER_WGSL : MESHLET_RENDER_WGSL.replace(HOLES, '');
+    let wgsl = field ? loadStatsMod.s.m.buildMeshletFieldRenderWgsl(field.fieldGraph.wgsl, MESHLET_RENDER_PRE, MESHLET_VIZ, MESHLET_FS_ENTRIES, field) : holes ? MESHLET_RENDER_WGSL : MESHLET_RENDER_WGSL.replace(HOLES, '');
+    if (hasLightmap) {
+      if (needOwnLm && loadStatsMod.s.m) wgsl = loadStatsMod.s.m.injectMeshletLightmapWgsl(wgsl);
+      else if (host?.getLightmapInjector?.()) wgsl = host.getLightmapInjector()(wgsl);
+      else if (loadStatsMod.s.m) wgsl = loadStatsMod.s.m.injectMeshletLightmapWgsl(wgsl);
+    }
     const dgWgsl = host?.getDdgiWgsl?.() || '';
+    lastDdgiWgsl = dgWgsl;
+    if (dgWgsl) wgsl = injectDdgiWgsl(wgsl, dgWgsl);
     const fwdEntry = renderer.addRenderPass({
-      id: drawId, stage: 'postOpaque', includeMainSceneBindGroup: true, depthWrite: true, depthCompare: 'greater-equal', cullMode,
-      wgsl: dgWgsl ? injectDdgiWgsl(rawWgsl, dgWgsl) : rawWgsl,
-      vertexEntry: 'vs_meshlet', fragmentEntry: 'fs_meshlet', directFragmentEntry: 'fs_meshlet_direct', traits: () => traits,
+      id: drawId, stage: 'postOpaque', includeMainSceneBindGroup: true,
+      depthWrite, depthCompare: depthTest ? 'greater-equal' : 'always',
+      ...(depthBias || depthBiasSlopeScale ? { depthBias, depthBiasSlopeScale } : null),
+      ...(colorWrite ? null : { colorWrite: false }),
+      ...(stencil ? { stencil } : null),
+      cullMode, wgsl,
+      vertexEntry: 'vs_meshlet', fragmentEntry: 'fs_meshlet', directFragmentEntry: 'fs_meshlet_direct',
+      traits: () => traits | (hasLightmap ? LIGHTMAP_BIT : 0),
+      onDdgiChanged: () => { if (!disposed && attached && !state.visBufferActive && (host?.getDdgiWgsl?.() || '') !== lastDdgiWgsl) registerForwardDraw(true); },
       bindGroupLayoutEntries: [...fwdLay(), tex2d(7), tex2d(8), tex2d(9)],
-      createResources({ bindGroupLayout }) { g.dL = bindGroupLayout; g.groups = null; g.p2P = []; return { get triangles() { return lastStats?.visibleTriangles || batch.lod0Tris; } }; },
-      draw(pass) {
+      createResources({ bindGroupLayout, pipeline, directPipeline, described, directDescribed, stencilRef }) { g.dL = bindGroupLayout; g.fwd = pipeline || described ? { pipeline, directPipeline, described, directDescribed, stencilRef } : null; g.lastPipe = null; g.groups = null; g.p2P = []; return { get triangles() { return lastStats?.visibleTriangles || batch.lod0Tris; } }; },
+      draw(pass, pCtx) {
         const bg = groups().draw;
         if (!drawable() || state.visBufferActive || !bg) return;
+        if (pCtx?.pipeline) g.lastPipe = pCtx.pipeline;
         pass.setBindGroup(1, bg);
         pass.drawIndirect(g.draw, 0);
       },
@@ -793,14 +856,27 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
         const t = host?.getFrameGraphTargets?.(), dv = ctx.resolvedDepthView ?? t?.resolvedDepthView ?? t?.depthView;
         if (!dv || !encodePass2HiZ(enc, dv, ctx.width, ctx.height)) return;
         const isD = Boolean(t?.isDirectSwapchain), cv = isD ? t?.colorView : (ctx.hdrColorView ?? t?.colorView);
-        const dd = (ctx.msaa ?? 1) > 1 ? dv : (t?.depthView ?? dv);
-        const bd = isD ? fwdEntry?.directDescribed : fwdEntry?.described;
-        let pipe = isD ? fwdEntry?.directPipeline : fwdEntry?.pipeline;
-        if ((ctx.msaa ?? 1) > 1 && bd && device) pipe = ((g.p2P ??= [])[+isD] ??= device.createRenderPipeline({ ...bd, multisample: { count: 1 } }));
+        const isMsaa = (ctx.msaa ?? 1) > 1, dd = isMsaa ? dv : (t?.depthView ?? dv);
+        const curFwd = g.fwd ?? fwdEntry;
+        const bd = isD ? curFwd?.directDescribed : curFwd?.described;
+        let pipe = (!isMsaa && g.lastPipe) || (isD ? curFwd?.directPipeline : curFwd?.pipeline);
+        if (isMsaa && bd && device) {
+          const ds1 = bd.depthStencil?.format === 'depth24plus-stencil8'
+            ? { format: 'depth32float', depthWriteEnabled: bd.depthStencil.depthWriteEnabled, depthCompare: bd.depthStencil.depthCompare, ...(bd.depthStencil.depthBias ? { depthBias: bd.depthStencil.depthBias } : null), ...(bd.depthStencil.depthBiasSlopeScale ? { depthBiasSlopeScale: bd.depthStencil.depthBiasSlopeScale } : null) }
+            : bd.depthStencil;
+          pipe = ((g.p2P ??= [])[+isD] ??= device.createRenderPipeline({ ...bd, ...(ds1 ? { depthStencil: ds1 } : null), multisample: { count: 1 } }));
+        }
         if (!cv || !dd || !pipe) return;
+        const ddFmt = dd?.v?.format ?? dd?.format ?? dd?.tex?.format ?? dd?.texture?.format ?? (isMsaa ? 'depth32float' : (t?.depthFormat ?? (host?.stencilActive ? 'depth24plus-stencil8' : 'depth32float')));
+        const hasSt = ddFmt === 'depth24plus-stencil8' || ddFmt === 'depth32float-stencil8';
         enc.copyBufferToBuffer?.(g.draw, 4, g.pullCfg, 268, 4);
-        const rp = enc.beginRenderPass({ colorAttachments: [{ view: cv, loadOp: 'load', storeOp: 'store' }], depthStencilAttachment: { view: dd, depthLoadOp: 'load', depthStoreOp: 'store' } });
-        rp.setPipeline(pipe); rp.setBindGroup(0, ctx.mainSceneBindGroup); rp.setBindGroup(1, groups().drawPass2); rp.drawIndirect(g.draw, 16); rp.end();
+        const rp = enc.beginRenderPass({
+          colorAttachments: [{ view: cv, loadOp: 'load', storeOp: 'store' }],
+          depthStencilAttachment: { view: dd, depthLoadOp: 'load', depthStoreOp: 'store', ...(hasSt ? { stencilLoadOp: 'load', stencilStoreOp: 'store' } : null) },
+        });
+        rp.setPipeline(pipe);
+        if (hasSt && curFwd?.stencilRef != null) rp.setStencilReference?.(curFwd.stencilRef);
+        rp.setBindGroup(0, ctx.mainSceneBindGroup); rp.setBindGroup(1, groups().drawPass2); rp.drawIndirect(g.draw, 16); rp.end();
       },
     });
     drawPassRegistered = true;
@@ -968,8 +1044,12 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
       lastCullKey = '';
       steadyCullHits = 0;
       if (!selectionOnly) markShadowDirty();
-      if (!selectionOnly && (attached || core?.deviceLost) && readLooks()) attach();
-      else if (attached) fitBuffers();
+      const ch = !selectionOnly && (attached || core?.deviceLost) ? readLooks() : 0;
+      if (ch === 2) attach();
+      else {
+        if (attached) fitBuffers();
+        if (ch === 1 && attached) applyLookChange(1);
+      }
       changed();
     },
     updateMaterial(index, patch) {
@@ -980,7 +1060,8 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
       if (attached) {
         if (selectionOnly) placeMaterials();
         else {
-          if (readLooks()) attach();
+          const ch = readLooks();
+          if (ch) applyLookChange(ch);
           textures?.attach(m, null);
           texturesDirty = true;
         }

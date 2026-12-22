@@ -199,15 +199,22 @@ export function buildMeshletCutoutPickWgsl() {
 }
 export const cutoutWgsl = (pick) => (pick ? buildMeshletCutoutPickWgsl() : buildMeshletCutoutShadowWgsl());
 
+/** Inject lightmap WGSL for forward meshlets (supports both scene `matExt` and own `meshletMaterials` + `oA`). */
+export function injectMeshletLightmapWgsl(code) {
+  if (!code || !code.includes('/*G4_LIGHTMAP*/')) return code;
+  const body = `if(G4_LIGHTMAP){if(up.r.y>0.5){let oc=u32(round(up.r.w));if(oc>0u&&oc+i.materialId<arrayLength(&meshletMaterials)){let lp=meshletMaterials[oc+i.materialId];let lF=u32(round(max(lp.baseColorRough.z,0.0)));let lO=lF&3u;let lI=lp.baseColorRough.y;let lL=i32(round(m.texMapping.x));if(lO>0u&&lL>=0&&u32(lL)+lO<textureNumLayers(oA)){let lR=lp.baseColorRough.w;let lS0=lp.metalClearcoat.zw;let lS=select(lS0,vec2f(1.0),dot(lS0,lS0)<1e-8);let lP=i.uv*lS;var lU=lP+lp.metalClearcoat.xy;if(abs(lR)>1e-6){let lc=cos(lR);let ls=sin(lR);lU=vec2f(lP.x*lc+lP.y*ls,lP.y*lc-lP.x*ls)+lp.metalClearcoat.xy;}let lC=textureSampleLevel(oA,texSampler,lU,u32(lL)+lO,0.0).rgb;let lD=al*(1.0-mt)*lC*(lI*INV_PI);if((lF&8u)!=0u){indRd=lD;}else{indRd+=lD;}}}}else{let lb=i.materialId*14u;if(lb+11u<arrayLength(&matExt)){let lF=u32(round(max(matExt[lb+3u].w,0.0)));let lO=lF&3u;let lI=matExt[lb+3u].z;let lL=i32(round(m.texMapping.x));let lEx=(mf0&16u)!=0u;let lMx=select(textureNumLayers(albedoTex),textureNumLayers(extAlbedoTex),lEx);if(lO>0u&&lL>=0&&u32(lL)+lO<lMx){let lR=matExt[lb+7u].w;let lS0=matExt[lb+11u].zw;let lS=select(lS0,vec2f(1.0),dot(lS0,lS0)<1e-8);let lP=i.uv*lS;var lU=lP+matExt[lb+9u].zw;if(abs(lR)>1e-6){let lc=cos(lR);let ls=sin(lR);lU=vec2f(lP.x*lc+lP.y*ls,lP.y*lc-lP.x*ls)+matExt[lb+9u].zw;}var lC=vec3f(0.0);if(lEx){lC=textureSampleLevel(extAlbedoTex,texSampler,lU,u32(lL)+lO,0.0).rgb;}else{lC=textureSampleLevel(albedoTex,texSampler,lU,u32(lL)+lO,0.0).rgb;}let lD=al*(1.0-mt)*lC*(lI*INV_PI);if((lF&8u)!=0u){indRd=lD;}else{indRd+=lD;}}}}}`;
+  return code.replace('/*G4_LIGHTMAP*/', body);
+}
+
 /** Lazy desktop VisBuffer mount helper (`0 KB` in base `@gelatin/engine/meshlet`). */
 export function mountMeshletVisBufferImpl(visMod, id, device, queue, host, opts, snap, multiSlab, core, useSceneMaterials, state, textureSlots, encodePass2HiZ, dropFwd, changed) {
   const s0 = snap();
-  if (s0.looks?.some((m) => (m.alphaCutoff ?? 0) > 0.001)) return null;
+  if (s0.looks?.some((m) => !visMod.isVisBufferMaterialEligible(m))) return null;
   if (!visMod.shouldUseVisBuffer(host, opts, s0.batch.totalWork, device)) return null;
   const slab0 = multiSlab.slabs[0], field = s0.field;
   const computeTraits = () => {
     const now = snap().looks;
-    if (!now.length) return { hasPictures: true, hasCoat: true, hasAniso: true, hasSss: true, hasTriplanar: false };
+    if (!now.length) return { hasPictures: true, hasCoat: true, hasAniso: true, hasSss: true, hasTriplanar: false, hasLightmap: false };
     const any = (fn) => now.some(fn);
     return {
       hasPictures: any((m) => Boolean((m.texture && m.texture !== 'none') || textureSlots.some((k) => Boolean(m[k])))),
@@ -215,6 +222,7 @@ export function mountMeshletVisBufferImpl(visMod, id, device, queue, host, opts,
       hasAniso: any((m) => Math.abs(m.anisotropy ?? 0) > 0.001),
       hasSss: any((m) => (m.sss ?? 0) > 0.001 || Boolean(m.fieldGraph?.wgsl?.includes('sss:'))),
       hasTriplanar: any((m) => (m.triplanar ?? 0) > 0.001),
+      hasLightmap: any((m) => m.lightmapTexture != null),
     };
   };
   const vc = visMod.createVisBufferController({
@@ -232,7 +240,7 @@ export function mountMeshletVisBufferImpl(visMod, id, device, queue, host, opts,
       };
     },
     getMaterialBins: () => { const b = snap().batch; return useSceneMaterials ? (b.places ?? b.usedMaterials) : b.usedMaterials; },
-    getDrawParams: () => ({ vizMode: state.vizMode, useOwnMat: !useSceneMaterials, hasOwnTex: !useSceneMaterials, matTraits: computeTraits() }),
+    getDrawParams: () => ({ vizMode: state.vizMode, useOwnMat: !useSceneMaterials, hasOwnTex: !useSceneMaterials, ownMatCount: snap().ownMatCount ?? 0, matTraits: computeTraits() }),
     onAfterPass1Depth: (enc, depthView, w, h) => encodePass2HiZ(enc, depthView, w, h),
   });
   host.registerVisBufferProvider?.(vc);
