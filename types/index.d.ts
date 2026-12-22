@@ -215,6 +215,7 @@ export type {
   ExternalTextureHandle,
   ExternalTextureOptions,
   FrameGraphTargets,
+  FroxelFogOptions,
   GpuLoadError,
   LightDesc,
   OceanDebugViews,

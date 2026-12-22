@@ -558,7 +558,7 @@ export class Phase3Extension {
   }
 
   /** Post-opaque live overlays: projected OBB decals & Heitz LTC area lights onto rt.hv. */
-  encodePostOpaque(enc, r, { depthView, opaqueView, targetView, width, height, drsW, drsH }) {
+  encodePostOpaque(enc, r, { depthView, opaqueView, targetView, gb0View = null, gb1View = null, width, height, drsW, drsH }) {
     let calls = 0;
     const d = this.host.getDevice();
     if (!d || !depthView || !targetView) return 0;
@@ -587,6 +587,8 @@ export class Phase3Extension {
         depthView,
         opaqueView,
         targetView,
+        gb0View,
+        gb1View,
         probePool: rp.pool,
         width,
         height,
@@ -636,22 +638,54 @@ export class Phase3Extension {
     const env = r._settings.environment;
 
     if (this.state.froxelFog && !this.state.froxelFog.disposed && depthView) {
-      this.state.froxelFog.execute(enc, {
+      const ff = this.state.froxelFog;
+      const hdri = r._hdri?.isActive ? r._hdri : null;
+      const sh = hdri?.shCoeffs ?? hdri?.sh ?? null;
+      const ambCol = sh
+        ? [
+          Math.max(0, sh[0] * 0.28209479 * (env.hdriIntensity ?? 1)),
+          Math.max(0, sh[1] * 0.28209479 * (env.hdriIntensity ?? 1)),
+          Math.max(0, sh[2] * 0.28209479 * (env.hdriIntensity ?? 1)),
+        ]
+        : env.skyHorizon;
+      const sunShStr = r._fF[127] || 0;
+      const sunBias1 = r._fF[288] < 0 ? (r._lastWideBias?.depthBias ?? 0.00075) : r._fF[290];
+      ff.execute(enc, {
         invViewProj: r._invViewProj,
         prevViewProj: r._prevViewProj ?? r._steadyViewProj,
         camPos: eye,
+        rteOrigin: r._rteActive ? r._rteOrigin : null,
         sunDir: env.sunDir,
         sunPower: env.sunIntensity,
         sunColor: env.sunColor,
-        ambientColor: env.skyHorizon,
-        fogColor: env.fogColor ?? env.skyHorizon,
+        ambientColor: ambCol,
+        fogColor: ff.color ?? [1, 1, 1],
+        shadowMap: sunShStr > 0.001 ? r._sunShadow : null,
+        shadowSampler: r._sCmp,
+        shadowStrength: sunShStr,
+        shadowViewProj0: r._sunMatrices?.[0],
+        shadowViewProj1: r._sunMatrices?.[1],
+        shadowViewProj2: r._sunMatrices?.[2],
+        shadowViewProj3: r._sunMatrices?.[3],
+        shadowSize: r._fF[124],
+        shadowNormalBias: r._fF[125],
+        shadowBias0: r._fF[126],
+        shadowBias1: sunBias1,
+        shadowCascade: r._fF.subarray(288, 292),
+        shadowExtra: r._fF.subarray(388, 392),
+        shadowBiasExtra: r._fF.subarray(392, 396),
+        lightData: r._lightData,
+        lightCount: r._settings.lights.length,
+        localShadowMap: r._localShadows > 0 ? r._localShadow : null,
+        localShadowMatrices: r._localShadows > 0 ? r._lightMatrixBuffer : null,
+        localShadowCount: r._localShadows,
         near,
         time: ctx.time,
         frameIndex: ctx.frameIndex,
         reset: r._taaReset,
       });
       calls++;
-      calls += this.state.froxelFog.executeApply(enc, {
+      calls += ff.executeApply(enc, {
         targetView: rt.hv,
         depthView,
         width,
@@ -746,7 +780,7 @@ export class Phase3Extension {
         sunPower: env?.sunIntensity,
         sunColor: env?.sunColor,
         ambientColor: env?.skyHorizon,
-        fogColor: env?.fogColor ?? env?.skyHorizon,
+        fogColor: this.state.froxelFog.color ?? [1, 1, 1],
         time: ctx.time,
         frameIndex: ctx.frameIndex,
       });

@@ -326,7 +326,8 @@ if(u_water.flags.x!=0u){
   if(u_frame.modeParams.x!=5u){
     let fogOn=G4_FOG&&u_frame.skyHorizon.w>1e-5;
     let hf=select(0.0,exp(-max(i.wp.y-u_frame.waterWind.x,0.0)*max(u_frame.groundFog.w,0.002)),fogOn);
-    let fogF=select(0.0,clamp(1.0-exp(-cd*u_frame.skyHorizon.w*(0.35+0.65*hf)),0.0,0.96),fogOn);
+    let cdE=select(cd,max(cd-u_frame.hazeParams0.x/max(dot(vd,safeNormalize(u_frame.camFwdFov.xyz,vd)),0.15),0.0),u_frame.hazeParams0.x>0.0);
+    let fogF=select(0.0,clamp(1.0-exp(-cdE*u_frame.skyHorizon.w*(0.35+0.65*hf)),0.0,0.96),fogOn);
     let hLo=min(fp*0.16,360.0);let hHi=min(fp*0.85,3200.0);
     let hDist=smoothstep(hLo,max(hHi,hLo+200.0),cd);
     let hGraz=pow(smoothstep(0.085,0.0,max(vd.y,0.0)),2.1)*smoothstep(140.0,1600.0,cd)*0.88;

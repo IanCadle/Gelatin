@@ -134,8 +134,9 @@ test('1. All 8 Phase 3/4A effects (AutoExposure, FroxelFog, XeGTAO, TAAU, DoF, S
   rec.computePasses.length = 0;
   r.render(CAM, 0.5, { force: true });
 
-  // Duplicate flat distance fog suppressed while FroxelFog is active (26.10)
-  assert.equal(r._fF[83], 0, 'u_frame.skyHorizon.w (flat fogDensity) must be 0 while FroxelFog owns fog');
+  // FroxelFog joins ordinary distance haze cleanly at maxDistance via hazeParams0.x instead of zeroing fogDensity (6.5)
+  assert.ok(r._fF[83] > 0.001, 'u_frame.skyHorizon.w (fogDensity) stays active for beyond-maxDistance haze join');
+  assert.equal(r._fF[396], 90, 'u_frame.hazeParams0.x must carry FroxelFog maxDistance (90) to prevent double-fogging inside froxel volume');
   // XeGTAO sets ssaoParams.x = 1 and ssaoParams.z = 0 in aoOnly mode
   assert.equal(r._fF[292], 1, 'u_frame.ssaoParams.x must be 1 while XeGTAO is active');
   assert.equal(r._fF[294], 0, 'u_frame.ssaoParams.z must be 0 in XeGTAO aoOnly mode');
@@ -233,7 +234,8 @@ test('2. Toggling all effects ON then OFF restores 0 extra passes, 0 rt.mv alloc
   assert.equal(rec.renderPasses[0].label, 'direct-opaque');
   assert.equal(rec.computePasses.length, 0, '0 compute passes when all effects are off');
   assert.equal(rec.copies.length, 0, '0 GPU readback copies when VSM/RVT are off');
-  assert.ok(r._fF[83] > 0.01, 'flat fogDensity must resume cleanly after FroxelFog is disabled');
+  assert.ok(r._fF[83] > 0.01, 'flat fogDensity must remain active after FroxelFog is disabled');
+  assert.equal(r._fF[396], 0, 'u_frame.hazeParams0.x must reset to 0 after FroxelFog is disabled');
   assert.deepEqual(log.errors, [], 'zero WebGPU validation errors across ON->OFF lifecycle');
   r.dispose();
 });

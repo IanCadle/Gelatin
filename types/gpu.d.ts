@@ -543,6 +543,35 @@ export interface VisBufferProvider {
 
 export type PreLightingHook = (ctx: Record<string, unknown>) => void;
 
+export interface FroxelFogOptions {
+  enabled?: boolean;
+  /** Froxel grid width in voxels (default `160`). */
+  width?: number;
+  /** Froxel grid height in voxels (default `90`). */
+  height?: number;
+  /** Froxel grid depth slices (default `64`). */
+  depth?: number;
+  /** Base extinction density in inverse meters (default `0.025`). */
+  density?: number;
+  /** Far plane of the 3D froxel volume in meters; ordinary distance haze starts smoothly here (default `120`). */
+  maxDistance?: number;
+  /** Exponential vertical falloff above `baseHeight` (default `0.08`). */
+  heightFalloff?: number;
+  /** World-space reference height in meters where fog density is full (default `0`). */
+  baseHeight?: number;
+  /** Henyey-Greenstein phase anisotropy `g` in `(-0.95, 0.95)` (default `0.55`). */
+  anisotropy?: number;
+  /** Temporal reprojection history blend factor in `[0, 0.95]` (default `0.85`). */
+  temporalBlend?: number;
+  /** Animated wisp noise modulation in `[0, 1]` (default `0.35`). */
+  wispStrength?: number;
+  /** Optional scattering albedo tint (default `[1, 1, 1]` neutral white so fog matches horizon brightness). */
+  color?: readonly [number, number, number];
+  /** Alias for `color` scattering albedo tint (default `[1, 1, 1]`). */
+  fogColor?: readonly [number, number, number];
+  [key: string]: unknown;
+}
+
 export interface WebGpuCinemaRendererOptions {
   antialias?: boolean;
   msaa?: 1 | 4;
@@ -570,7 +599,8 @@ export interface WebGpuCinemaRendererOptions {
   autoExposure?: boolean | Record<string, unknown>;
   taau?: boolean | Record<string, unknown>;
   xegtao?: boolean | Record<string, unknown>;
-  froxelFog?: boolean | Record<string, unknown>;
+  /** Volumetric froxel fog options (`WebGPU` only; CSM sun shadows + nearby lamps + smooth distance-haze join at `maxDistance`). */
+  froxelFog?: boolean | FroxelFogOptions | Record<string, unknown>;
   gi?: 'ddgi' | 'off' | boolean | Record<string, unknown>;
   /** Experimental Runtime Virtual Texturing (RVT) overlay (warns once: repaints upward-facing surfaces without a per-object mask and wipes out normal shadows/lamp light; prefer standard PBR or `defineMaterial()`). */
   rvt?: boolean | Record<string, unknown>;
@@ -1441,7 +1471,8 @@ export declare class WebGpuCinemaRenderer {
   getFrameGraphTargets(): FrameGraphTargets;
   setTAAU(opts: boolean | Record<string, unknown> | null): Promise<unknown>;
   setXeGTAO(opts: boolean | Record<string, unknown> | null): Promise<unknown>;
-  setFroxelFog(opts: boolean | Record<string, unknown> | null): Promise<unknown>;
+  /** Enable or disable WebGPU 3D froxel volumetric fog (shadowed by CSM sun shadows & nearby lamps, joined to ordinary distance haze at `maxDistance`). */
+  setFroxelFog(opts: boolean | FroxelFogOptions | Record<string, unknown> | null): Promise<unknown>;
   setAutoExposure(opts: boolean | Record<string, unknown> | null): Promise<unknown>;
   setDecals(list: readonly DecalDesc[] | readonly DecalEntry[] | null): Promise<unknown>;
   setAreaLights(list: readonly AreaLightDesc[] | readonly AreaLightEntry[] | null): Promise<unknown>;
