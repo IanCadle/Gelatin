@@ -60,16 +60,33 @@ export function updateOceanIfft(r, enc, time, dt) {
   r._oceanIfft.update(enc, time, dt, { sunDir: e.sunDir, waterLevel: e.waterLevel - r._rteOrigin[1], windSpeed: e.windSpeed, windDir: e.windDir, rteOrigin: r._rteOrigin });
 }
 
+function itemHasClip(it, hasGlobalClip) {
+  if (hasGlobalClip) return true;
+  if (it.r?.material?.look?.clipPlanes?.length > 0) return true;
+  if (it.n > 1 && it.r?.group?.records?.some((rec) => rec.material?.look?.clipPlanes?.length > 0)) return true;
+  return false;
+}
+
+function zPreKeyFor(it, zpreMap, hasGlobalClip) {
+  if (!it.n || it.sk || it.uniforms || it.back) return null;
+  const look = it.r?.material?.look;
+  if (look?.depthWrite === false || look?.depthTest === false) return null;
+  const base = zpreMap[it.pipe];
+  if (!base) return null;
+  return itemHasClip(it, hasGlobalClip) ? `${base}Clip` : base;
+}
+
 export function prepZPrepass(r, lists, maxUniformLights, zpreMap) {
   const s = r._settings, w = r._world, pipes = r._pipes;
+  const hasGlobalClip = (r._clipPlanes?.length ?? 0) > 0;
   const want = lists.main.length > 0 && (
     s.lights.length > maxUniformLights
     || (s.msaa <= 1 && lists.main.length >= 24 && w.triangles >= 40000 && (Boolean(r._shadowArea) || s.lights.length > 0 || (w.traits & ANISO_COAT_BITS) !== 0))
-  ) && lists.main.some((it) => it.n && !it.sk && !it.uniforms && !it.back && zpreMap[it.pipe]);
+  ) && lists.main.some((it) => Boolean(zPreKeyFor(it, zpreMap, hasGlobalClip)));
   if (want) {
     const zNeed = r._zPreNeed; zNeed.length = 0;
     for (const it of lists.main) {
-      const zk = it.n && !it.sk && !it.uniforms && !it.back && zpreMap[it.pipe];
+      const zk = zPreKeyFor(it, zpreMap, hasGlobalClip);
       if (zk && !pipes.ready.has(zk) && !pipes.building.has(zk) && !zNeed.includes(zk)) zNeed.push(zk);
     }
     if (zNeed.length) pipes.start(zNeed.slice());
@@ -350,18 +367,38 @@ export function renderHdrPath(r, c) {
   let prepassRan = false;
   if (wantZPrepass && !r._stencilActive) {
     let zCalls = 0;
+    const camMask = (layerMask ?? 1) >>> 0;
+    const hasGlobalClip = (r._clipPlanes?.length ?? 0) > 0;
+    const ex = r._asideExclude;
     if (useGpuCull && r._culler) {
-      zCalls = r._culler.drawDepthPrepass(enc, rt.dv, r._world, bg.mainScene);
+      zCalls = r._culler.drawDepthPrepass(enc, rt.dv, r._world, bg.mainScene, { layerMask: camMask, hasGlobalClip, exclude: ex });
     } else {
       const pO = pipes.use('zPreO'), pOCW = pipes.use('zPreOCW'), pD = pipes.use('zPreD');
-      const zPipe = (it) => (!it.n || it.sk || it.uniforms || it.back ? null : it.pipe === 'pO' ? pO : it.pipe === 'pOCW' ? pOCW : (it.pipe === 'pD' || it.pipe === 'pDCW') ? pD : null);
-      if ((pO || pOCW || pD) && lists.main.some(zPipe)) {
-        const emitZ = (t) => {
+      const pOClip = pipes.use('zPreOClip'), pOCWClip = pipes.use('zPreOCWClip'), pDClip = pipes.use('zPreDClip');
+      const isExcluded = (it) => Boolean(ex && it.r && (ex.has(it.r.id) || (it.r.parent && ex.has(it.r.parent.id)) || (it.n > 1 && it.r.group?.records?.every((x) => x.visible === false || ex.has(x.id) || (x.parent && ex.has(x.parent.id))))));
+      const zEligible = (it, inBundle = false) => {
+        if (!it.n || it.sk || it.uniforms || it.back) return false;
+        if (!inBundle && it.n === 1 && it.r?.visible === false) return false;
+        if ((((it.layerMask ?? 1) >>> 0) & camMask) === 0) return false;
+        const look = it.r?.material?.look;
+        if (look?.depthWrite === false || look?.depthTest === false) return false;
+        if (isExcluded(it)) return false;
+        return it.pipe === 'pO' || it.pipe === 'pOCW' || it.pipe === 'pD' || it.pipe === 'pDCW';
+      };
+      const zPipe = (it, inBundle = false) => {
+        if (!zEligible(it, inBundle)) return null;
+        const clip = itemHasClip(it, hasGlobalClip);
+        if (it.pipe === 'pO') return clip ? pOClip : pO;
+        if (it.pipe === 'pOCW') return clip ? pOCWClip : pOCW;
+        return clip ? pDClip : pD;
+      };
+      if ((pO || pOCW || pD || pOClip || pOCWClip || pDClip) && lists.main.some((it) => zPipe(it, false))) {
+        const emitZ = (t, inBundle = false) => {
           t.setBindGroup(0, bg.mainScene); t.setBindGroup(1, bg.mi);
           t.setVertexBuffer(0, r._world.vertexBuffer); t.setVertexBuffer(1, r._world.extraBuffer);
           let curP = null, curFmt = null, zc = 0;
           for (const it of lists.main) {
-            const dp = zPipe(it);
+            const dp = zPipe(it, inBundle);
             if (!dp) continue;
             const fmt = it.mesh.indexFormat ?? 'uint32';
             if (fmt !== curFmt) { curFmt = fmt; t.setIndexBuffer(fmt === 'uint16' ? r._world.indexBuffer16 : r._world.indexBuffer, fmt); }
@@ -371,12 +408,15 @@ export function renderHdrPath(r, c) {
           }
           return zc;
         };
-        if (typeof r.device.createRenderBundleEncoder === 'function' && pipes.depthOnlyBundles !== false) {
-          let cached = r._bundles.zPre;
+        const hasPendingPipe = lists.main.some((it) => zEligible(it, true) && !zPipe(it, true));
+        if (typeof r.device.createRenderBundleEncoder === 'function' && pipes.depthOnlyBundles !== false && !ex && !hasPendingPipe) {
+          const zKey = `${camMask}:${hasGlobalClip ? 1 : 0}`;
+          let cached = r._bundles.zPre?.get(zKey);
           if (!cached) {
             const bEnc = r.device.createRenderBundleEncoder({ colorFormats: [], depthStencilFormat: r._depthFormat ?? 'depth32float', sampleCount: s.msaa });
-            const zc = emitZ(bEnc);
-            cached = (r._bundles.zPre = { bundle: bEnc.finish(), calls: zc });
+            const zc = emitZ(bEnc, true);
+            cached = { bundle: bEnc.finish(), calls: zc };
+            (r._bundles.zPre ??= new Map()).set(zKey, cached);
           }
           zCalls = cached.calls;
           if (zCalls > 0) {
@@ -386,7 +426,7 @@ export function renderHdrPath(r, c) {
           }
         } else {
           const zp = enc.beginRenderPass({ colorAttachments: [], depthStencilAttachment: { view: rt.dv, depthClearValue: 0, depthLoadOp: 'clear', depthStoreOp: 'store' } });
-          zCalls = emitZ(zp);
+          zCalls = emitZ(zp, false);
           zp.end();
         }
       }

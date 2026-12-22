@@ -1,7 +1,7 @@
 // @gelatin/engine/gpu/cull-instances — Automatic GPU Frustum + Conservative Two-Pass HZB Pyramid Occlusion Culling & drawIndexedIndirect Batching
 // Strictly baseline WebGPU 1.0 (<= 6 storage buffers, <= 1 sampled texture, <= 4 r32float storage textures, 1 KB workgroup mem).
 import { G0_FM, COMMON_WGSL, SHD_OPAQUE_COMMON_WGSL, PBR_GROUP0_BINDINGS_WGSL, V_COL, MESH_VSOUT, PBR_FS, PBR_FS_DIRECT } from './shaders-core.mjs';
-import { filterStageConstants } from './pbr-include.mjs';
+import { EVAL_CLIP_WGSL, filterStageConstants } from './pbr-include.mjs';
 
 export const CULL_INST_UNIFORM_BYTES = 192; // 6 planes (96) + viewProj (64) + params vec4u (16) + hiZInfo vec4f (16)
 
@@ -356,6 +356,16 @@ export const DEPTH_PREPASS_CULLED_WGSL = `${SHD_OPAQUE_COMMON_WGSL}${G0_FM}${G1_
   return u_frame.viewProj*vec4f(wp,1.0);
 }`;
 
+export const DEPTH_PREPASS_CULLED_CLIP_WGSL = `${SHD_OPAQUE_COMMON_WGSL}${EVAL_CLIP_WGSL}${G0_FM}${G1_CULLED}${V_COL}
+struct ZpCulledCO{@builtin(position)clip:vec4f,@location(0)wp:vec3f,@location(1)@interpolate(flat)mid:u32};
+@vertex fn vs_depth_culled_clip(v:VertexInCol,@builtin(instance_index)ii:u32)->ZpCulledCO{
+  let n=instances[visibleSlots[u_batch.x+ii]];
+  let m=materials[n.ids.y];
+  let wp=wSway(xPos(n,v.position),v.attr.z,m.windFlags.x,m.windFlags.y,f32(n.ids.w&1023u)*0.0009765625,u_frame);
+  return ZpCulledCO(u_frame.viewProj*vec4f(wp,1.0),wp,n.ids.y);
+}
+@fragment fn fs_depth_culled_clip(i:ZpCulledCO){let m=materials[i.mid];if(evalClip(i.wp,u32(round(max(m.windFlags.z,0.0))),u_frame)){discard;}}`;
+
 /**
  * Manages GPU frustum + Hi-Z culling and `drawIndexedIndirect` command generation for normal static opaque mesh batches.
  */
@@ -446,19 +456,23 @@ export class InstanceCuller {
     this._drawMod = null;
     this._drawModDirect = null;
     this._depthMod = null;
+    this._depthClipMod = null;
     this._drawLayout = null;
     this._seenPipes = new Set();
     this._culledSet = new Set();
     this._nonCulledTmp = [];
   }
 
-  /** Lazily compile a vertex-only depth-prepass pipeline asynchronously (zero sync main-thread stall!). */
-  getDepthPipeline(baseKey) {
+  /** Lazily compile a depth-prepass pipeline asynchronously (vertex-only, or clip-discarding when `clip` is true). */
+  getDepthPipeline(baseKey, clip = false) {
     if (baseKey === 'pC' || baseKey === 'pCCW') return null;
-    const p = this._depthPipes.get(baseKey);
+    const key = clip ? `${baseKey}:clip` : baseKey;
+    const p = this._depthPipes.get(key);
     if (p) return p;
-    if (this._pendingDepth.has(baseKey)) return null;
-    const mod = (this._depthMod ??= this.device.createShaderModule({ code: DEPTH_PREPASS_CULLED_WGSL }));
+    if (this._pendingDepth.has(key)) return null;
+    const mod = clip
+      ? (this._depthClipMod ??= this.device.createShaderModule({ code: DEPTH_PREPASS_CULLED_CLIP_WGSL }))
+      : (this._depthMod ??= this.device.createShaderModule({ code: DEPTH_PREPASS_CULLED_WGSL }));
     const cw = baseKey.endsWith('CW');
     const twoSided = baseKey === 'pD' || baseKey === 'pDCW';
     const layout = (this._drawLayout ??= this.device.createPipelineLayout({ bindGroupLayouts: [this.mainSceneLayout, this.drawBgl] }));
@@ -466,25 +480,26 @@ export class InstanceCuller {
       layout,
       vertex: {
         module: mod,
-        entryPoint: 'vs_depth_culled',
+        entryPoint: clip ? 'vs_depth_culled_clip' : 'vs_depth_culled',
         buffers: [
           { arrayStride: 48, stepMode: 'vertex', attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }, { shaderLocation: 1, offset: 12, format: 'float32x3' }, { shaderLocation: 2, offset: 24, format: 'float32x2' }, { shaderLocation: 3, offset: 32, format: 'float32x4' }] },
           { arrayStride: 16, stepMode: 'vertex', attributes: [{ shaderLocation: 4, offset: 0, format: 'unorm8x4' }, { shaderLocation: 5, offset: 4, format: 'float32x2' }, { shaderLocation: 6, offset: 12, format: 'snorm8x4' }] },
         ],
       },
+      ...(clip ? { fragment: { module: mod, entryPoint: 'fs_depth_culled_clip', targets: [] } } : null),
       primitive: { topology: 'triangle-list', cullMode: twoSided ? 'none' : 'back', frontFace: cw ? 'cw' : 'ccw' },
       depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'greater-equal' },
       multisample: { count: this.msaa },
     };
     if (typeof this.device.createRenderPipelineAsync === 'function') {
       const prom = this.device.createRenderPipelineAsync(desc).then((made) => {
-        if (!this.disposed) { this._depthPipes.set(baseKey, made); this._onReady?.(); }
-      }, () => { /* skipped if shader unavailable */ }).finally(() => this._pendingDepth.delete(baseKey));
-      this._pendingDepth.set(baseKey, prom);
+        if (!this.disposed) { this._depthPipes.set(key, made); this._onReady?.(); }
+      }, () => { /* skipped if shader unavailable */ }).finally(() => this._pendingDepth.delete(key));
+      this._pendingDepth.set(key, prom);
       return null;
     }
     const made = this.device.createRenderPipeline(desc);
-    this._depthPipes.set(baseKey, made);
+    this._depthPipes.set(key, made);
     return made;
   }
 
@@ -863,11 +878,22 @@ export class InstanceCuller {
     return n;
   }
 
-  /** Encode indirect vertex-only opaque depth Z-prepass for culled batches. */
-  drawDepthPrepass(zEnc, depthView, world, mainSceneGroup) {
+  /** Encode indirect opaque depth Z-prepass for culled batches (skipping hidden layers, depthWrite/depthTest:false, and clipping clipped objects). */
+  drawDepthPrepass(zEnc, depthView, world, mainSceneGroup, opts = null) {
     const nb = this.batches.length;
+    const camMask = (opts?.layerMask ?? 0xffffffff) >>> 0;
+    const hasGlobalClip = Boolean(opts?.hasGlobalClip);
+    const ex = opts?.exclude ?? null;
+    const pickPipe = (b) => {
+      const it = b.item, look = it.r?.material?.look;
+      if ((((it.layerMask ?? 1) >>> 0) & camMask) === 0) return null;
+      if (look?.depthWrite === false || look?.depthTest === false) return null;
+      if (ex && it.r && (ex.has(it.r.id) || (it.r.parent && ex.has(it.r.parent.id)) || (it.n > 1 && it.r.group?.records?.every((x) => x.visible === false || ex.has(x.id) || (x.parent && ex.has(x.parent.id)))))) return null;
+      const clip = hasGlobalClip || Boolean(look?.clipPlanes?.length > 0 || (it.n > 1 && it.r?.group?.records?.some((rec) => rec.material?.look?.clipPlanes?.length > 0)));
+      return this.getDepthPipeline(it.pipe, clip);
+    };
     let hasOpaque = false;
-    for (let bi = 0; bi < nb; bi++) if (this.getDepthPipeline(this.batches[bi].item.pipe)) { hasOpaque = true; break; }
+    for (let bi = 0; bi < nb; bi++) if (pickPipe(this.batches[bi])) { hasOpaque = true; break; }
     if (!hasOpaque) return 0;
     const zp = zEnc.beginRenderPass({ label: 'cull-z-prepass', colorAttachments: [], depthStencilAttachment: { view: depthView, depthClearValue: 0, depthLoadOp: 'clear', depthStoreOp: 'store' } });
     zp.setBindGroup(0, mainSceneGroup);
@@ -875,7 +901,7 @@ export class InstanceCuller {
     zp.setVertexBuffer(1, world.extraBuffer);
     let curP = null, curFmt = null, zc = 0;
     for (let bi = 0; bi < nb; bi++) {
-      const dp = this.getDepthPipeline(this.batches[bi].item.pipe);
+      const dp = pickPipe(this.batches[bi]);
       if (!dp) continue;
       const fmt = this.batches[bi].item.mesh.indexFormat ?? 'uint32';
       if (fmt !== curFmt) { curFmt = fmt; zp.setIndexBuffer(fmt === 'uint16' ? world.indexBuffer16 : world.indexBuffer, fmt); }
