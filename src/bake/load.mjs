@@ -26,7 +26,7 @@ function nowMs() {
 function hydrateTexture(rec, texSlab, index) {
   const tex = {};
   const copyKeys = [
-    'name', 'width', 'height', 'srgb', 'gpuFormat', 'compressed', 'hdr', 'mimeType', 'uri',
+    'name', 'width', 'height', 'srgb', 'gpuFormat', 'compressed', 'hdr', 'mimeType', 'uri', 'url',
     'wrapS', 'wrapT', 'magFilter', 'minFilter', 'texCoord', 'repeat', 'offset', 'rotation',
     'strength', 'scale', 'flipY',
   ];
@@ -72,23 +72,78 @@ function hydrateTexture(rec, texSlab, index) {
   return tex;
 }
 
+function resolveTexRef(v, textures, label) {
+  if (v && typeof v === 'object' && !Array.isArray(v) && typeof v.$texIndex === 'number') {
+    const ti = v.$texIndex;
+    if (!Number.isInteger(ti) || ti < 0 || ti >= textures.length) {
+      throw new RangeError(`g4pack: ${label} references out-of-bounds texture index ${ti}.`);
+    }
+    return textures[ti];
+  }
+  return v;
+}
+
 function hydrateMaterial(rec, textures, index) {
   const mat = {};
   const keys = Object.keys(rec);
   for (let i = 0; i < keys.length; i++) {
     const k = keys[i];
-    const v = rec[k];
-    if (v && typeof v === 'object' && !Array.isArray(v) && typeof v.$texIndex === 'number') {
-      const ti = v.$texIndex;
-      if (!Number.isInteger(ti) || ti < 0 || ti >= textures.length) {
-        throw new RangeError(`g4pack: material[${index}].${k} references out-of-bounds texture index ${ti}.`);
-      }
-      mat[k] = textures[ti];
-    } else {
-      mat[k] = v;
-    }
+    mat[k] = resolveTexRef(rec[k], textures, `material[${index}].${k}`);
   }
   return mat;
+}
+
+function hydrateLight(rec, textures, index) {
+  if (!rec || typeof rec !== 'object') return rec;
+  const out = { ...rec };
+  if (out.cookie !== undefined) {
+    if (Array.isArray(out.cookie)) {
+      out.cookie = out.cookie.map((face, fi) => resolveTexRef(face, textures, `lights[${index}].cookie[${fi}]`));
+    } else {
+      out.cookie = resolveTexRef(out.cookie, textures, `lights[${index}].cookie`);
+    }
+  }
+  return out;
+}
+
+function hydrateGroups(rawGroups, materials, basePath) {
+  if (!Array.isArray(rawGroups) || rawGroups.length === 0) return undefined;
+  return rawGroups.map((g, gi) => {
+    const out = {};
+    if (g.firstIndex !== undefined) out.firstIndex = g.firstIndex | 0;
+    if (g.start !== undefined) out.start = g.start | 0;
+    out.count = (g.count ?? 0) | 0;
+    if (g.materialIndex !== undefined) out.materialIndex = g.materialIndex | 0;
+    if (typeof g.$matIndex === 'number') {
+      const mi = g.$matIndex;
+      if (!Number.isInteger(mi) || mi < 0 || mi >= materials.length) {
+        throw new RangeError(`g4pack: ${basePath}[${gi}].$matIndex (${mi}) out of bounds.`);
+      }
+      out.material = materials[mi];
+    } else if (g.material !== undefined) {
+      out.material = g.material;
+    }
+    if (g.id !== undefined) out.id = g.id;
+    if (g.name !== undefined) out.name = g.name;
+    if (g.pickId !== undefined) out.pickId = g.pickId;
+    if (g.layer !== undefined) out.layer = g.layer;
+    if (g.userData !== undefined) out.userData = g.userData;
+    return out;
+  });
+}
+
+function hydrateMaterialRef(rec, materials, label) {
+  if (Array.isArray(rec.materialIndices) && rec.materialIndices.length > 0) {
+    const list = rec.materialIndices.map((idx, mi) => {
+      if (!Number.isInteger(idx) || idx < 0 || idx >= materials.length) {
+        throw new RangeError(`g4pack: ${label}.materialIndices[${mi}] (${idx}) out of bounds.`);
+      }
+      return materials[idx];
+    });
+    return { material: list, materialIndex: rec.materialIndices[0] };
+  }
+  const matIdx = rec.materialIndex | 0;
+  return { material: materials[matIdx] ?? null, materialIndex: matIdx };
 }
 
 function hydrateEnvironment(env, textures, texSlab) {
@@ -121,7 +176,7 @@ function hydrateEnvironment(env, textures, texSlab) {
   return out;
 }
 
-function hydrateMesh(rec, geomSlab, index) {
+function hydrateMesh(rec, geomSlab, index, materials = []) {
   const mesh = {
     vertexCount: rec.vertexCount | 0,
     indexCount: rec.indexCount | 0,
@@ -130,9 +185,21 @@ function hydrateMesh(rec, geomSlab, index) {
   };
   if (rec.flatShaded) mesh.flatShaded = true;
   if (rec.hasNormals !== undefined) mesh.hasNormals = Boolean(rec.hasNormals);
+  if (rec.depthPrepass === false) mesh.depthPrepass = false;
   if (rec.gearMeta) mesh.gearMeta = rec.gearMeta;
+  if (rec.sourceTag) mesh.sourceTag = rec.sourceTag;
+  if (Array.isArray(rec.morphTargetNames)) mesh.morphTargetNames = rec.morphTargetNames;
+  if (rec.morphWeights) mesh.morphWeights = Float32Array.from(rec.morphWeights);
+  if (rec.userData !== undefined) mesh.userData = rec.userData;
+  const groups = hydrateGroups(rec.groups, materials, `meshes[${index}].groups`);
+  if (groups) mesh.groups = groups;
 
-  const attrKeys = ['positions', 'normals', 'uvs', 'uvs1', 'attributes', 'colors', 'tangents', 'joints', 'weights', 'bakedLight', 'indices'];
+  const attrKeys = [
+    'positions', 'normals', 'uvs', 'uvs1', 'attributes', 'colors', 'tangents', 'sizes',
+    'joints', 'weights', 'skinOffsets', 'skinJointIds', 'skinJointWeights',
+    'morphOffsets', 'morphTargetIds', 'morphPosDeltas', 'morphNormDeltas',
+    'bakedLight', 'indices',
+  ];
   for (let i = 0; i < attrKeys.length; i++) {
     const k = attrKeys[i];
     if (rec[k]) {
@@ -423,7 +490,12 @@ export async function loadSceneSnapshot(arrayBufferOrUint8, opts = {}) {
   const env = hydrateEnvironment(manifest.environment, textures, texSlab);
   const scene = createScene(env);
   if (manifest.camera) scene.camera = manifest.camera;
-  if (manifest.style !== undefined) scene.style = manifest.style;
+  if (manifest.style !== undefined) {
+    scene.style = manifest.style && typeof manifest.style === 'object' && !Array.isArray(manifest.style)
+      ? hydrateMaterial(manifest.style, textures, 'style')
+      : manifest.style;
+  }
+  if (manifest.userData !== undefined) scene.userData = manifest.userData;
   if (Array.isArray(manifest.giVolumes)) {
     for (let i = 0; i < manifest.giVolumes.length; i++) {
       scene.addGiVolume(manifest.giVolumes[i]);
@@ -431,17 +503,23 @@ export async function loadSceneSnapshot(arrayBufferOrUint8, opts = {}) {
   }
   if (Array.isArray(manifest.decals)) {
     for (let i = 0; i < manifest.decals.length; i++) {
-      scene.addDecal(hydrateMaterial(manifest.decals[i], textures, i));
+      const hydrated = hydrateMaterial(manifest.decals[i], textures, i);
+      const entry = scene.addDecal(hydrated);
+      if (hydrated.metallicRoughnessTexture != null) entry.metallicRoughnessTexture = hydrated.metallicRoughnessTexture;
+      if (hydrated.emissiveTexture != null) entry.emissiveTexture = hydrated.emissiveTexture;
     }
   }
   if (Array.isArray(manifest.lights)) {
     for (let i = 0; i < manifest.lights.length; i++) {
-      scene.addLight(manifest.lights[i]);
+      scene.addLight(hydrateLight(manifest.lights[i], textures, i));
     }
   }
   if (Array.isArray(manifest.areaLights)) {
     for (let i = 0; i < manifest.areaLights.length; i++) {
-      scene.addAreaLight(manifest.areaLights[i]);
+      const rawAl = manifest.areaLights[i];
+      const al = scene.addAreaLight(rawAl);
+      if (rawAl?.name !== undefined) al.name = rawAl.name;
+      if (rawAl?.userData !== undefined) al.userData = rawAl.userData;
     }
   }
 
@@ -456,7 +534,7 @@ export async function loadSceneSnapshot(arrayBufferOrUint8, opts = {}) {
   const rawMeshes = Array.isArray(manifest.meshes) ? manifest.meshes : [];
   const meshes = new Array(rawMeshes.length);
   for (let i = 0; i < rawMeshes.length; i++) {
-    meshes[i] = hydrateMesh(rawMeshes[i], geomSlab, i);
+    meshes[i] = hydrateMesh(rawMeshes[i], geomSlab, i, scene.materials);
   }
 
   // 5. Solved Objects (zero-copy matrix views directly from flat Float32Array in GEOM_SLAB)
@@ -476,8 +554,7 @@ export async function loadSceneSnapshot(arrayBufferOrUint8, opts = {}) {
     if (!Number.isInteger(mi) || mi < -1 || mi >= meshes.length) {
       throw new RangeError(`g4pack: objects[${i}].meshIndex ${mi} out of bounds.`);
     }
-    const matIdx = o.materialIndex | 0;
-    const mat = scene.materials[matIdx] ?? null;
+    const { material: mat, materialIndex: matIdx } = hydrateMaterialRef(o, scene.materials, `objects[${i}]`);
     const solvedMat = objectMatrices ? objectMatrices.subarray(i * 16, i * 16 + 16) : null;
     const tf = o.skewed && solvedMat
       ? { matrix: solvedMat }
@@ -500,7 +577,16 @@ export async function loadSceneSnapshot(arrayBufferOrUint8, opts = {}) {
       sourceTag: o.sourceTag ?? { semanticId: o.id, file: null, line: null, kind: 'mesh' },
     };
     if (solvedMat) entry.solvedMatrix = solvedMat;
+    const groups = hydrateGroups(o.groups, scene.materials, `objects[${i}].groups`);
+    if (groups) entry.groups = groups;
+    if (o.layerMask !== undefined) entry.layerMask = o.layerMask >>> 0;
+    if (o.renderOrder !== undefined) entry.renderOrder = o.renderOrder;
+    if (o.userData !== undefined) entry.userData = o.userData;
+    if (o.sharedPickId) entry.sharedPickId = true;
     if (o.skinIndex !== undefined) entry.skinIndex = o.skinIndex;
+    if (o.nodeIndex !== undefined) entry.nodeIndex = o.nodeIndex;
+    if (o.sourceMeshIndex !== undefined) entry.meshIndex = o.sourceMeshIndex;
+    if (o.primitiveIndex !== undefined) entry.primitiveIndex = o.primitiveIndex;
     if (o.isGround) entry.isGround = true;
     if (o.floatingAllowed) entry.floatingAllowed = true;
     if (o.collidable === false) entry.collidable = false;
@@ -519,14 +605,14 @@ export async function loadSceneSnapshot(arrayBufferOrUint8, opts = {}) {
     if (!Number.isInteger(mi) || mi < -1 || mi >= meshes.length) {
       throw new RangeError(`g4pack: scatterLayers[${i}].meshIndex ${mi} out of bounds.`);
     }
-    const matIdx = sl.materialIndex | 0;
+    const { material, materialIndex: matIdx } = hydrateMaterialRef(sl, scene.materials, `scatterLayers[${i}]`);
     const records = readSlabBytesView(scatterSlab, sl.records, `scatterLayers[${i}].records`);
-    scene.scatterLayers.push({
+    const entry = {
       id: sl.id,
       name: sl.name ?? sl.id,
       pickId: sl.pickId,
       mesh: mi >= 0 ? meshes[mi] : null,
-      material: scene.materials[matIdx] ?? null,
+      material,
       materialIndex: matIdx,
       layer: sl.layer ?? 'opaque',
       records,
@@ -536,11 +622,26 @@ export async function loadSceneSnapshot(arrayBufferOrUint8, opts = {}) {
       ...(sl.minDistance > 0 ? { minDistance: sl.minDistance } : {}),
       ...(sl.leafLighting ? { leafLighting: true } : {}),
       ...(sl.rangeFromOrigin ? { rangeFromOrigin: true } : {}),
-      ...(sl.layerMask != null ? { layerMask: sl.layerMask } : {}),
-      ...(sl.shadowLayerMask != null ? { shadowLayerMask: sl.shadowLayerMask } : {}),
+      ...(sl.origin !== undefined ? { origin: sl.origin } : {}),
+      ...(sl.layerMask != null ? { layerMask: sl.layerMask >>> 0 } : {}),
+      ...(sl.shadowLayerMask != null ? { shadowLayerMask: sl.shadowLayerMask >>> 0 } : {}),
+      ...(sl.renderOrder !== undefined ? { renderOrder: sl.renderOrder } : {}),
+      ...(sl.nodeIndex !== undefined ? { nodeIndex: sl.nodeIndex } : {}),
+      ...(sl.floatingAllowed ? { floatingAllowed: true } : {}),
+      ...(sl.userData !== undefined ? { userData: sl.userData } : {}),
       castShadow: sl.castShadow !== false,
       visible: sl.visible !== false,
-    });
+    };
+    const groups = hydrateGroups(sl.groups, scene.materials, `scatterLayers[${i}].groups`);
+    if (groups) entry.groups = groups;
+    if (sl.instanceTransforms && typeof sl.instanceTransforms === 'object') {
+      const it = {};
+      for (const k of ['translations', 'rotations', 'scales']) {
+        if (sl.instanceTransforms[k]) it[k] = readSlabTypedView(scatterSlab, sl.instanceTransforms[k], `scatterLayers[${i}].instanceTransforms.${k}`);
+      }
+      entry.instanceTransforms = it;
+    }
+    scene.scatterLayers.push(entry);
   }
 
   // 7. Pre-built CLOD Meshlet DAGs, 8-wide CWBVH BLAS, Baked Probes, Skins & Animations
@@ -550,13 +651,18 @@ export async function loadSceneSnapshot(arrayBufferOrUint8, opts = {}) {
   const { skins, animations } = hydrateSkinsAndAnims(manifest.skins, manifest.animations, animSlab);
 
   const warnings = [];
+  const onWarning = typeof opts.onWarning === 'function' ? opts.onWarning : null;
+  const emitWarn = (msg) => {
+    warnings.push(msg);
+    warnOnce(msg);
+    if (onWarning) onWarning(msg);
+  };
   const missingGeometryMeshes = meshes.filter((m) => m && !m.positions).length;
   if (missingGeometryMeshes > 0) {
     const msg = clodAssets.length > 0
       ? `g4pack load: ${missingGeometryMeshes} mesh(es) were baked with includeGeometry: false (no vertex buffers on snap.scene); pass snap.clodAssets to attachMeshletRuntime() instead of mounting snap.scene directly.`
       : `g4pack load: ${missingGeometryMeshes} mesh(es) were baked with includeGeometry: false and no clodAssets — snap.scene is not directly renderable until mesh geometry is attached.`;
-    warnings.push(msg);
-    warnOnce(msg);
+    emitWarn(msg);
   }
 
   // Attach convenient references onto meshes & scene.
@@ -568,8 +674,7 @@ export async function loadSceneSnapshot(arrayBufferOrUint8, opts = {}) {
       meshes[mi].clodAsset = clodAssets[i];
     } else {
       const msg = `g4pack load: clodAssets[${i}] references out-of-range meshIndex ${mi} (meshes.length=${meshes.length}); asset kept in snap.clodAssets only.`;
-      warnings.push(msg);
-      warnOnce(msg);
+      emitWarn(msg);
     }
   }
   for (let i = 0; i < cwbvhBlas.length; i++) {
