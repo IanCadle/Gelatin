@@ -316,7 +316,7 @@ function sharedField(looks, id) {
   let first = null, k0 = '';
   for (const m of looks) {
     const g = m.fieldGraph;
-    const k = g?.wgsl ? `${g.wgsl}\0${m.normalSpace ?? g.normalSpace ?? ''}\0${m.clearcoatIor ?? 1.5}` : '';
+    const k = g?.wgsl ? `${g.wgsl}\0${m.normalSpace ?? g.normalSpace ?? ''}\0${m.heightUnits ?? g.heightUnits ?? ''}\0${m.clearcoatIor ?? 1.5}` : '';
     if (!first) { first = m; k0 = k; } else if (k !== k0) {
       warnOnce(`Meshlet "${id}": mixed defineMaterial() drawn plain.`);
       return null;
@@ -774,7 +774,7 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
   const looks = () => (own && !useSceneMaterials ? own.map((m) => m.look) : batch.usedMaterials.map((i) => core.sceneMaterial(i)?.look).filter(Boolean));
   const readLooks = () => {
     const now = looks();
-    const was = [cullMode, holes, field?.fieldGraph?.wgsl, field?.normalSpace, field?.clearcoatIor, depthTest, depthWrite, colorWrite, depthBias, depthBiasSlopeScale, stencilKey, hasLightmap, visEligible, lastDdgiWgsl];
+    const was = [cullMode, holes, field?.fieldGraph?.wgsl, field?.normalSpace, field?.heightUnits ?? field?.fieldGraph?.heightUnits, field?.clearcoatIor, depthTest, depthWrite, colorWrite, depthBias, depthBiasSlopeScale, stencilKey, hasLightmap, visEligible, lastDdgiWgsl];
     cullMode = opts.cullMode ?? (opts.doubleSided || now.some((m) => m.doubleSided) ? 'none' : 'back');
     holes = now.some((m) => m.alphaCutoff > 0.001);
     field = sharedField(now, id);
@@ -791,8 +791,8 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
     if (hasLightmap) traits |= LIGHTMAP_BIT;
     visEligible = !holes && now.every((m) => !(m.wireframe || m.stencil || m.polygonOffset || m.billboard || m.depthTest === false || m.depthWrite === false || m.colorWrite === false || (m.blending && m.blending !== 'normal') || m.blend || m.clipPlanes?.length));
     const curDg = host?.getDdgiWgsl?.() || '';
-    const structCh = cullMode !== was[0] || holes !== was[1] || field?.fieldGraph?.wgsl !== was[2] || field?.normalSpace !== was[3] || field?.clearcoatIor !== was[4];
-    const fwdCh = depthTest !== was[5] || depthWrite !== was[6] || colorWrite !== was[7] || depthBias !== was[8] || depthBiasSlopeScale !== was[9] || stencilKey !== was[10] || hasLightmap !== was[11] || visEligible !== was[12] || curDg !== was[13];
+    const structCh = cullMode !== was[0] || holes !== was[1] || field?.fieldGraph?.wgsl !== was[2] || field?.normalSpace !== was[3] || (field?.heightUnits ?? field?.fieldGraph?.heightUnits) !== was[4] || field?.clearcoatIor !== was[5];
+    const fwdCh = depthTest !== was[6] || depthWrite !== was[7] || colorWrite !== was[8] || depthBias !== was[9] || depthBiasSlopeScale !== was[10] || stencilKey !== was[11] || hasLightmap !== was[12] || visEligible !== was[13] || curDg !== was[14];
     return structCh ? 2 : (fwdCh ? 1 : 0);
   };
   const applyLookChange = (ch) => {

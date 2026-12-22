@@ -369,6 +369,8 @@ export interface MaterialInput {
   clearcoatMode?: ClearcoatMode;
   /** Coordinate space of `normal` and `clearcoatNormal` outputs on `defineMaterial()` graphs (`'tangent'` default or `'world'`). */
   normalSpace?: 'tangent' | 'world';
+  /** Units for `height` bump slope on `defineMaterial()` graphs (`'normalized'` default applies `0.35` slope strength in 1.x; `'metres'` applies exact physical slope). */
+  heightUnits?: 'normalized' | 'metres';
   /** Enable screen-space geometric specular AA roughness widening (default `true`; set `false` for crisp micro-specular). */
   geometricAA?: boolean;
   emissive?: ColorInput;
@@ -573,6 +575,7 @@ export interface ResolvedMaterial {
   clearcoatIor?: number;
   clearcoatMode?: ClearcoatMode;
   normalSpace?: 'tangent' | 'world';
+  heightUnits?: 'normalized' | 'metres';
   geometricAA?: boolean;
   vertexIrradiance?: boolean;
   emissive: Vec3;

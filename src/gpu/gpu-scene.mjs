@@ -1089,7 +1089,13 @@ export class GpuScene extends LiveScene {
   need(...pipes) { this.waits.add(this.startPipes(pipes.filter(Boolean))); }
 
   ownPipes(m, mode) {
-    const own = this.fieldPipes(m.look.fieldGraph, mode, m.label);
+    const fg = m.look.fieldGraph;
+    const ns = m.look.normalSpace ?? fg?.normalSpace ?? 'tangent';
+    const hu = m.look.heightUnits ?? fg?.heightUnits ?? 'normalized';
+    const eff = fg && (ns !== (fg.normalSpace ?? 'tangent') || hu !== (fg.heightUnits ?? 'normalized'))
+      ? { ...fg, normalSpace: ns, heightUnits: hu, hash: `${fg.hash ?? fg.wgsl}|ns:${ns}|hu:${hu}` }
+      : fg;
+    const own = this.fieldPipes(eff, mode, m.label);
     if (own) this.waits.add(own.ready);
     return own;
   }

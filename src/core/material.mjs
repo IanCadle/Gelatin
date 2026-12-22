@@ -16,7 +16,7 @@ export const MATERIAL_KEYS = /* @__PURE__ */ new Set([
 ]);
 
 // Only defineMaterial() writes these, next to the fieldGraph they describe.
-const FIELD_KEYS = ['kind', 'height', 'hash', 'isDynamic', 'estimatedCost', 'normalSpace', 'bandLimit', 'relief'];
+const FIELD_KEYS = ['kind', 'height', 'hash', 'isDynamic', 'estimatedCost', 'normalSpace', 'heightUnits', 'bandLimit', 'relief'];
 /** The keys `m` may have: those of a material, and for a defineMaterial() result its own as well. */
 export const materialKeysFor = (m) => (m?.fieldGraph != null ? new Set([...MATERIAL_KEYS, ...FIELD_KEYS]) : MATERIAL_KEYS);
 
@@ -209,7 +209,10 @@ export function normalizeMaterial(desc = {}, report = null) {
     billboard: m.billboard === 'cylindrical' ? 'cylindrical' : !!m.billboard,
     relief: pick('relief', ['none', 'pom'], m.fieldGraph?.relief === 'pom' ? 'pom' : 'none'),
     uniforms, fieldGraph: m.fieldGraph ?? null,
-    ...(m.fieldGraph != null ? { normalSpace: pick('normalSpace', ['tangent', 'world'], m.fieldGraph?.normalSpace === 'world' ? 'world' : 'tangent') } : null),
+    ...(m.fieldGraph != null ? {
+      normalSpace: pick('normalSpace', ['tangent', 'world'], m.fieldGraph?.normalSpace === 'world' ? 'world' : 'tangent'),
+      heightUnits: pick('heightUnits', ['normalized', 'metres'], m.fieldGraph?.heightUnits === 'metres' ? 'metres' : 'normalized'),
+    } : null),
   };
   for (const [k, d] of [['emissive', m.emissiveTexture ? [1, 1, 1] : [0, 0, 0]], ['absorption', transmission > 0.1 ? [0.05, 0.025, 0.02] : [0, 0, 0]], ['specularColor', [1, 1, 1]]]) out[k] = color(k, d);
   for (const [k, d] of [['sheenColor', [0, 0, 0]], ['edgeWearColor', base.map((c) => Math.min(1, c * 1.32 + 0.1))]]) out[k] = reflectance(k, d);
