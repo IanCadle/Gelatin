@@ -174,7 +174,7 @@ test('Pillar 2 + Pillar 6A: all 6 WGSL shaders & includes validate cleanly via l
 
   const traceCounts = assertNagaValid('DDGI_TRACE_CASCADE_WGSL', DDGI_TRACE_CASCADE_WGSL);
   assert.equal(traceCounts.storageBufs, 8); // 7 CWBVH + 1 outRay = exact 8/8 WebGPU 1.0 cap!
-  assert.equal(traceCounts.sampledTex, 4);
+  assert.equal(traceCounts.sampledTex, 5); // ddgiIrr, ddgiDist, shadowMap, vsmPageTable, hdriEnvTex (5/16 <= 16!)
 
   const blendCounts = assertNagaValid('DDGI_BLEND_CASCADE_WGSL', DDGI_BLEND_CASCADE_WGSL);
   assert.equal(blendCounts.storageBufs, 1);

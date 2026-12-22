@@ -600,12 +600,14 @@ export interface CascadedDdgiOptions {
   normalBias?: number;
   viewBias?: number;
   intensity?: number;
+  /** Multi-bounce feedback gain (default `1.0`; clamped to `[0, 1]` with a one-time warning above `1.0`). */
   multiBounceGain?: number;
 }
 
 export declare class CascadedDdgiSystem {
   device: GPUDevice | null;
   constructor(device?: GPUDevice | null, opts?: CascadedDdgiOptions);
+  invalidateAllProbes(): void;
   updateOrigin64(
     camPos64: Vec3Input | NumericArray,
     rteOrigin64?: Vec3Input | NumericArray,
@@ -613,6 +615,17 @@ export declare class CascadedDdgiSystem {
   ): Record<string, unknown>;
   packCascadeUniforms(): Float32Array;
   packTraceUniforms(envOpts?: Record<string, unknown>): Float32Array;
+  packLightUniforms(
+    lights?: readonly Record<string, unknown>[] | null,
+    rteOrigin64?: Vec3Input | NumericArray,
+    camPos64?: Vec3Input | NumericArray | null,
+  ): ArrayBuffer;
+  encodeTracePass(
+    encoder: GPUCommandEncoder,
+    cwbvhGpu: Record<string, unknown>,
+    vsm?: Record<string, unknown> | null,
+    env?: Record<string, unknown> | null,
+  ): boolean;
   encodeUpdatePass(encoder: GPUCommandEncoder): void;
   dispose(): void;
 }

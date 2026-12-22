@@ -7,7 +7,7 @@
 // - Fixes all 3 PATHTRACE_PROBES_WGSL bugs: scheduled probe list, relocated origins, and trace/blend Fibonacci rayRotation parity
 //
 // 100% Baseline WebGPU 1.0 & Naga 31.0.1 Legal:
-// - DDGI_TRACE_CASCADE_WGSL: 7 CWBVH + 1 outRay = 8/8 storage buffers, 4/16 sampled textures, 0 B LDS
+// - DDGI_TRACE_CASCADE_WGSL: 7 CWBVH + 1 outRay = 8/8 storage buffers, 5/16 sampled textures, 4/12 uniform buffers, 0 B LDS
 // - DDGI_BLEND_CASCADE_WGSL: 1 storage buffer, 2 sampled snapshot textures, 2 rgba16float write storage textures, <= 3.1 KiB LDS
 // - DDGI_SAMPLE_INCLUDE_WGSL: 0 storage buffers, 2 sampled texture arrays (@binding(23, 24)) + 1 uniform (@binding(25))
 
@@ -36,7 +36,27 @@ export const DDGI_DIST_ATLAS_W = DDGI_GRID_X * DDGI_GRID_Z * DDGI_DIST_TILE; // 
 export const DDGI_DIST_ATLAS_H = DDGI_GRID_Y * DDGI_DIST_TILE;               // 128
 
 export const DDGI_CASCADE_UNIFORM_BYTES = 144; // 9 x vec4 (2 cascades x 4 vec4 + 1 global vec4)
-export const DDGI_TRACE_UNIFORM_BYTES = 288;   // 18 x vec4 (rayRot[3], sky[4], counts[1], scheduledProbes[10])
+export const DDGI_TRACE_UNIFORM_BYTES = 304;   // 19 x vec4 (rayRot[3], sky[4], counts[1], scheduledProbes[10], hdriParams[1])
+export const DDGI_MAX_LIGHTS = 64;             // Uniform-safe cap (64 x 64 B + 16 B = 4,112 B <= 64 KiB, 0 extra storage bufs!)
+export const DDGI_LIGHT_UNIFORM_BYTES = 16 + DDGI_MAX_LIGHTS * 64; // 4,112 B
+
+const MULTI_BOUNCE_CLAMP_WARN = 'CascadedDdgiSystem: multiBounceGain > 1.0 was clamped to 1.0 (multi-bounce probe irradiance is energy-conserving; values above 1.0 can diverge to infinity).';
+
+function clampMultiBounceGain(raw) {
+  const v = raw === undefined ? 1.0 : Number(raw);
+  if (!Number.isFinite(v)) {
+    if (v > 1.0) {
+      warnOnce(MULTI_BOUNCE_CLAMP_WARN);
+      return 1.0;
+    }
+    return v < 0 ? 0.0 : 1.0;
+  }
+  if (v > 1.0) {
+    warnOnce(MULTI_BOUNCE_CLAMP_WARN);
+    return 1.0;
+  }
+  return v < 0 ? 0.0 : v;
+}
 
 export const DDGI_PROBE_STATE_ACTIVE = 0;
 export const DDGI_PROBE_STATE_SLEEPING = 1;
@@ -197,7 +217,7 @@ struct DdgiCascadeDesc {
 
 struct DdgiCascadeUniform {
   cascades: array<DdgiCascadeDesc, 2>,
-  // x = enabled (1|0), y = intensity, z = multiBounceGain (0.85), w = cascadeBlendFrac (0.20)
+  // x = enabled (1|0), y = intensity, z = multiBounceGain (1.0, clamped <= 1.0), w = cascadeBlendFrac (0.20)
   globalParams: vec4f,
 };
 `;
@@ -410,9 +430,10 @@ fn sampleDdgiCascades(worldPos: vec3f, N: vec3f, V: vec3f, skyFallbackIrr: vec3f
 `;
 
 // ============================================================================
-// 2. Pass 1: 1-Ray CWBVH + VSM + Infinite-Bounce DDGI Feedback Trace Kernel
+// 2. Pass 1: 1-Ray CWBVH + VSM + Scene Lamps + HDRI Sky + Infinite-Bounce DDGI Trace Kernel
 //    Storage buffers: 7 (Group 0 CWBVH) + 1 (outRayRadianceDist) = 8/8 <= 8!
-//    Sampled textures: 4/16 (ddgiIrr, ddgiDist, shadowMap, vsmPageTable), LDS: 0 B!
+//    Sampled textures: 5/16 (ddgiIrr, ddgiDist, shadowMap, vsmPageTable, hdriEnvTex),
+//    Uniform buffers: 4/12 (u_trace, u_ddgi, u_vsm, u_lights), LDS: 0 B!
 // ============================================================================
 
 const DDGI_TRACE_UNIFORM_STRUCT_WGSL = `
@@ -431,6 +452,8 @@ struct DdgiTraceUniform {
   //   bit  12:    resetHysteresisFlag (1 = newly scrolled boundary probe -> hyst=0 & reloc=0)
   // 10 x vec4u = 40 scheduled probes!
   scheduledProbes: array<vec4u, 10>,
+  // x = hdriIntensity, y = hdriRotation (rad), z = hdriMaxMip, w = hdriMode (>0.25 skyBaked, >0.75 hdri)
+  hdriParams: vec4f,
 };
 
 fn ddgiGetScheduledPacked(u: DdgiTraceUniform, slot: u32) -> u32 {
@@ -450,6 +473,21 @@ ${DDGI_UNIFORMS_WGSL}
 ${DDGI_OCT_HELPERS_WGSL}
 ${DDGI_TRACE_UNIFORM_STRUCT_WGSL}
 
+const DDGI_TWO_PI: f32 = 6.28318530718;
+const DDGI_INV_PI: f32 = 0.31830988618;
+
+struct DdgiLightGpu {
+  posRange: vec4f,   // xyz = RTE position, w = range
+  colorPower: vec4f, // rgb = linear color, w = intensity
+  dirCos: vec4f,     // xyz = travel direction (spot/directional), w = cos(outerCone) or -2.0
+  spotExtra: vec4f,  // x = cos(innerCone) or -2.0, y = radius, z = shadow/unused, w = type (0=off, 1=point/spot, 2=dir)
+};
+
+struct DdgiLightUniform {
+  lightInfo: vec4u, // x = active light count (<= ${DDGI_MAX_LIGHTS})
+  lights: array<DdgiLightGpu, ${DDGI_MAX_LIGHTS}>,
+};
+
 // Group 0: Exact Gelatin CWBVH scene buffers (7 read-only storage buffers)
 @group(0) @binding(1) var<storage, read> vertices: array<SceneVertex>;
 @group(0) @binding(2) var<storage, read> indices: array<u32>;
@@ -459,7 +497,7 @@ ${DDGI_TRACE_UNIFORM_STRUCT_WGSL}
 @group(0) @binding(6) var<storage, read> tlasNodes: array<TlasNode>;
 @group(0) @binding(7) var<storage, read> tlasInstances: array<TlasInstance>;
 
-// Group 1: 1 storage buffer (total 8/8 <= 8!) + 4 sampled textures (<= 16!)
+// Group 1: 1 storage buffer (total 8/8 <= 8!), 5 sampled textures (<= 16!), 4 uniforms (<= 12!)
 @group(1) @binding(0) var<uniform> u_trace: DdgiTraceUniform;
 @group(1) @binding(1) var<uniform> u_ddgi: DdgiCascadeUniform;
 @group(1) @binding(2) var<uniform> u_vsm: VsmUniforms;
@@ -470,8 +508,28 @@ ${DDGI_TRACE_UNIFORM_STRUCT_WGSL}
 @group(1) @binding(7) var shadowMap: texture_depth_2d_array;
 @group(1) @binding(8) var shadowSampler: sampler_comparison;
 @group(1) @binding(9) var vsmPageTable: texture_2d_array<u32>;
+@group(1) @binding(10) var hdriEnvTex: texture_2d<f32>;
+@group(1) @binding(11) var hdriSampler: sampler;
+@group(1) @binding(12) var<uniform> u_lights: DdgiLightUniform;
 
-fn ddgiEvalSky(dir: vec3f) -> vec3f {
+fn ddgiSafeNorm(v: vec3f, fb: vec3f) -> vec3f {
+  let d = dot(v, v);
+  return select(fb, v * inverseSqrt(d), d > 1e-24);
+}
+
+fn ddgiHdriUv(dir: vec3f, rot: f32) -> vec2f {
+  let s = ddgiSafeNorm(dir, vec3f(0.0, 1.0, 0.0));
+  let az = select(atan2(s.z, s.x), 0.0, abs(s.x) + abs(s.z) < 1e-7);
+  return vec2f(fract((az + rot) * (1.0 / DDGI_TWO_PI) + 0.5), acos(clamp(s.y, -1.0, 1.0)) * DDGI_INV_PI);
+}
+
+fn ddgiEvalSkyMip(dir: vec3f, mipLevel: f32) -> vec3f {
+  if (u_trace.hdriParams.w > 0.25) {
+    let uv = ddgiHdriUv(dir, u_trace.hdriParams.y);
+    let lod = clamp(mipLevel, 0.0, max(u_trace.hdriParams.z, 0.0));
+    let sampleCol = textureSampleLevel(hdriEnvTex, hdriSampler, uv, lod).rgb;
+    return max(sampleCol * max(u_trace.hdriParams.x, 0.0), vec3f(0.0));
+  }
   let h = 1.0 - max(dir.y, 0.0);
   let h2 = h * h;
   var c = mix(u_trace.skyZenith.rgb, u_trace.skyHorizon.rgb, h2 * h);
@@ -479,6 +537,54 @@ fn ddgiEvalSky(dir: vec3f) -> vec3f {
     c = mix(c, u_trace.skyHorizon.rgb * 0.25, smoothstep(0.0, -0.35, dir.y));
   }
   return max(c, vec3f(0.0));
+}
+
+fn ddgiEvalSky(dir: vec3f) -> vec3f {
+  return ddgiEvalSkyMip(dir, 0.0);
+}
+
+fn ddgiEvalLamps(hitPos: vec3f, worldN: vec3f, albedo: vec3f) -> vec3f {
+  let count = min(u_lights.lightInfo.x, ${DDGI_MAX_LIGHTS}u);
+  if (count == 0u) {
+    return vec3f(0.0);
+  }
+  let diffBrdf = albedo * DDGI_INV_PI;
+  var sum = vec3f(0.0);
+  for (var li: u32 = 0u; li < count; li++) {
+    let lt = u_lights.lights[li];
+    if (lt.spotExtra.w < 0.5) { continue; }
+    var L: vec3f;
+    var at = lt.colorPower.w;
+    var maxShadowDist = 1e4;
+    if (lt.spotExtra.w > 1.5) {
+      L = ddgiSafeNorm(-lt.dirCos.xyz, vec3f(0.0, 1.0, 0.0));
+    } else {
+      let tl = lt.posRange.xyz - hitPos;
+      let d2 = dot(tl, tl);
+      let rn = max(lt.posRange.w, 0.25);
+      let rn2 = rn * rn;
+      if (d2 >= rn2) { continue; }
+      let dist = sqrt(max(d2, 1e-6));
+      L = tl / dist;
+      maxShadowDist = max(dist - max(lt.spotExtra.y, 0.04), 0.0);
+      let rr = d2 / rn2;
+      let wn = max(1.0 - rr * rr, 0.0);
+      at = (at * wn * wn) / (d2 + max(lt.spotExtra.y * lt.spotExtra.y, 0.08));
+      if (lt.dirCos.w > -1.5) {
+        let spotDir = ddgiSafeNorm(lt.dirCos.xyz, vec3f(0.0, -1.0, 0.0));
+        at *= smoothstep(lt.dirCos.w, max(lt.spotExtra.x, lt.dirCos.w + 0.001), dot(-L, spotDir));
+      }
+    }
+    let nl = max(dot(worldN, L), 0.0);
+    if (nl <= 0.0001 || at <= 1e-4) { continue; }
+    var sh = 1.0;
+    if (u_trace.counts.z > 0u && maxShadowDist > 0.02) {
+      let shHit = tlas_trace_scene(hitPos + worldN * 0.03, L, maxShadowDist, u_trace.counts.z, true);
+      sh = select(1.0, 0.0, shHit.hit != 0u);
+    }
+    sum += diffBrdf * lt.colorPower.rgb * (at * nl * sh);
+  }
+  return sum;
 }
 
 fn ddgiEvalVsm1Tap(wp: vec3f, N: vec3f) -> f32 {
@@ -584,13 +690,13 @@ fn cs_ddgi_trace_cascade(@builtin(global_invocation_id) gid: vec3u) {
 
   let hitPos = origin + dir * hit.t;
   let mat = materials[min(hit.materialId, max(arrayLength(&materials), 1u) - 1u)];
-  let albedo = mat.baseColorRoughness.rgb;
+  let albedo = max(mat.baseColorRoughness.rgb, vec3f(0.0)) * (1.0 - clamp(mat.metalIorTransOpacity.x, 0.0, 1.0));
   let emissive = mat.emissiveIntensity.rgb * mat.emissiveIntensity.w;
-  let sunDir = normalize(u_trace.sunDirPower.xyz);
+  let sunDir = ddgiSafeNorm(u_trace.sunDirPower.xyz, vec3f(0.4, 0.8, 0.45));
   let nl = max(dot(worldN, sunDir), 0.0);
 
   var directSun = vec3f(0.0);
-  if (nl > 0.001) {
+  if (nl > 0.001 && u_trace.sunDirPower.w > 0.0001) {
     var sh = 1.0;
     if ((u_vsm.cfg.w & 1u) != 0u && u_vsm.filterParams.x > 0.001) {
       sh = ddgiEvalVsm1Tap(hitPos, worldN);
@@ -598,15 +704,22 @@ fn cs_ddgi_trace_cascade(@builtin(global_invocation_id) gid: vec3u) {
       let shHit = tlas_trace_scene(hitPos + worldN * 0.03, sunDir, 1e4, u_trace.counts.z, true);
       sh = select(1.0, 0.0, shHit.hit != 0u);
     }
-    directSun = (albedo / DDGI_PI) * u_trace.sunColorAmb.rgb * (u_trace.sunDirPower.w * nl * sh);
+    directSun = (albedo * DDGI_INV_PI) * u_trace.sunColorAmb.rgb * (u_trace.sunDirPower.w * nl * sh);
   }
 
-  // Infinite multi-bounce feedback from previous frame's 2-cascade DDGI volume!
-  let skyFb = ddgiEvalSky(worldN) * max(u_trace.sunColorAmb.w, 0.1);
-  let prevIrr = ddgiSampleTwoCascades(ddgiIrrArray, ddgiDistStateArray, ddgiSampler, u_ddgi, hitPos, worldN, -dir, skyFb);
-  let multiBounce = (albedo / DDGI_PI) * prevIrr * u_ddgi.globalParams.z;
+  let directLamps = ddgiEvalLamps(hitPos, worldN, albedo);
 
-  outRayRadianceDist[gid.x] = vec4f(max(emissive + directSun + multiBounce, vec3f(0.0)), hit.t);
+  // Infinite multi-bounce feedback from previous frame's 2-cascade DDGI volume.
+  // Probe irradiance already stores cosine-weighted irradiance / PI (L_avg = E / PI),
+  // so Lambertian bounce radiance is albedo * prevIrr * gain (no extra division by PI).
+  let skyFbScale = select(max(u_trace.sunColorAmb.w, 0.1), 1.0, u_trace.hdriParams.w > 0.75);
+  let skyFb = ddgiEvalSkyMip(worldN, u_trace.hdriParams.z) * skyFbScale;
+  var fbCfg = u_ddgi;
+  fbCfg.globalParams.y = 1.0;
+  let prevIrr = ddgiSampleTwoCascades(ddgiIrrArray, ddgiDistStateArray, ddgiSampler, fbCfg, hitPos, worldN, -dir, skyFb);
+  let multiBounce = albedo * prevIrr * clamp(u_ddgi.globalParams.z, 0.0, 1.0);
+
+  outRayRadianceDist[gid.x] = vec4f(max(emissive + directSun + directLamps + multiBounce, vec3f(0.0)), hit.t);
 }
 `;
 
@@ -878,7 +991,7 @@ export class CascadedDdgiSystem {
     this.queue = device?.queue ?? null;
     this.enabled = true;
     this.intensity = opts.intensity ?? 1.0;
-    this.multiBounceGain = opts.multiBounceGain ?? 0.85;
+    this.multiBounceGain = clampMultiBounceGain(opts.multiBounceGain);
     this.cascadeBlendFrac = 0.20;
     this.hysteresis = opts.hysteresis ?? 0.96;
     this.normalBias = Number.isFinite(opts.normalBias) ? opts.normalBias : 0.20;
@@ -906,6 +1019,9 @@ export class CascadedDdgiSystem {
     this._traceUniBuf = new ArrayBuffer(DDGI_TRACE_UNIFORM_BYTES);
     this._traceF32 = new Float32Array(this._traceUniBuf);
     this._traceU32 = new Uint32Array(this._traceUniBuf);
+    this._lightUniBuf = new ArrayBuffer(DDGI_LIGHT_UNIFORM_BYTES);
+    this._lightMetaU32 = new Uint32Array(this._lightUniBuf, 0, 4);
+    this._lightSlotsF32 = new Float32Array(this._lightUniBuf, 16, DDGI_MAX_LIGHTS * 16);
 
     this.ddgiIrrTex = null;
     this.ddgiIrrView = null;
@@ -918,6 +1034,7 @@ export class CascadedDdgiSystem {
     this.ddgiSampler = null;
     this.cascadeUniformBuf = null;
     this.traceUniformBuf = null;
+    this.lightUniformBuf = null;
     this.rayResultsBuf = null;
 
     this._pipelinesReady = false;
@@ -934,6 +1051,9 @@ export class CascadedDdgiSystem {
     this._dummyVsmPageTex = null;
     this._dummyVsmPageView = null;
     this._dummyCmpSamp = null;
+    this._dummyHdriTex = null;
+    this._dummyHdriView = null;
+    this._dummyHdriSamp = null;
     this._hwTracePipe = null;
     this._hwTraceBgl = null;
     const rq = typeof globalThis !== 'undefined' ? globalThis.gelatinNative?.rayQuery : null;
@@ -1047,6 +1167,11 @@ export class CascadedDdgiSystem {
       size: DDGI_TRACE_UNIFORM_BYTES,
       usage: BUF_UNIFORM | BUF_COPY_DST,
     });
+    this.lightUniformBuf = dev.createBuffer({
+      label: 'ddgi-trace-lights',
+      size: DDGI_LIGHT_UNIFORM_BYTES,
+      usage: BUF_UNIFORM | BUF_COPY_DST,
+    });
     this.rayResultsBuf = dev.createBuffer({
       label: 'ddgi-ray-results',
       size: DDGI_MAX_PROBES_PER_FRAME * DDGI_RAYS_PER_PROBE * 16, // 40 * 64 * 16 B = 40 KiB
@@ -1109,6 +1234,9 @@ export class CascadedDdgiSystem {
         { binding: 7, visibility: C, texture: { sampleType: 'depth', viewDimension: '2d-array' } },
         { binding: 8, visibility: C, sampler: { type: 'comparison' } },
         { binding: 9, visibility: C, texture: { sampleType: 'uint', viewDimension: '2d-array' } },
+        { binding: 10, visibility: C, texture: { sampleType: 'float', viewDimension: '2d' } },
+        { binding: 11, visibility: C, sampler: { type: 'filtering' } },
+        { binding: 12, visibility: C, buffer: { type: 'uniform' } },
       ],
     });
     const traceMod = dev.createShaderModule({ label: 'ddgi-trace-cascade', code: DDGI_TRACE_CASCADE_WGSL });
@@ -1123,14 +1251,24 @@ export class CascadedDdgiSystem {
     this._dummyVsmPageTex = dev.createTexture({ label: 'ddgi-dummy-vsm-pt', size: [1, 1, 1], format: 'r32uint', usage: TEX_SAMPLED });
     this._dummyVsmPageView = this._dummyVsmPageTex.createView({ dimension: '2d-array' });
     this._dummyCmpSamp = dev.createSampler?.({ compare: 'less-equal', magFilter: 'linear', minFilter: 'linear' }) ?? null;
+    this._dummyHdriTex = dev.createTexture({ label: 'ddgi-dummy-hdri', size: [1, 1, 1], format: 'rgba16float', usage: TEX_SAMPLED });
+    this._dummyHdriView = this._dummyHdriTex.createView({ dimension: '2d' });
+    this._dummyHdriSamp = dev.createSampler?.({
+      label: 'ddgi-dummy-hdri-samp',
+      addressModeU: 'repeat',
+      addressModeV: 'clamp-to-edge',
+      magFilter: 'linear',
+      minFilter: 'linear',
+      mipmapFilter: 'linear',
+    }) ?? null;
     this._traceReady = true;
   }
 
   /**
-   * Dispatch 1-ray CWBVH + VSM/shadow-ray + multi-bounce DDGI probe trace pass into `this.rayResultsBuf`.
+   * Dispatch 1-ray CWBVH + VSM/shadow-ray + scene lamps + HDRI sky + multi-bounce DDGI probe trace pass into `this.rayResultsBuf`.
    * Must be encoded BEFORE `encodeUpdatePass()` so `ddgiIrrTex`/`ddgiDistTex` stay read-only in this pass.
    */
-  encodeTracePass(encoder, cwbvhGpu, vsm = null) {
+  encodeTracePass(encoder, cwbvhGpu, vsm = null, env = null) {
     if (this._disposed || !this.device || !cwbvhGpu || this.scheduledProbes.length === 0) return false;
     this._ensureTracePipeline();
     const dev = this.device;
@@ -1161,6 +1299,9 @@ export class CascadedDdgiSystem {
         { binding: 7, resource: vsm?.shadowAtlasView ?? this._dummyShadowView },
         { binding: 8, resource: vsm?.shadowSampler ?? this._dummyCmpSamp },
         { binding: 9, resource: vsm?.pageTableView ?? this._dummyVsmPageView },
+        { binding: 10, resource: env?.envView ?? this._dummyHdriView },
+        { binding: 11, resource: env?.sampler ?? this._dummyHdriSamp },
+        { binding: 12, resource: { buffer: this.lightUniformBuf } },
       ],
     });
     const totalRays = this.scheduledProbes.length * DDGI_RAYS_PER_PROBE;
@@ -1171,6 +1312,33 @@ export class CascadedDdgiSystem {
     pass.dispatchWorkgroups(Math.ceil(totalRays / 64), 1, 1);
     pass.end();
     return true;
+  }
+
+  /** Mark all probes across both cascades dirty (camera-nearest first) so hysteresis resets cleanly (e.g. after switching HDRI). */
+  invalidateAllProbes() {
+    for (let ci = 0; ci < DDGI_CASCADE_COUNT; ci++) {
+      const c = this.cascades[ci];
+      c.dirtyQueue.length = 0;
+      c.dirtySet.fill(0);
+      const [nx, ny, nz] = c.counts;
+      const hx = nx >> 1, hy = ny >> 1, hz = nz >> 1;
+      const ordered = [];
+      for (let gz = 0; gz < nz; gz++) {
+        for (let gy = 0; gy < ny; gy++) {
+          for (let gx = 0; gx < nx; gx++) {
+            const { physIdx } = logicalToPhysicalProbe(gx, gy, gz, c.scrollMod, c.counts);
+            const d2 = (gx - hx) ** 2 + (gy - hy) ** 2 + (gz - hz) ** 2;
+            ordered.push({ physIdx, d2 });
+          }
+        }
+      }
+      ordered.sort((a, b) => a.d2 - b.d2);
+      for (let i = 0; i < ordered.length; i++) {
+        const p = ordered[i].physIdx;
+        c.dirtySet[p] = 1;
+        c.dirtyQueue.push(p);
+      }
+    }
   }
 
   /**
@@ -1319,11 +1487,17 @@ export class CascadedDdgiSystem {
 
     const cascadeBytes = this.packCascadeUniforms();
     const traceBytes = this.packTraceUniforms(envOpts);
+    const lightBytes = envOpts.packedLights
+      ? this.packPackedLightUniforms(envOpts.packedLights, envOpts.packedLightCount ?? (envOpts.packedLights.length >> 4), camPos64, rteOrigin64)
+      : this.packLightUniforms(envOpts.lights ?? null, rteOrigin64, camPos64);
     if (this.queue && this.cascadeUniformBuf) {
       this.queue.writeBuffer(this.cascadeUniformBuf, 0, cascadeBytes);
     }
     if (this.queue && this.traceUniformBuf) {
       this.queue.writeBuffer(this.traceUniformBuf, 0, traceBytes);
+    }
+    if (this.queue && this.lightUniformBuf) {
+      this.queue.writeBuffer(this.lightUniformBuf, 0, lightBytes);
     }
 
     return {
@@ -1364,7 +1538,7 @@ export class CascadedDdgiSystem {
     }
     f[32] = this.enabled ? 1.0 : 0.0;
     f[33] = this.intensity;
-    f[34] = this.multiBounceGain;
+    f[34] = clampMultiBounceGain(this.multiBounceGain);
     f[35] = this.cascadeBlendFrac;
     return this._cascadeUniBuf;
   }
@@ -1395,7 +1569,144 @@ export class CascadedDdgiSystem {
     for (let i = 0; i < this.scheduledProbes.length && i < DDGI_MAX_PROBES_PER_FRAME; i++) {
       u[32 + i] = this.scheduledProbes[i].packed >>> 0;
     }
+    f[72] = Number.isFinite(envOpts.hdriIntensity) ? envOpts.hdriIntensity : 0;
+    f[73] = Number.isFinite(envOpts.hdriRotation) ? envOpts.hdriRotation : 0;
+    f[74] = Number.isFinite(envOpts.hdriMaxMip) ? Math.max(0, envOpts.hdriMaxMip) : 0;
+    f[75] = Number.isFinite(envOpts.hdriMode) ? envOpts.hdriMode : 0;
     return this._traceUniBuf;
+  }
+
+  /**
+   * Copy up to `DDGI_MAX_LIGHTS` (64) active pre-packed `PointLightGpu` records (16 floats/light, RTE space)
+   * into the uniform buffer consumed by `DDGI_TRACE_CASCADE_WGSL` (0 extra storage buffers, 0 GC).
+   */
+  packPackedLightUniforms(packedF32, totalCount, camPos64 = null, rteOrigin64 = [0, 0, 0]) {
+    this._lightMetaU32.fill(0);
+    const dst = this._lightSlotsF32;
+    const cap = Math.min(totalCount | 0, packedF32 ? (packedF32.length >> 4) : 0);
+    if (!packedF32 || cap <= 0) {
+      dst.fill(0);
+      return this._lightUniBuf;
+    }
+    const activeIdx = [];
+    for (let i = 0; i < cap; i++) {
+      const o = i * 16;
+      if (packedF32[o + 15] >= 0.5 && packedF32[o + 7] > 0) activeIdx.push(i);
+    }
+    let chosen = activeIdx;
+    if (activeIdx.length > DDGI_MAX_LIGHTS) {
+      const rx = Number(camPos64?.[0] ?? 0) - Number(rteOrigin64?.[0] ?? 0);
+      const ry = Number(camPos64?.[1] ?? 0) - Number(rteOrigin64?.[1] ?? 0);
+      const rz = Number(camPos64?.[2] ?? 0) - Number(rteOrigin64?.[2] ?? 0);
+      chosen = activeIdx
+        .map((idx) => {
+          const o = idx * 16;
+          if (packedF32[o + 15] > 1.5) return { idx, score: 1e30 };
+          const dx = packedF32[o] - rx, dy = packedF32[o + 1] - ry, dz = packedF32[o + 2] - rz;
+          return { idx, score: packedF32[o + 7] / (dx * dx + dy * dy + dz * dz + 1) };
+        })
+        .sort((a, b) => b.score - a.score)
+        .slice(0, DDGI_MAX_LIGHTS)
+        .map((s) => s.idx);
+    }
+    for (let j = 0; j < chosen.length; j++) {
+      const so = chosen[j] * 16, doff = j * 16;
+      for (let k = 0; k < 16; k++) dst[doff + k] = packedF32[so + k];
+    }
+    if (chosen.length < DDGI_MAX_LIGHTS) dst.fill(0, chosen.length * 16);
+    this._lightMetaU32[0] = chosen.length >>> 0;
+    return this._lightUniBuf;
+  }
+
+  /**
+   * Pack up to `DDGI_MAX_LIGHTS` (64) active scene lamps (point / spot / directional) in RTE space
+   * into the uniform buffer layout consumed by `DDGI_TRACE_CASCADE_WGSL` (0 extra storage buffers).
+   */
+  packLightUniforms(lights = null, rteOrigin64 = [0, 0, 0], camPos64 = null) {
+    this._lightMetaU32.fill(0);
+    const dst = this._lightSlotsF32;
+    if (!Array.isArray(lights) || lights.length === 0) {
+      dst.fill(0);
+      return this._lightUniBuf;
+    }
+    const ox = Number(rteOrigin64?.[0] ?? 0);
+    const oy = Number(rteOrigin64?.[1] ?? 0);
+    const oz = Number(rteOrigin64?.[2] ?? 0);
+    const active = [];
+    for (let i = 0; i < lights.length; i++) {
+      const l = lights[i];
+      if (!l || l.enabled === false) continue;
+      if (typeof l.intensity === 'number' && !(l.intensity > 0)) continue;
+      active.push(l);
+    }
+    let selected = active;
+    if (active.length > DDGI_MAX_LIGHTS) {
+      const refX = Number(camPos64?.[0] ?? ox);
+      const refY = Number(camPos64?.[1] ?? oy);
+      const refZ = Number(camPos64?.[2] ?? oz);
+      selected = active
+        .map((l) => {
+          if (l.type === 'directional') return { l, score: 1e30 };
+          const p = l.pos;
+          const dx = (p?.[0] ?? 0) - refX, dy = (p?.[1] ?? 5) - refY, dz = (p?.[2] ?? 0) - refZ;
+          const pwr = typeof l.intensity === 'number' && Number.isFinite(l.intensity) ? l.intensity : 10;
+          return { l, score: pwr / (dx * dx + dy * dy + dz * dz + 1) };
+        })
+        .sort((a, b) => b.score - a.score)
+        .slice(0, DDGI_MAX_LIGHTS)
+        .map((s) => s.l);
+    }
+    const srgbCh = (u) => (u <= 0.04045 ? u / 12.92 : Math.pow((u + 0.055) / 1.055, 2.4));
+    for (let i = 0; i < selected.length; i++) {
+      const l = selected[i], o = i * 16;
+      const type = l.type ?? (l.dir != null ? 'spot' : 'point');
+      const power = Number.isFinite(l.intensity) ? Math.max(0, l.intensity) : 10;
+      let c0 = 1, c1 = 0.85, c2 = 0.55;
+      const col = l.color;
+      if (col && typeof col === 'object' && col.length >= 3) {
+        c0 = Math.max(0, Number(col[0]) || 0); c1 = Math.max(0, Number(col[1]) || 0); c2 = Math.max(0, Number(col[2]) || 0);
+      } else if (typeof col === 'string' && /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i.test(col)) {
+        const h = col.slice(1);
+        const r = h.length === 3 ? parseInt(h[0] + h[0], 16) : parseInt(h.slice(0, 2), 16);
+        const g = h.length === 3 ? parseInt(h[1] + h[1], 16) : parseInt(h.slice(2, 4), 16);
+        const b = h.length === 3 ? parseInt(h[2] + h[2], 16) : parseInt(h.slice(4, 6), 16);
+        c0 = srgbCh(r / 255); c1 = srgbCh(g / 255); c2 = srgbCh(b / 255);
+      }
+      const dir = l.dir;
+      let d0 = 0, d1 = -1, d2 = 0;
+      if (dir && dir.length >= 3) {
+        const dl = Math.hypot(dir[0], dir[1], dir[2]);
+        if (dl > 1e-8) { d0 = dir[0] / dl; d1 = dir[1] / dl; d2 = dir[2] / dl; }
+      }
+      dst[o + 4] = c0; dst[o + 5] = c1; dst[o + 6] = c2; dst[o + 7] = power;
+      dst[o + 8] = type === 'point' ? 0 : d0;
+      dst[o + 9] = type === 'point' ? -1 : d1;
+      dst[o + 10] = type === 'point' ? 0 : d2;
+      dst[o + 11] = dst[o + 12] = -2;
+      dst[o + 13] = Number.isFinite(l.radius) ? Math.max(0, l.radius) : 0.25;
+      dst[o + 14] = 0;
+      if (type === 'directional') {
+        dst[o] = 0; dst[o + 1] = 0; dst[o + 2] = 0; dst[o + 3] = 1e6;
+        dst[o + 13] = 0.25; dst[o + 15] = 2;
+      } else {
+        const p = l.pos;
+        dst[o] = (p?.[0] ?? 0) - ox;
+        dst[o + 1] = (p?.[1] ?? 5) - oy;
+        dst[o + 2] = (p?.[2] ?? 0) - oz;
+        const autoRange = Math.min(5000, Math.max(45, Math.sqrt(Math.max(power, 0.1) / 0.002)));
+        dst[o + 3] = Number.isFinite(l.range) && l.range >= 0.001 ? l.range : autoRange;
+        dst[o + 15] = 1;
+        if (type === 'spot') {
+          const outer = Number.isFinite(l.outerCone) ? l.outerCone : 0.45;
+          const inner = Number.isFinite(l.innerCone) ? l.innerCone : outer * 0.65;
+          dst[o + 11] = Math.cos(outer);
+          dst[o + 12] = Math.cos(inner);
+        }
+      }
+    }
+    if (selected.length < DDGI_MAX_LIGHTS) dst.fill(0, selected.length * 16);
+    this._lightMetaU32[0] = selected.length >>> 0;
+    return this._lightUniBuf;
   }
 
   /**
@@ -1462,19 +1773,25 @@ export class CascadedDdgiSystem {
     this.ddgiDistSnapTex?.destroy?.();
     this.cascadeUniformBuf?.destroy?.();
     this.traceUniformBuf?.destroy?.();
+    this.lightUniformBuf?.destroy?.();
     this.rayResultsBuf?.destroy?.();
     this._dummyVsmBuf?.destroy?.();
     this._dummyShadowTex?.destroy?.();
     this._dummyVsmPageTex?.destroy?.();
+    this._dummyHdriTex?.destroy?.();
     this.ddgiIrrTex = null;
     this.ddgiDistTex = null;
     this.ddgiIrrSnapTex = null;
     this.ddgiDistSnapTex = null;
     this.cascadeUniformBuf = null;
     this.traceUniformBuf = null;
+    this.lightUniformBuf = null;
     this.rayResultsBuf = null;
     this._dummyVsmBuf = null;
     this._dummyShadowTex = null;
     this._dummyVsmPageTex = null;
+    this._dummyHdriTex = null;
+    this._dummyHdriView = null;
+    this._dummyHdriSamp = null;
   }
 }
