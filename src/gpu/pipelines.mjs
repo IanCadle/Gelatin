@@ -10,6 +10,14 @@ const MATERIAL_BITS = /* @__PURE__ */ traitBits({ ANISO: 1, COAT: 1, SSS: 1, PIC
 const TRAIT_SPAN = 4294967296;
 /** Integer pipeline-key span per shader name (`2^38`): `_key()` packs and `_evictFieldKey()` unpacks with this one constant. */
 export const KEY_SPAN = 274877906944;
+/** Shared 16-bit depth-stencil state for built-in and custom (`addShadowPass`) shadow casters (kept identical for sun and lamp shadows). */
+export const SHADOW_DEPTH_STENCIL = /* @__PURE__ */ Object.freeze({
+  format: 'depth16unorm',
+  depthWriteEnabled: true,
+  depthCompare: 'less-equal',
+  depthBias: 2,
+  depthBiasSlopeScale: 1.5,
+});
 const trimDesc = (desc, eff) => {
   const vc = /^vs_pbr/.test(desc.vertex?.entryPoint)
     ? filterStageConstants(desc.vertex.module, desc.vertex.entryPoint, { G4_KHR_EXT: (eff & KHR_EXT_BIT) ? 1 : 0 })
@@ -159,7 +167,7 @@ function makeBuilders(device, layouts, msaa, swapFormat, getDdgiWgsl, depthForma
   };
   const plGroups = new WeakMap(), pl = (...l) => { const p = d.createPipelineLayout({ bindGroupLayouts: l }); plGroups.set(p, l); return p; };
   const b = layouts, plSh = pl(b.sh, b.mi), plP = pl(b.mainScene, b.mi);
-  const dsSh = { format: 'depth16unorm', depthWriteEnabled: true, depthCompare: 'less-equal', depthBias: 2, depthBiasSlopeScale: 1.5 };
+  const dsSh = SHADOW_DEPTH_STENCIL;
   const dsM = { format: depthFormat, depthWriteEnabled: true, depthCompare: 'greater-equal' };
   const dsEq = { format: depthFormat, depthWriteEnabled: false, depthCompare: 'equal' };
   const hdr = [{ format: 'rgba16float' }], swapT = [{ format: swapFormat }];

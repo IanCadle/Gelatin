@@ -88,3 +88,20 @@ export function sunMatrix({ center, radius, back, near, far, left, right, bottom
   out[13] = Math.round(out[13] * half) / half;
   return out;
 }
+
+/**
+ * Texel- and depth-range-scaled sun shadow offsets for one orthographic cascade,
+ * calibrated with the 16-bit shadow map's hardware bias (`depthBias: 2`, `depthBiasSlopeScale: 1.5`).
+ * Returns `{ normalBias, depthBias }` (world metres and normalized `[0, 1]` light depth).
+ */
+export function sunShadowBias(area, shadowSize, farCascade = false) {
+  const size = Math.max(256, Number(shadowSize) || 1024);
+  const span = area.left != null && area.right != null && area.bottom != null && area.top != null
+    ? Math.max(Math.abs(area.right - area.left), Math.abs(area.top - area.bottom))
+    : 2 * Math.max(0.05, Number(area.radius) || 1);
+  const texel = span / size;
+  const depthRange = Math.max(1e-3, (Number(area.far) || 1) - (Number(area.near) || 0));
+  const normalBias = clamp(texel * (farCascade ? 0.9 : 0.7), 1e-4, depthRange * 0.05);
+  const depthBias = clamp((texel * (farCascade ? 0.25 : 0.15)) / depthRange + (farCascade ? 1.0 : 0.5) / 65535, 0.5 / 65535, 0.01);
+  return { normalBias, depthBias };
+}
