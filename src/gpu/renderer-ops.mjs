@@ -1769,16 +1769,25 @@ const EXT_LABELS = {
   style: 'setStyle() / scene.setStyle()', gi: 'setGI() / scene.addGiVolume()', autoExposure: 'autoExposure',
 };
 
+const VSM_EXPERIMENTAL_WARN = 'shadows: "vsm" / setVsm() is experimental: pages can leave unshadowed gaps and stale shadows on moving objects, skip scattered plants, skinned characters, and streaming terrain casters, darken lamp light, emissives, and haze, use coarse far-level bias, and omit sun shadows in reflections. Use standard sun shadows (shadows: true, with optional shadowBounds) instead.';
+const RVT_EXPERIMENTAL_WARN = 'rvt / setRvt() (Runtime Virtual Texturing) is experimental: its screen-space overlay repaints upward-facing surfaces without a per-object mask and wipes out normal sun shadows and lamp lighting. Use standard PBR or defineMaterial() ground materials instead.';
+const GI_VOLUME_EXPERIMENTAL_WARN = 'scene.addGiVolume() / setGI({ volumes }) is an experimental preview: room-bounded GI volumes are not wired into live scene shading and activate no bounced light. Use gi: "ddgi" (or viewer.setGI("ddgi")) for live bounced light instead.';
+const LOCAL_SHADOW_ATLAS_WARN = 'localShadowAtlas is experimental and not yet wired into live lamp shadows: the renderer still uses the fixed 12-slice local shadow map array. Use default shadows: true (up to 12 spotlight shadows or 2 point-light shadows) instead.';
+const SSR_VNDF_NOOP_WARN = 'ssrVndf currently has no effect: screen-space reflections still use the standard SSR pass (ssr: true).';
+
 export function applyInitOptions(r) {
   if (r.disposed) return;
   const o = r.opts;
   for (const [opt, fn] of [
     ['taau', 'setTAAU'], ['xegtao', 'setXeGTAO'], ['froxelFog', 'setFroxelFog'],
     ['decals', 'setDecals'], ['areaLights', 'setAreaLights'], ['dof', 'setDoF'], ['reflectionProbes', 'setReflectionProbes'],
-    ['preSkin', 'setPreSkin'], ['oceanIfft', 'setOceanIfft'], ['rvt', 'setRvt'],
+    ['preSkin', 'setPreSkin'], ['oceanIfft', 'setOceanIfft'],
   ]) if (o[opt]) r[fn](o[opt]);
+  if (o.rvt && o.rvt !== 'off') { warnOnce(RVT_EXPERIMENTAL_WARN); r.setRvt(o.rvt); }
   if (o.gi && o.gi !== 'off') r.setGI(o.gi);
-  if (o.shadows === 'vsm' || (o.shadows && typeof o.shadows === 'object')) r.setVsm(o.shadows === 'vsm' ? true : o.shadows);
+  if (o.shadows === 'vsm' || (o.shadows && typeof o.shadows === 'object')) { warnOnce(VSM_EXPERIMENTAL_WARN); r.setVsm(o.shadows === 'vsm' ? true : o.shadows); }
+  if (o.localShadowAtlas && o.localShadowAtlas !== 'off') warnOnce(LOCAL_SHADOW_ATLAS_WARN);
+  if (o.ssrVndf && o.ssrVndf !== 'off') warnOnce(SSR_VNDF_NOOP_WARN);
   if (o.atmosphere === 'planet' || (typeof o.atmosphere === 'object' && o.atmosphere)) r.setPlanetAtmosphere(o.atmosphere);
   const st = typeof o.style === 'string' ? o.style : o.style?.mode;
   if (st && st !== 'pbr') r.setStyle(o.style);
@@ -1800,7 +1809,8 @@ export async function runDeferredExt(r, name, arg, warnOnceFn) {
     return r._ext ? r._ext.configure(name, arg) : null;
   }
   if (!(arg && typeof arg === 'object' && !Array.isArray(arg) && (arg.preview || arg.instantiatePreview))) {
-    warnOnceFn(`${EXT_LABELS[name] ?? name} is a preview/standalone module scheduled for live forward/post shader wiring in v1.2+ (no live render pass or GPU allocation is activated in v1.1).`);
+    if (name === 'gi') warnOnceFn(GI_VOLUME_EXPERIMENTAL_WARN);
+    else warnOnceFn(`${EXT_LABELS[name] ?? name} is an experimental preview module not yet wired into live scene shading.`);
     return null;
   }
   return runExtOp(r, name, arg);

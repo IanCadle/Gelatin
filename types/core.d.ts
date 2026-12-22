@@ -1011,6 +1011,7 @@ export interface GelatinScene {
   addLight(light: LightDesc): number;
   /** Register a skin / `Skeleton` in `scene.skins`, assigning its index when unset, and return the assigned `skinIndex`. */
   addSkin(skin: RenderSkinInput): number;
+  /** Experimental preview: stores a room-bounded GI volume in `scene.giVolumes` (not wired into live scene shading; warns once, use `gi: 'ddgi'` for live bounced light). */
   addGiVolume(desc: GiVolumeDesc): GiVolume;
   setStyle(value: SceneStyleInput): SceneStyle;
   addDecal(desc: DecalDesc): DecalEntry;
