@@ -6,6 +6,8 @@ const TRANS_BGL = `${COMMON_WGSL}${G0_FM}@group(0)@binding(2)var opqTex:texture_
 // Indoor-probed environment reflection: samples bound local parallax probe / HDRI / baked sky cubemap before analytic fallback.
 fn trEnv(d:vec3f,lod:f32)->vec3f{if(u_frame.hdriParams.w>0.25){return textureSampleLevel(hdriEnvTex,hdriSampler,hdriUv(d,u_frame.hdriParams.y),clamp(lod,0.0,u_frame.hdriParams.z)).rgb*u_frame.hdriParams.x;}return evalSkyRadiance(d,u_frame,false);}
 fn trEnvZenith(lod:f32)->vec3f{if(u_frame.hdriParams.w>0.25){return textureSampleLevel(hdriEnvTex,hdriSampler,vec2f(0.5,0.02),clamp(lod,0.0,u_frame.hdriParams.z)).rgb*u_frame.hdriParams.x;}return evalSkyRadiance(vec3f(0.0,1.0,0.0),u_frame,false);}
+// Scale normalized viewport UV into the active rendered sub-rect of opqTex (DRS / target-sized RTT captures), clamped to the last rendered texel center.
+fn trOpqUv(u:vec2f)->vec2f{let t=u_frame.timeInfo.zw;let d=select(vec2f(1.0),min(t,vec2f(1.0)),t>vec2f(1e-4));return clamp(u*d,vec2f(0.0),max(d-0.5*d*u_frame.viewport.zw,vec2f(0.0)));}
 // Calm still-water planar reflection sampling screen-space mirror with floor-depth masking to avoid bleeding below water floor.
 fn calmPlanarRefl(uv:vec2f,N:vec3f,sd0:f32,np:f32,fp:f32,mx:vec2i)->vec4f{
   let calm=1.0-smoothstep(0.4,2.2,u_frame.waterWind.y);if(calm<=0.01){return vec4f(0.0);}
@@ -15,7 +17,7 @@ fn calmPlanarRefl(uv:vec2f,N:vec3f,sd0:f32,np:f32,fp:f32,mx:vec2i)->vec4f{
   let rz=select(fp,rzLin(rd,np,fp),rd>1e-6);
   let floorMask=smoothstep(sd0*0.85,sd0*1.05,rz);
   let edge=smoothstep(0.0,0.1,min(min(ruv.x,1.0-ruv.x),min(ruv.y,1.0-ruv.y)));
-  return vec4f(textureSampleLevel(opqTex,linS,ruv,0.0).rgb,calm*edge*floorMask*0.75);
+  return vec4f(textureSampleLevel(opqTex,linS,trOpqUv(ruv),0.0).rgb,calm*edge*floorMask*0.75);
 }
 // Shared 32-slice tight Z-bounds cluster lookup matching CLUSTER_LIGHTS_WGSL & shadePbrSurface.
 fn trCluster(cuv:vec2f,lz:f32,zn:f32,zf:f32)->vec2u{
@@ -192,7 +194,7 @@ if(u_water.flags.x!=0u){
       let uSurfZ=rzLin(i.clip.z,np,fp);
       let uObjZ=select(fp,rzLin(rawDU,np,fp),rawDU>1e-6);
       let aboveSky=select(evalSkyRadiance(vec3f(Tdir.x,max(Tdir.y,0.01),Tdir.z),u_frame,true),trEnv(vec3f(Tdir.x,max(Tdir.y,0.01),Tdir.z),clamp(alpha*u_frame.hdriParams.z*1.1,0.0,u_frame.hdriParams.z)),u_frame.hdriParams.w>1.5);
-      let above=select(aboveSky,textureSampleLevel(opqTex,linS,wuv,0.0).rgb,rawDU>1e-6&&uObjZ>uSurfZ+0.25);
+      let above=select(aboveSky,textureSampleLevel(opqTex,linS,trOpqUv(wuv),0.0).rgb,rawDU>1e-6&&uObjZ>uSurfZ+0.25);
       let aT=max(alpha*1.25,0.028);let mu=max(dot(Tdir,sn),0.0);let dT=mu*mu*(aT*aT-1.0)+1.0;
       let sunLobe=(aT*aT/(PI*max(dT*dT,1e-6)))*0.36*max(u_frame.sunDirPower.w*0.35,0.4)*sv;
       let skyWin=above*1.32+u_frame.sunColorAmb.rgb*sunLobe;
@@ -221,7 +223,7 @@ if(u_water.flags.x!=0u){
     let finalUv=select(uv,ruv,ok);let finalRawD=select(bd0,rdz,ok);
     optDepth=select(rawThick,max(rbd-sd0,0.0)/viewCos,ok);
     trans=exp(-u_water.absorption.rgb*min(optDepth,65.0));
-    sb=textureSampleLevel(opqTex,linS,finalUv,0.0).rgb;
+    sb=textureSampleLevel(opqTex,linS,trOpqUv(finalUv),0.0).rgb;
     // Refracted Dual-Layer 3D RGB Seabed Caustics (coats terrain + VisBuffer CLOD boulders!)
     if(optDepth>0.015&&optDepth<32.0&&u_water.foamParams.w>0.001){
       let ndcB=vec2f(finalUv.x*2.0-1.0,1.0-finalUv.y*2.0);
@@ -343,7 +345,7 @@ if(u_frame.modeParams.y!=0u){return evalAov(u_frame.modeParams.y,vec3f(0.03,0.24
 let sd0=rzLin(i.clip.z,np,fp);let bd0=textureLoad(opqDep,clamp(vec2i(i.clip.xy),vec2i(0),mx),0);let bD=select(fp,rzLin(bd0,np,fp),bd0>1e-6);let rw=max(bD-sd0,0.0);
 let ru=clamp(uv+N.xz*(clamp(rw*0.22,0.0,0.038)*(1.0-smoothstep(80.0,260.0,cd)*0.6)),vec2f(0.002),vec2f(0.998));
 let rdz=textureLoad(opqDep,clamp(vec2i(ru*u_frame.viewport.xy),vec2i(0),mx),0);let rbd=select(fp,rzLin(rdz,np,fp),rdz>1e-6);let ok=rbd>=sd0-0.05;
-let wdpt=select(rw,max(rbd-sd0,0.0),ok);var sb=textureSampleLevel(opqTex,linS,select(uv,ru,ok),0.0).rgb;
+let wdpt=select(rw,max(rbd-sd0,0.0),ok);var sb=textureSampleLevel(opqTex,linS,trOpqUv(select(uv,ru,ok)),0.0).rgb;
 let sv=wSh(i.wp);
 let cp=i.wp.xz+N.xz*0.4;let c1=abs(vn2(cp*1.35+vec2f(t*0.35,-t*0.25))*2.0-1.0);let c2=abs(vn2(cp*1.72+vec2f(-t*0.28,t*0.41)+vec2f(11.4,3.7))*2.0-1.0);
 sb+=u_frame.sunColorAmb.rgb*(clamp(pow(1.0-min(c1,c2),4.0)*1.65,0.0,2.0)*exp(-wdpt*0.34)*smoothstep(0.02,0.28,wdpt)*max(sn.y,0.1)*sv*0.147*u_frame.sunDirPower.w);
@@ -409,8 +411,8 @@ var bg:vec3f;
 if(okG&&dp>0.001){
   let ruR=clamp(uv-boRaw*(1.0-dp*1.4),vec2f(0.002),vec2f(0.998));let ruB=clamp(uv-boRaw*(1.0+dp*1.4),vec2f(0.002),vec2f(0.998));
   let okR=gDepOk(ruR,sd0,np,fp,mx);let okB=gDepOk(ruB,sd0,np,fp,mx);
-  bg=vec3f(textureSampleLevel(opqTex,linS,select(uv,ruR,okR),0.0).r,textureSampleLevel(opqTex,linS,ruG,0.0).g,textureSampleLevel(opqTex,linS,select(uv,ruB,okB),0.0).b);
-}else{bg=textureSampleLevel(opqTex,linS,select(uv,ruG,okG),0.0).rgb;}
+  bg=vec3f(textureSampleLevel(opqTex,linS,trOpqUv(select(uv,ruR,okR)),0.0).r,textureSampleLevel(opqTex,linS,trOpqUv(ruG),0.0).g,textureSampleLevel(opqTex,linS,trOpqUv(select(uv,ruB,okB)),0.0).b);
+}else{bg=textureSampleLevel(opqTex,linS,trOpqUv(select(uv,ruG,okG)),0.0).rgb;}
 let ct=sqrt(max(1.0-(1.0-nv*nv)/(ir*ir),0.02));let tx=bg*exp(-max(m.absorptionSss.rgb,vec3f(0.0))*(th/max(ct,0.15)))*mix(vec3f(1.0),bc,0.55)*((vec3f(1.0)-Fv)*tr);
 let sn=safeNormalize(u_frame.sunDirPower.xyz,vec3f(0.4,0.5,0.7));let opDiff=bc*INV_PI*(max(dot(N,sn),0.0)*u_frame.sunColorAmb.rgb*u_frame.sunDirPower.w+vec3f(max(u_frame.sunColorAmb.w,0.15)*0.8))*((vec3f(1.0)-Fv)*(1.0-tr));
 return vec4f(max(applyAerialFog(tx+opDiff+gEnv(N,V,rg,ir,Fv,i.wp,i.clip)+m.emissiveStrength.rgb*m.emissiveStrength.w,i.wp,u_frame),vec3f(0.0)),0.0);}`;

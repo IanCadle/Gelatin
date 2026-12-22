@@ -629,7 +629,7 @@ export function runStageComputes(r, enc, stage, baseCtx) {
 }
 
 /** Execute all active `'postProcess'` custom render passes over the 1x HDR color target (`rt.hv`). */
-export function runPostRenderPasses(r, enc, baseCtx) {
+export function runPostRenderPasses(r, enc, baseCtx, applyViewport = null) {
   const custom = r._working('render');
   if (!custom.length) return 0;
   const rt = r._rt, bg = r._bg, pipes = r._pipes;
@@ -663,6 +663,7 @@ export function runPostRenderPasses(r, enc, baseCtx) {
       }
     }
     const p = enc.beginRenderPass({ ...(tsW ?? {}), colorAttachments: [{ view: rt.hv, loadOp: 'load', storeOp: 'store' }], ...(dsAtt ? { depthStencilAttachment: dsAtt } : null) });
+    applyViewport?.(p);
     const pipe = c.desc?.traits ? pipes.trimmed(`pass ${c.serial}`, c.pipeline, () => c.described) : c.pipeline;
     p.setPipeline(pipe);
     if (c.stencilRef != null && r._stencilActive) p.setStencilReference?.(c.stencilRef);
@@ -750,6 +751,14 @@ function getRttMipState(r, format) {
   return { pipe, bgl: r._rttMip.bgl, sampler: r._rttMip.sampler };
 }
 
+/** Target-sized HDR draw rect clamped inside the renderer's canvas targets (`seen` reserved for Stage 2.1 sub-rect). */
+export function partOf(r, [w, h], seen = null) {
+  const W = clamp(Math.floor(w) || 1, 1, Math.max(1, r.width | 0));
+  const H = clamp(Math.floor(h) || 1, 1, Math.max(1, r.height | 0));
+  void seen;
+  return { w: W, h: H, x: 0, y: 0, sw: W, sh: H, out: null };
+}
+
 // Two mirrors at different scales can alternate every frame. Keep their
 // cleared depth attachments hot, with at most 32 MiB held in the spare slot.
 function rttDepthView(r, width, height) {
@@ -776,24 +785,47 @@ function rttDepthView(r, width, height) {
 export function drawToRtt(r, enc, to, lists, opts, clearValue, opaqueHdr = false) {
   const depthView = rttDepthView(r, to.width, to.height);
   let calls = 0;
+  const mask = (opts?.layerMask ?? r._activeLayerMask ?? 1) >>> 0;
   const solid = enc.beginRenderPass({
     label: opaqueHdr ? 'rtt-opaque-hdr' : 'rtt-direct',
     colorAttachments: [{ view: to.createView({ baseMipLevel: 0, mipLevelCount: 1 }), clearValue, loadOp: opts.clear === false ? 'load' : 'clear', storeOp: 'store' }],
     depthStencilAttachment: { view: depthView, depthClearValue: 0, depthLoadOp: 'clear', depthStoreOp: 'discard' },
   });
+  solid.setViewport?.(0, 0, to.width, to.height, 0, 1);
+  solid.setScissorRect?.(0, 0, to.width, to.height);
   solid.setBindGroup(0, r._bg.mainScene);
   if (opaqueHdr) {
     // The target matches the ordinary 1x HDR pipelines. Keep their full
     // materials and field bindings, and use an isolated depth attachment.
-    calls += r._draw(solid, lists.main);
-    const mask = r._activeLayerMask, getG3 = (l) => r._getGroup3ForLayout(l);
+    calls += r._draw(solid, lists.main, false, null, false, { layerMask: mask });
+    const getG3 = (l) => r._getGroup3ForLayout(l);
     solid.setBindGroup(0, r._bg.mainScene);
     calls += r._drawScatter(solid, (sc) => ((sc.layerMask ?? 1) & mask) ? sc.pipe : null, (sc, p) => {
       if (!bindPipelineGroups23(solid, r._pipes, p, sc.uniformGroup, r._bg.empty, getG3)) return false;
       solid.setBindGroup(1, sc.drawGroup);
       solid.drawIndexedIndirect(sc.draw, 0);
     });
-  } else calls += r._draw(solid, lists.main, false, to.format);
+  } else {
+    calls += r._draw(solid, lists.main, false, to.format, false, { layerMask: mask });
+    if (r._world.scatter.length) {
+      const getG3 = (l) => r._getGroup3ForLayout(l), ex = r._asideExclude;
+      solid.setBindGroup(0, r._bg.mainScene);
+      let scCalls = 0, curIdxFmt = null;
+      for (const sc of r._world.scatter) {
+        if (sc.hidden || (ex && ex.has(sc.id)) || (sc.layerMask != null && ((sc.layerMask & mask) === 0))) continue;
+        const p = sc.pipe && r._pipes.rtt(sc.pipe, to.format);
+        if (!p || !bindPipelineGroups23(solid, r._pipes, p, sc.uniformGroup, r._bg.empty, getG3)) continue;
+        if (!scCalls) { solid.setVertexBuffer(0, r._world.vertexBuffer); solid.setVertexBuffer(1, r._world.extraBuffer); }
+        const idxFmt = sc.mesh.indexFormat ?? 'uint32';
+        if (idxFmt !== curIdxFmt) { curIdxFmt = idxFmt; solid.setIndexBuffer(idxFmt === 'uint16' ? r._world.indexBuffer16 : r._world.indexBuffer, idxFmt); }
+        solid.setPipeline(p);
+        solid.setBindGroup(1, sc.drawGroup);
+        solid.drawIndexedIndirect(sc.draw, 0);
+        scCalls++;
+      }
+      calls += scCalls;
+    }
+  }
   const skyP = opaqueHdr ? r._pipes.use('sky') : r._pipes.rtt('sky', to.format);
   if (skyP) { solid.setPipeline(skyP); solid.setBindGroup(0, r._bg.sky); solid.draw(3); calls++; }
   solid.end();
@@ -911,9 +943,10 @@ export function runRtt(r, camera, time, opts = {}, homeOf) {
       }
       d.queue.submit([enc.finish()]);
     }
+    r._part = null;
     if (main) { r._camera = main; r._writeFrame(main, savedTime, null); }
   } finally {
-    r._aside = false;
+    r._aside = false; r._part = null;
     r._asideExclude = savedExclude;
     if (Array.isArray(clipPlanes) && clipPlanes.length) runSetClipPlanes(r, savedClips ?? []);
     if (excludedRecs.length) {
@@ -3795,7 +3828,12 @@ export function runSetSceneOp(r, input, { asScene, normalizeEnvironment, loadHdr
   return Promise.all(bootWaits).then(() => undefined);
 }
 
-export function writeFrameOp(r, cam, time, viewport) {
+export function writeFrameOp(r, cam, time, viewport, rttTarget) {
+  if (rttTarget !== undefined) {
+    r._part = r._aside && rttTarget
+      ? (r._part ?? partOf(r, viewport ? [viewport[2], viewport[3]] : [rttTarget.width, rttTarget.height]))
+      : null;
+  }
   const s = r._settings, e = s.environment, eye = cam.pos ?? cam.position ?? cam.eye ?? [0, 3, 10], target = cam.target ?? cam.lookAt ?? [0, 0, 0], rawUp = cam.up ?? [0, 1, 0];
   const roll = Number.isFinite(cam.roll) ? cam.roll : 0;
   const camUp = roll && !cam.view ? applyCameraRoll(eye, target, rawUp, roll) : rawUp;
@@ -3849,9 +3887,9 @@ export function writeFrameOp(r, cam, time, viewport) {
   r._prevViewProj64 ??= new Float64Array(16);
   r._prevViewProj64.set(r._vp64);
   vp.set(steady);
-  const drsActive = !viewport && !r._aside && r._drsScale < 0.999;
-  const drsW = drsActive ? (r.width >= 2 ? Math.max(2, Math.round(r.width * r._drsScale) & ~1) : 1) : r.width;
-  const drsH = drsActive ? (r.height >= 2 ? Math.max(2, Math.round(r.height * r._drsScale) & ~1) : 1) : r.height;
+  const part = r._part, drsActive = Boolean(part) || (!viewport && !r._aside && r._drsScale < 0.999);
+  const drsW = part ? part.w : drsActive ? (r.width >= 2 ? Math.max(2, Math.round(r.width * r._drsScale) & ~1) : 1) : r.width;
+  const drsH = part ? part.h : drsActive ? (r.height >= 2 ? Math.max(2, Math.round(r.height * r._drsScale) & ~1) : 1) : r.height;
   let jx = 0, jy = 0;
   const tu = !viewport ? r._ext?.state?.taau : null;
   if (tu) { const j = tu.getJitter(r._frame, drsW, drsH); r._taauJitter = j; jx = j.ndcX; jy = j.ndcY; }
@@ -3887,7 +3925,7 @@ export function writeFrameOp(r, cam, time, viewport) {
   const skyBaked = !hdri && e.preset !== 'studio' && e.cloudCoverage > 0.01 && Boolean(r._skyBaker);
   f.set(vp, 0); f.set(r._invViewProj, 16); f.set(sun0, 32);
   const sx = tan * aspect, rx = right[0] * sx, ry = right[1] * sx, rz = right[2] * sx, ux = up[0] * tan, uy = up[1] * tan, uz = up[2] * tan;
-  const vpW = r._aside && viewport ? viewport[2] : drsW, vpH = r._aside && viewport ? viewport[3] : drsH;
+  const vpW = part ? part.w : (r._aside && viewport ? viewport[2] : drsW), vpH = part ? part.h : (r._aside && viewport ? viewport[3] : drsH);
   const bgCol = e.backgroundColor, isStudio = e.preset === 'studio', szC = isStudio && bgCol ? bgCol : e.skyZenith;
   f.set([
     eyeRel[0], eyeRel[1], eyeRel[2], time, rx, ry, rz, near, ux, uy, uz, far,

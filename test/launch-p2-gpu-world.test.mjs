@@ -236,7 +236,7 @@ test('P2-40: MaterialTextures latches unsupported KTX2 vkFormat failure and deco
 // #41: SSR bilateral blur scales UVs & tap offsets by DRS scale dSc
 // ============================================================================
 test('P2-41: SSR_BLUR_WGSL samples sT inside DRS sub-rect (su * dSc) with uB.xy / dSc offsets', () => {
-  assert.ok(SSR_BLUR_WGSL.includes('let dSc=max(u_frame.timeInfo.zw,vec2f(0.5));'), 'reads DRS scale dSc');
+  assert.ok(SSR_BLUR_WGSL.includes('let dSc=select(vec2f(1.0),min(u_frame.timeInfo.zw,vec2f(1.0)),u_frame.timeInfo.zw>vec2f(1e-4));'), 'reads DRS/capture scale dSc');
   assert.ok(SSR_BLUR_WGSL.includes('let oS=uB.xy/dSc;'), 'scales tap step by 1/dSc');
   assert.ok(SSR_BLUR_WGSL.includes('textureSampleLevel(sT,sL,i.uv*dSc,0.0)'), 'center tap scaled by dSc');
   assert.ok(SSR_BLUR_WGSL.includes('clamp(i.uv-oS*1.35,vec2f(0.001),vec2f(0.999))*dSc'), 'left tap scaled by dSc');
