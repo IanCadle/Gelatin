@@ -9,10 +9,15 @@
 //   6. Forward+ 128 dynamic point & spot lights (`CLUSTER_LIGHTS_WGSL`) illuminating dark gallery floor & pillars
 //   7. External PBR texture binding inside GLB 2.0 (embedded PNG baseColorTexture + emissiveTexture) on WebGPU & WebGL 2
 //   8. Nanite GPU meshlet Cluster-LOD (`@gelatin/engine/meshlet`, 120K+ tris, Beauty + Cluster viz + clusters culled inside the chosen detail level)
-//   9. HDRI light, 10. SSR + TAA, 11. compressed GLB, 12. meshlet shadows and Hi-Z
+//   9. HDRI light, 10. SSR + TAA, 11. compressed GLB, 12. meshlet shadows and Hi-Z, 13. VRAM ledger & compaction
+//  14. Water + patterned lamp, 15. Clip planes + depth prepass, 16. Stencil + live effect retention,
+//  17. Skin / SSSS + live effect retention, 18. Half-size planar mirror + clustered lamps,
+//  19. Runtime AA switches (setMsaaCount / setTAA), 20. 600 small objects triggering auto GPU culling
 //
 //   --only 1A,2,7B   run some tests     --cpu   software rendering, a quarter of the picture size, without the three heavy meshlet tests
+//   Expected failures live in scripts/verify-gpu-known.json: listed tests may fail, and the run fails if a listed test passes.
 
+import fs from 'node:fs';
 import path from 'node:path';
 import { ROOT, flag, openChrome, option, serve } from './chrome.mjs';
 
@@ -762,6 +767,320 @@ window.__verify = {
     const afterLedger = activeViewer.getTelemetry().vramLedger;
     return { bootLedger, peakLedger, afterLedger, explicit };
   },
+
+  // Test 14: Water with a patterned (cookie) lamp (Stage 1 item 1.1)
+  async testWaterWithPatternedLamp() {
+    disposeActive();
+    const size = 32, rgba = new Uint8Array(size * size * 4);
+    for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
+      const o = (y * size + x) * 4, left = x < (size >> 1);
+      rgba[o] = left ? 255 : 20; rgba[o + 1] = left ? 20 : 255; rgba[o + 2] = left ? 20 : 40; rgba[o + 3] = 255;
+    }
+    const sc = createScene({
+      preset: 'studio', sunIntensity: 0.15, ambientIntensity: 0.12, bloomStrength: 0.0,
+      exposure: 1.1, shadowStrength: 0.0,
+      softboxes: [{ dir: [0, 1, 0], color: [0, 0, 0], intensity: 0, width: 0.1 }, { dir: [0, 1, 0], color: [0, 0, 0], intensity: 0, width: 0.1 }, { dir: [0, 1, 0], color: [0, 0, 0], intensity: 0, width: 0.1 }],
+    });
+    const mWater = sc.addMaterial({ id: 'verify_water', layer: 'water', color: [0.06, 0.32, 0.72], roughness: 0.12 });
+    const mBed = sc.addMaterial({ id: 'verify_pool_bed', color: [0.1, 0.35, 0.85], roughness: 0.8, emissive: [0.04, 0.18, 0.65], emissiveIntensity: 0.55 });
+    const mWall = sc.addMaterial({ id: 'verify_cookie_wall', color: [0.92, 0.92, 0.92], roughness: 0.75 });
+    sc.add('water_plane', geom.plane(12, 8, 8, 8), mWater, { pos: [0, 0, 0], castShadow: false });
+    sc.add('pool_bed', geom.plane(12, 8, 2, 2), mBed, { pos: [0, -0.7, 0], castShadow: false });
+    sc.add('cookie_wall', geom.bevelBox(10, 4.4, 0.3, 0.02, 1), mWall, { pos: [0, 2.0, -2.5], castShadow: false });
+    sc.addLight({
+      type: 'spot', pos: [0, 2.0, 2.2], dir: [0, -0.05, -1], outerCone: 0.85, innerCone: 0.65,
+      color: [1, 1, 1], intensity: 95, range: 12,
+      cookie: { width: size, height: size, rgba }, cookieIntensity: 1.0,
+    });
+    activeViewer = await mountViewer(vp, sc, {
+      preferredBackend: 'webgpu', strictBackend: true, quality: 'cinema',
+      ssao: false, ssgi: false, shadows: false, continuous: true, autoFrame: false,
+    });
+    activeViewer.setCamera({ eye: [0, 2.0, 5.2], target: [0, 0.7, -1.5], fovDeg: 48 }, { immediate: true });
+    await activeViewer.whenReady();
+    for (let i = 0; i < 8; i++) await raf();
+    return { backend: activeViewer.backend };
+  },
+
+  // Test 15: Clip planes + layer-masked hidden blocker under >8 lamps depth prepass (Stage 1 item 1.6)
+  async testClipPlanesDepthPrepass() {
+    disposeActive();
+    const sc = createScene({
+      preset: 'studio', sunIntensity: 0.4, ambientIntensity: 0.3, bloomStrength: 0.0,
+      exposure: 1.05, shadowStrength: 0.0,
+    });
+    for (let i = 0; i < 10; i++) {
+      sc.addLight({ type: 'point', pos: [(i - 4.5) * 0.8, 2.2, 3.0], color: [1, 1, 1], intensity: 1.5, range: 6.0 });
+    }
+    const mClipBlue = sc.addMaterial({
+      id: 'clipped_front_blue', color: [0.1, 0.28, 1.0], roughness: 0.45,
+      emissive: [0.06, 0.18, 0.8], emissiveIntensity: 0.65,
+      clipPlanes: [[0, -1, 0, 0]],
+    });
+    const mRedBack = sc.addMaterial({
+      id: 'behind_clip_red', color: [1.0, 0.08, 0.08], roughness: 0.4,
+      emissive: [0.95, 0.05, 0.05], emissiveIntensity: 0.85,
+    });
+    const mHidden = sc.addMaterial({ id: 'hidden_layer2_blocker', color: [0.4, 0.4, 0.4], roughness: 0.5 });
+    const mGreenBack = sc.addMaterial({
+      id: 'behind_hidden_green', color: [0.08, 1.0, 0.16], roughness: 0.4,
+      emissive: [0.05, 0.9, 0.12], emissiveIntensity: 0.85,
+    });
+    sc.add('clipped_wall', geom.bevelBox(2.2, 2.4, 0.25, 0.02, 1), mClipBlue, { pos: [-1.35, 0, 0.8], castShadow: false });
+    sc.add('red_behind_clip', geom.bevelBox(2.0, 1.2, 0.25, 0.02, 1), mRedBack, { pos: [-1.35, 0.65, -0.6], castShadow: false });
+    sc.add('hidden_blocker', geom.bevelBox(2.2, 2.4, 0.25, 0.02, 1), mHidden, { pos: [1.35, 0, 0.8], layerMask: 2, castShadow: false });
+    sc.add('green_behind_hidden', geom.bevelBox(2.0, 2.2, 0.25, 0.02, 1), mGreenBack, { pos: [1.35, 0, -0.6], castShadow: false });
+    activeViewer = await mountViewer(vp, sc, {
+      preferredBackend: 'webgpu', strictBackend: true, quality: 'cinema',
+      msaa: 4, ssao: true, ssgi: false, shadows: false, continuous: true, autoFrame: false,
+    });
+    activeViewer.setCamera({ eye: [0, 0.1, 4.8], target: [0, 0, 0], fovDeg: 46 }, { immediate: true });
+    await activeViewer.whenReady();
+    for (let i = 0; i < 8; i++) await raf();
+    return { backend: activeViewer.backend, lightCount: sc.lights.length };
+  },
+
+  // Test 16: Stencil portal + live effect retention across first stencil material (Stage 1 item 1.2)
+  async testStencilAndLiveEffect() {
+    disposeActive();
+    const sc = createScene({
+      preset: 'studio', sunElevation: 55, sunAzimuth: 20, sunIntensity: 2.2, ambientIntensity: 0.4,
+      exposure: 1.05, bloomStrength: 0.0, shadowStrength: 0.0,
+    });
+    const mFloor = sc.addMaterial({ id: 'stencil_floor', color: [0.35, 0.35, 0.38], roughness: 0.7 });
+    sc.add('floor', geom.bevelBox(10, 0.2, 8, 0.01, 1), mFloor, { pos: [0, -0.1, 0], castShadow: false });
+    sc.addDecal({ id: 'stencil_keep_decal', pos: [-1.8, 0.0, 0.0], halfExtents: [1.3, 0.5, 1.3], color: [1.0, 0.04, 0.04], opacity: 0.95 });
+    activeViewer = await mountViewer(vp, sc, {
+      preferredBackend: 'webgpu', strictBackend: true, quality: 'high',
+      msaa: 4, ssao: false, ssgi: false, shadows: false, continuous: true, autoFrame: false,
+    });
+    activeViewer.setCamera({ eye: [0, 4.2, 5.2], target: [0, 0.0, 0], fovDeg: 46 }, { immediate: true });
+    await activeViewer.whenReady();
+    for (let i = 0; i < 6; i++) await raf();
+    window.__addStencilPortal = async () => {
+      activeViewer.add({
+        id: 'stencil_mask',
+        mesh: geom.bevelBox(1.1, 1.1, 0.1, 0.01, 1),
+        material: {
+          id: 'stencil_mask_mat', color: [1, 1, 1], colorWrite: false, depthWrite: false,
+          stencil: { compare: 'always', passOp: 'replace', writeMask: 1, reference: 1 },
+        },
+        pos: [1.7, 0.9, 0.4], renderOrder: 1, castShadow: false,
+      });
+      activeViewer.add({
+        id: 'stencil_fill',
+        mesh: geom.bevelBox(3.0, 3.0, 0.1, 0.01, 1),
+        material: {
+          id: 'stencil_fill_mat', color: [0.06, 1.0, 0.16], emissive: [0.04, 0.9, 0.12], emissiveIntensity: 0.85,
+          stencil: { compare: 'equal', readMask: 1, writeMask: 0, reference: 1 },
+        },
+        pos: [1.7, 0.9, -0.2], renderOrder: 2, castShadow: false,
+      });
+      await activeViewer.whenReady();
+      for (let i = 0; i < 8; i++) await raf();
+      return { stencilActive: Boolean(activeViewer.renderer.stencilActive) };
+    };
+    activeCleanup = () => { window.__addStencilPortal = null; };
+    return { backend: activeViewer.backend };
+  },
+
+  // Test 17: Skin / SSSS + live effect retention across first skin material (Stage 1 item 1.2)
+  async testSkinSsssAndLiveEffect() {
+    disposeActive();
+    const sc = createScene({
+      preset: 'studio', sunElevation: 45, sunAzimuth: 30, sunIntensity: 2.6, ambientIntensity: 0.45,
+      exposure: 1.05, bloomStrength: 0.0, shadowStrength: 0.0,
+    });
+    const mFloor = sc.addMaterial({ id: 'skin_floor', color: [0.28, 0.28, 0.32], roughness: 0.7 });
+    sc.add('floor', geom.bevelBox(10, 0.2, 8, 0.01, 1), mFloor, { pos: [0, -0.1, 0], castShadow: false });
+    sc.addDecal({ id: 'skin_keep_decal', pos: [-1.8, 0.0, 0.0], halfExtents: [1.3, 0.5, 1.3], color: [0.06, 0.22, 1.0], opacity: 0.95 });
+    activeViewer = await mountViewer(vp, sc, {
+      preferredBackend: 'webgpu', strictBackend: true, quality: 'cinema',
+      msaa: 4, ssao: true, ssgi: false, shadows: false, continuous: true, autoFrame: false,
+    });
+    activeViewer.setCamera({ eye: [0, 3.6, 5.2], target: [0, 0.4, 0], fovDeg: 45 }, { immediate: true });
+    await activeViewer.whenReady();
+    for (let i = 0; i < 6; i++) await raf();
+    window.__addSkinSubject = async () => {
+      activeViewer.add({
+        id: 'skin_head',
+        mesh: geom.sphere(1.05, 48, 32),
+        material: {
+          id: 'skin_ssss_mat', color: [0.95, 0.32, 0.24], roughness: 0.42,
+          sss: 0.85, ssss: true, ssssRadius: 0.03, ssssStrength: 0.95,
+        },
+        pos: [1.5, 1.05, 0.0], castShadow: false,
+      });
+      activeViewer.add({
+        id: 'skin_visor',
+        mesh: geom.bevelBox(1.5, 0.22, 0.16, 0.02, 1),
+        material: { id: 'skin_visor_mat', color: [0.05, 0.05, 0.06], roughness: 0.3 },
+        pos: [1.5, 1.1, 1.1], castShadow: false,
+      });
+      await activeViewer.whenReady();
+      for (let i = 0; i < 8; i++) await raf();
+      return { stencilActive: Boolean(activeViewer.renderer.stencilActive) };
+    };
+    activeCleanup = () => { window.__addSkinSubject = null; };
+    return { backend: activeViewer.backend };
+  },
+
+  // Test 18: Half-size planar mirror with >8 lamps and refractive glass (Stage 1 item 1.7)
+  async testPlanarMirrorHalfSize() {
+    disposeActive();
+    const sc = createScene({
+      preset: 'night', sunIntensity: 0.0, ambientIntensity: 0.05,
+      skyZenith: [0, 0, 0], skyHorizon: [0, 0, 0], groundColor: [0, 0, 0],
+      fogDensity: 0.0, exposure: 1.15, bloomStrength: 0.0, shadowStrength: 0.0,
+    });
+    sc.add('dark_wall', geom.bevelBox(26, 16, 0.3, 0.02, 1), { id: 'mirror_dark_wall', color: [0.02, 0.02, 0.03], roughness: 0.9 }, { pos: [0, 1.5, 6.4], castShadow: false });
+    // Saturated green panel behind a clear glass pane in the lower-right reflection quadrant:
+    // at resolutionScale 0.5, fs_glass reads opaqueColor using half-size viewport over full-size coordinates and misses it.
+    sc.add('green_behind_glass', geom.bevelBox(3.4, 2.4, 0.3, 0.02, 1), {
+      id: 'mirror_green_target', color: [0.0, 0.0, 0.0], roughness: 0.5,
+      emissive: [0.0, 1.0, 0.0], emissiveIntensity: 0.45,
+    }, { pos: [2.2, 0.4, 5.6], castShadow: false });
+    sc.add('clear_glass_pane', geom.bevelBox(3.6, 2.6, 0.08, 0.01, 1), {
+      id: 'mirror_clear_glass', layer: 'glass', color: [1, 1, 1], roughness: 0.01, metallic: 0.0,
+      transmission: 0.98, ior: 1.01, thickness: 0.02,
+    }, { pos: [2.2, 0.4, 4.6], castShadow: false });
+    sc.add('red_panel', geom.bevelBox(2.4, 2.2, 0.3, 0.02, 1), {
+      id: 'mirror_red_target', color: [0.0, 0.0, 0.0], roughness: 0.5,
+      emissive: [1.0, 0.0, 0.0], emissiveIntensity: 0.45,
+    }, { pos: [-2.4, 2.2, 5.6], castShadow: false });
+    for (let i = 0; i < 10; i++) {
+      sc.addLight({ type: 'point', pos: [(i - 4.5) * 0.9, 2.6, 3.8], color: [1, 1, 1], intensity: 1.5, range: 6.0 });
+    }
+    activeViewer = await mountViewer(vp, sc, {
+      preferredBackend: 'webgpu', strictBackend: true, quality: 'high',
+      msaa: 1, ssao: true, ssgi: false, shadows: false, continuous: true, autoFrame: false,
+    });
+    const mirror = await activeViewer.addPlanarMirror('verify_half_mirror', {
+      pos: [0, 1.5, -1.5], normal: [0, 0, 1], size: [11, 6.5],
+      resolutionScale: 0.5, roughness: 0.0, fresnel: 0.0, reflectivity: 1.0,
+    });
+    activeCleanup = () => { mirror?.dispose?.(); };
+    activeViewer.setCamera({ eye: [0, 1.5, 2.6], target: [0, 1.5, -1.5], fovDeg: 52 }, { immediate: true });
+    await activeViewer.whenReady();
+    for (let i = 0; i < 8; i++) await raf();
+    return { backend: activeViewer.backend, lightCount: sc.lights.length };
+  },
+
+  // Test 19: Runtime anti-aliasing changes (setMsaaCount / setTAA) preserve decals, cookies, and mirrors (Stage 1 item 1.2)
+  async testRuntimeAaChanges() {
+    disposeActive();
+    const size = 16, rgba = new Uint8Array(size * size * 4);
+    for (let i = 0; i < size * size; i++) {
+      const o = i * 4;
+      rgba[o] = 10; rgba[o + 1] = 255; rgba[o + 2] = 25; rgba[o + 3] = 255;
+    }
+    const sc = createScene({
+      preset: 'studio', sunElevation: 55, sunAzimuth: 20, sunIntensity: 1.1, ambientIntensity: 0.22,
+      exposure: 1.08, bloomStrength: 0.0, shadowStrength: 0.0,
+      softboxes: [{ dir: [0, 1, 0], color: [0, 0, 0], intensity: 0, width: 0.1 }, { dir: [0, 1, 0], color: [0, 0, 0], intensity: 0, width: 0.1 }, { dir: [0, 1, 0], color: [0, 0, 0], intensity: 0, width: 0.1 }],
+    });
+    const mFloor = sc.addMaterial({ id: 'aa_floor', color: [0.22, 0.22, 0.25], roughness: 0.7 });
+    const mWall = sc.addMaterial({ id: 'aa_wall', color: [0.42, 0.42, 0.45], roughness: 0.75 });
+    const mBlue = sc.addMaterial({
+      id: 'aa_blue_beacon', color: [0.0, 0.0, 0.0], roughness: 0.4,
+      emissive: [0.0, 0.05, 1.0], emissiveIntensity: 0.55,
+    });
+    sc.add('floor', geom.bevelBox(12, 0.2, 10, 0.01, 1), mFloor, { pos: [0, -0.1, 0], castShadow: false });
+    sc.add('back_wall', geom.bevelBox(12, 5, 0.25, 0.02, 1), mWall, { pos: [0, 2.4, -2.8], castShadow: false });
+    // Placed behind the camera so blue pixels appear on screen ONLY via the planar mirror.
+    sc.add('blue_beacon', geom.bevelBox(4.0, 3.4, 0.6, 0.04, 1), mBlue, { pos: [0, 1.6, 8.8], castShadow: false });
+    sc.addDecal({ id: 'aa_red_decal', pos: [-2.4, 0.0, 0.6], halfExtents: [1.3, 0.5, 1.3], color: [1.0, 0.02, 0.02], opacity: 0.95 });
+    sc.addLight({
+      type: 'spot', pos: [2.4, 2.0, 1.5], dir: [0, -0.05, -1], outerCone: 0.7, innerCone: 0.5,
+      color: [1, 1, 1], intensity: 85, range: 12,
+      cookie: { width: size, height: size, rgba }, cookieIntensity: 1.0,
+    });
+    activeViewer = await mountViewer(vp, sc, {
+      preferredBackend: 'webgpu', strictBackend: true, quality: 'cinema',
+      msaa: 4, taa: false, ssao: false, ssgi: false, shadows: false, continuous: true, autoFrame: false,
+    });
+    const mirror = await activeViewer.addPlanarMirror('aa_mirror', {
+      pos: [0, 1.6, -2.5], normal: [0, 0, 1], size: [2.6, 2.4],
+      resolutionScale: 0.5, roughness: 0.0, fresnel: 0.0, reflectivity: 1.0,
+    });
+    activeViewer.setCamera({ eye: [0, 2.2, 6.2], target: [0, 1.2, -1.0], fovDeg: 48 }, { immediate: true });
+    await activeViewer.whenReady();
+    for (let i = 0; i < 8; i++) await raf();
+    window.__switchAaToTaa = async () => {
+      activeViewer.setMsaaCount(1);
+      await activeViewer.setTAA(true);
+      await activeViewer.whenReady();
+      for (let i = 0; i < 8; i++) await raf();
+      return { msaa: activeViewer.getMsaaCount(), taa: Boolean(activeViewer.getTelemetry().taa) };
+    };
+    window.__switchAaBackToMsaa4 = async () => {
+      activeViewer.setMsaaCount(4);
+      await activeViewer.whenReady();
+      for (let i = 0; i < 8; i++) await raf();
+      return { msaa: activeViewer.getMsaaCount(), taa: Boolean(activeViewer.getTelemetry().taa) };
+    };
+    activeCleanup = () => {
+      window.__switchAaToTaa = null;
+      window.__switchAaBackToMsaa4 = null;
+      mirror?.dispose?.();
+    };
+    return { backend: activeViewer.backend, msaa: activeViewer.getMsaaCount() };
+  },
+
+  // Test 20: 600 small objects triggering automatic GPU culling with clip planes, skin, and stencil (Stage 1 item 1.4)
+  async testAutoCull600Objects(isCpu = false) {
+    disposeActive();
+    const sc = createScene({
+      preset: 'studio', sunElevation: 45, sunAzimuth: 25, sunIntensity: 2.2, ambientIntensity: 0.45,
+      exposure: 1.05, bloomStrength: 0.0, shadowStrength: 0.0,
+    });
+    const mClipBlue = sc.addMaterial({
+      id: 'cull600_blue_clip', color: [0.08, 0.25, 1.0], roughness: 0.45,
+      emissive: [0.05, 0.16, 0.75], emissiveIntensity: 0.55,
+      clipPlanes: [[0, -1, 0, 0]],
+    });
+    const mRedBack = sc.addMaterial({
+      id: 'cull600_red_back', color: [1.0, 0.08, 0.08], roughness: 0.5,
+      emissive: [0.95, 0.05, 0.05], emissiveIntensity: 0.85,
+    });
+    const mSkin = sc.addMaterial({
+      id: 'cull600_skin', color: [0.9, 0.62, 0.5], roughness: 0.42,
+      sss: 0.8, ssss: true, ssssRadius: 0.02, ssssStrength: 0.85,
+    });
+    const mStencilGreen = sc.addMaterial({
+      id: 'cull600_stencil_green', color: [0.08, 1.0, 0.18], roughness: 0.35,
+      emissive: [0.05, 0.88, 0.14], emissiveIntensity: 0.75,
+      stencil: { compare: 'always', passOp: 'replace', writeMask: 2, reference: 2 },
+    });
+    // 20 distinct meshes x 30 instances = 600 small objects in 20 batches (>= 512 instances & >= 16 batches -> auto GPU culling)
+    const meshes = [];
+    for (let k = 0; k < 20; k++) meshes.push(geom.bevelBox(0.28 + k * 0.002, 0.28, 0.28, 0.02, 1));
+    for (let i = 0; i < 600; i++) {
+      const col = i % 30, row = Math.floor(i / 30);
+      const x = (col - 14.5) * 0.32;
+      const y = (row - 9.5) * 0.30;
+      sc.add('small_' + i, meshes[i % 20], mClipBlue, { pos: [x, y, 0.4], castShadow: false });
+    }
+    sc.add('red_backdrop', geom.bevelBox(11, 3.2, 0.2, 0.01, 1), mRedBack, { pos: [0, 1.6, -0.6], castShadow: false });
+    sc.add('skin_accent', geom.sphere(0.45, 24, 16), mSkin, { pos: [-1.8, -1.5, 1.6], castShadow: false });
+    sc.add('stencil_accent', geom.bevelBox(0.9, 0.9, 0.4, 0.03, 1), mStencilGreen, { pos: [1.8, -1.5, 1.6], castShadow: false });
+    activeViewer = await mountViewer(vp, sc, {
+      preferredBackend: 'webgpu', strictBackend: true, quality: 'high',
+      msaa: 1, ssao: false, ssgi: false, shadows: false, continuous: true, autoFrame: false,
+    });
+    activeViewer.setCamera({ eye: [0, 0, 8.2], target: [0, 0, 0], fovDeg: 46 }, { immediate: true });
+    await activeViewer.whenReady();
+    // Wait for lazy InstanceCuller module + async GPU-culled pipeline compilation to settle and execute Pass 1 + Pass 2.
+    for (let i = 0; i < 4; i++) await raf();
+    const baseDraws = activeViewer.getTelemetry().drawCalls;
+    const settleUntil = performance.now() + (isCpu ? 20000 : 8000);
+    while (performance.now() < settleUntil) {
+      await raf();
+      if (baseDraws > 0 && activeViewer.getTelemetry().drawCalls > baseDraws + 10) break;
+    }
+    for (let i = 0; i < 6; i++) await raf();
+    return { backend: activeViewer.backend, objects: sc.objects.length, batches: meshes.length, drawCalls: activeViewer.getTelemetry().drawCalls };
+  },
 };
 window.__verifyReady = true;
 </script></body></html>`;
@@ -888,27 +1207,95 @@ const TESTS = [
     must(afterLedger.buffersMB <= bootLedger.buffersMB + 1.5, `VRAM slab did not shrink after remove+compact: boot=${bootLedger.buffersMB} peak=${peakLedger.buffersMB} after=${afterLedger.buffersMB}`);
     return `boot=${bootLedger.liveMB}MB(buf ${bootLedger.buffersMB}MB)  peakBuf=${peakLedger.buffersMB}MB  afterBuf=${afterLedger.buffersMB}MB`;
   }],
+  ['14', 'Water + patterned lamp', () => colorTest('testWaterWithPatternedLamp', [], 'verify-water-cookie.png', { redPx: 1500, greenPx: 1500, bluePx: 1500 })],
+  ['15', 'Clip planes + depth prepass', () => colorTest('testClipPlanesDepthPrepass', [], 'verify-clip-planes.png', { redPx: 2000, greenPx: 2000, bluePx: 2000 })],
+  ['16', 'Stencil + live effect', async () => {
+    await verify('testStencilAndLiveEffect');
+    const before = await colors(await snap());
+    must(before.redPx >= px(2500), `before stencil: red decal redPx=${before.redPx}, expected at least ${px(2500)}`);
+    const meta = await evaluate('window.__addStencilPortal()');
+    const after = await colors(await snap('verify-stencil.png'));
+    must(meta.stencilActive, 'stencilActive did not become true after adding stencil material');
+    must(after.greenPx >= px(1500) && after.greenPx < px(45000), `stencil portal greenPx=${after.greenPx}, expected in [${px(1500)}, ${px(45000)})`);
+    must(after.redPx >= px(2500) && after.redPx >= before.redPx * 0.6, `red decal lost after first stencil material: before=${before.redPx}, after=${after.redPx}`);
+    return `redBefore=${before.redPx}  redAfter=${after.redPx}  portalGreen=${after.greenPx}`;
+  }],
+  ['17', 'Skin / SSSS + live effect', async () => {
+    await verify('testSkinSsssAndLiveEffect');
+    const before = await colors(await snap());
+    must(before.bluePx >= px(2500), `before skin: blue decal bluePx=${before.bluePx}, expected at least ${px(2500)}`);
+    const meta = await evaluate('window.__addSkinSubject()');
+    const after = await colors(await snap('verify-skin-ssss.png'));
+    must(meta.stencilActive, 'stencilActive did not become true after adding ssss material');
+    must(after.redPx >= px(3000), `skin sphere redPx=${after.redPx}, expected at least ${px(3000)}`);
+    must(after.bluePx >= px(2500) && after.bluePx >= before.bluePx * 0.6, `blue decal lost after first skin material: before=${before.bluePx}, after=${after.bluePx}`);
+    return `blueBefore=${before.bluePx}  blueAfter=${after.bluePx}  skinRed=${after.redPx}`;
+  }],
+  ['18', 'Planar mirror half-size + glass', () => colorTest('testPlanarMirrorHalfSize', [], 'verify-planar-mirror.png', { redPx: 10000, greenPx: 10000 })],
+  ['19', 'Runtime AA switch (MSAA/TAA)', async () => {
+    await verify('testRuntimeAaChanges');
+    const b0 = await colors(await snap());
+    must(b0.redPx >= px(1500) && b0.greenPx >= px(1500) && b0.bluePx >= px(1000), `before AA switch: red=${b0.redPx}, green=${b0.greenPx}, blue=${b0.bluePx}`);
+    const s1 = await evaluate('window.__switchAaToTaa()');
+    const b1 = await colors(await snap('verify-aa-switch.png'));
+    must(s1.msaa === 1 && s1.taa, `expected msaa=1, taa=true after switch, got ${JSON.stringify(s1)}`);
+    must(b1.redPx >= px(1500) && b1.greenPx >= px(1500) && b1.bluePx >= px(1000), `after setMsaaCount(1)+setTAA(true): red=${b1.redPx}, green=${b1.greenPx}, blue=${b1.bluePx}`);
+    const s2 = await evaluate('window.__switchAaBackToMsaa4()');
+    const b2 = await colors(await snap());
+    must(s2.msaa === 4 && !s2.taa, `expected msaa=4, taa=false after switch back, got ${JSON.stringify(s2)}`);
+    must(b2.redPx >= px(1500) && b2.greenPx >= px(1500) && b2.bluePx >= px(1000), `after setMsaaCount(4): red=${b2.redPx}, green=${b2.greenPx}, blue=${b2.bluePx}`);
+    return `msaa4=(r${b0.redPx},g${b0.greenPx},b${b0.bluePx})  taa=(r${b1.redPx},g${b1.greenPx},b${b1.bluePx})  back4=(r${b2.redPx},g${b2.greenPx},b${b2.bluePx})`;
+  }],
+  ['20', '600 objects auto GPU culling', async () => {
+    const meta = await verify('testAutoCull600Objects', CPU);
+    const c = await colors(await snap('verify-600-auto-cull.png'));
+    must(c.redPx >= px(3000) && c.bluePx >= px(3000) && c.greenPx >= px(500), `600-object cull pixels: red=${c.redPx}, blue=${c.bluePx}, green=${c.greenPx}`);
+    return `objs=${meta.objects}  batches=${meta.batches}  drawCalls=${meta.drawCalls}  redPx=${c.redPx}  bluePx=${c.bluePx}  greenPx=${c.greenPx}`;
+  }],
 ];
 const FALLBACK = 'The WebGL 2 backend does not draw';
+const KNOWN_PATH = new URL('./verify-gpu-known.json', import.meta.url);
+const KNOWN = JSON.parse(fs.readFileSync(KNOWN_PATH, 'utf8'));
+const unknownKnown = Object.keys(KNOWN).filter((id) => !TESTS.some((t) => t[0] === id));
+must(!unknownKnown.length, `verify-gpu-known.json: unknown test id(s): ${unknownKnown.join(', ')}. Tests: ${TESTS.map((t) => t[0]).join(', ')}`);
+for (const [id, why] of Object.entries(KNOWN)) must(typeof why === 'string' && why.trim().length > 0, `verify-gpu-known.json: entry "${id}" must name the plan item that fixes it`);
 
 // These take minutes on the processor: the showcases and the detailed meshes.
 const HEAVY = ['3A', '3B', '3C', '8'];
 const only = option('--only')?.split(',') ?? TESTS.map(([id]) => id).filter((id) => !CPU || !HEAVY.includes(id));
 for (const id of only) must(TESTS.some((t) => t[0] === id), `--only: there is no test "${id}". Tests: ${TESTS.map((t) => t[0]).join(', ')}`);
 console.log(`\n=== Gelatin: pixel verification, ${CPU ? 'software rendering' : 'graphics card'} ===`);
-let failed = 0, drawnWith;
+let failed = 0, knownFail = 0, drawnWith;
 for (const [id, what, run] of TESTS) {
   if (!only.includes(id)) continue;
-  const label = `[${id} ${what}]`.padEnd(38);
+  const label = `[${id} ${what}]`.padEnd(38), excuse = KNOWN[id];
   try {
     chrome = await openChrome({ cpu: CPU, width: WIDTH, height: HEIGHT });
     await chrome.goto(`${server.url}__verify.html`, 'window.__verifyReady');
     if (!drawnWith) console.log('  Drawing with:', drawnWith = chrome.adapters);
     const line = await run(), surprises = chrome.logs.filter((l) => !l.text.includes(FALLBACK));
     must(!surprises.length, surprises.map((l) => `${l.type}: ${l.text}`).join('\n    '));
-    console.log(`  PASS ${label} ${line}`);
-  } catch (e) { failed++; console.error(`  FAIL ${label} ${e.message}`); } finally { await chrome?.close(); }
+    if (excuse) {
+      failed++;
+      console.error(`  XPASS ${label} passes now: remove "${id}" from scripts/verify-gpu-known.json (${excuse})  [${line}]`);
+    } else {
+      console.log(`  PASS  ${label} ${line}`);
+    }
+  } catch (e) {
+    const surprises = chrome ? chrome.logs.filter((l) => !l.text.includes(FALLBACK)) : [];
+    const firstLog = surprises[0]?.text?.split('\n')[0] ?? '';
+    const logNote = firstLog && !e.message.includes(firstLog) ? ` [${surprises.length} Chrome/GPU log(s): ${firstLog}]` : '';
+    if (excuse) {
+      knownFail++;
+      console.log(`  XFAIL ${label} [${excuse}] ${e.message}${logNote}`);
+    } else {
+      failed++;
+      console.error(`  FAIL  ${label} ${e.message}${logNote}`);
+    }
+  } finally { await chrome?.close(); }
 }
 server.close();
-console.log(failed ? `\n  ${failed} of ${only.length} tests failed.\n` : `\n  All ${only.length} tests passed.\n`);
+if (failed) console.log(`\n  ${failed} of ${only.length} tests failed${knownFail ? ` (${knownFail} expected)` : ''}.\n`);
+else if (knownFail) console.log(`\n  ${only.length - knownFail} passed, ${knownFail} expected failure(s) (scripts/verify-gpu-known.json).\n`);
+else console.log(`\n  All ${only.length} tests passed.\n`);
 if (failed) process.exitCode = 1;

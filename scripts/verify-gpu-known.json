@@ -1,0 +1,9 @@
+{
+ "14": "Item 1.1 (F4/F7): water with a patterned lamp overwrites bind group 2 with empty",
+ "15": "Item 1.6 (F10): depth prepass draws clipped and layer-hidden objects",
+ "16": "Item 1.2 (F2): adding the first stencil material rebuilds pipelines and loses live effects",
+ "17": "Item 1.2 (F2): adding the first skin (SSSS) material rebuilds pipelines and loses live effects",
+ "18": "Item 1.7 (F9): half-size planar mirror draws at canvas size while shaders read half-size viewport",
+ "19": "Item 1.2 (F2/F7): setMsaaCount and setTAA rebuild pipelines and lose decals, cookies, and mirrors",
+ "20": "Item 1.4 (F3/F6/F49): auto GPU culling hardcodes depth32float (breaks stencil/skin) and drops clip planes"
+}
