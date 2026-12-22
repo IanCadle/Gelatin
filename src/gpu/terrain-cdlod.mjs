@@ -8,6 +8,7 @@ export const CDLOD_HOLE_SENTINEL = -1e30;
 export const CDLOD_PATCH_STRIDE_FLOATS = 12; // 48 bytes (3 x vec4f, 16-byte aligned)
 export const CDLOD_PATCH_STRIDE_BYTES = CDLOD_PATCH_STRIDE_FLOATS * 4;
 export const CDLOD_UNIFORM_BYTES = 64; // 4 x vec4f
+const ZERO_ORIGIN64 = new Float64Array(3);
 
 const TERRAIN_SAMPLE_WGSL = /* wgsl */ `
 const CDLOD_HOLE_THRESHOLD: f32 = -1e19;
@@ -310,6 +311,7 @@ export class CdlodTerrainGpuPass {
     this.atlasCapacity = Math.max(1, Math.min(256, opts.atlasCapacity ?? 128));
     this.maxPatches = Math.max(64, opts.maxPatches ?? 512);
     this.castShadow = opts.castShadow !== false;
+    this._onBeforeRender = typeof opts.onBeforeRender === 'function' ? opts.onBeforeRender : null;
     this.patchCount = 0;
     this._disposed = false;
 
@@ -340,6 +342,14 @@ export class CdlodTerrainGpuPass {
     this.uploadCount = 0;
 
     if (this.device) this._initGpu();
+  }
+
+  /** Read the renderer's active RTE origin (`[0, 0, 0]` when RTE is inactive). */
+  getActiveOrigin64() {
+    const r = this.renderer;
+    if (!r) return ZERO_ORIGIN64;
+    if ('_rteActive' in r) return r._rteActive ? (r._rteOrigin ?? ZERO_ORIGIN64) : ZERO_ORIGIN64;
+    return r.getFloatingOrigin?.()?.rteOrigin64 ?? ZERO_ORIGIN64;
   }
 
   _initGpu() {
@@ -408,6 +418,9 @@ export class CdlodTerrainGpuPass {
             ],
           });
           return { bindGroup: this._bg };
+        },
+        updateUniforms: () => {
+          this._onBeforeRender?.(this.getActiveOrigin64());
         },
         draw: (pass) => {
           if (this._disposed || this.patchCount <= 0 || !this._bg) return;
@@ -517,6 +530,7 @@ export class CdlodTerrainGpuPass {
   dispose() {
     if (this._disposed) return;
     this._disposed = true;
+    this._onBeforeRender = null;
     this.patchCount = 0;
     this.renderer?.removeCustomPass?.(this._renderPassId);
     this.renderer?.removeCustomPass?.(this._shadowPassId);
