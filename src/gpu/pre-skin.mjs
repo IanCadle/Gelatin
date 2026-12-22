@@ -3,7 +3,7 @@
 // RangeAllocator stable slots across hides/adds/removes, deformed Gram-Schmidt tangent at loc 6, defineMaterial + custom render states).
 import { warnOnce } from '../core/index.mjs';
 import { COMMON_WGSL, G0_F, G0_FM, G1_I, V_COL } from './shaders-core.mjs';
-import { traitBits, traitConstants, filterStageConstants } from './pbr-include.mjs';
+import { traitBits, traitConstants, filterStageConstants, clipShadowPipe } from './pbr-include.mjs';
 import { RangeAllocator } from './scene-records.mjs';
 import { bindPipelineGroups23, hasCustomRenderState, resolveBlendState } from './pipelines.mjs';
 
@@ -435,7 +435,7 @@ export class PreSkinSystem {
     }
     if (!baseKey || !pipes.described?.[baseKey]) return null;
     const isShadow = Boolean(opts?.isShadow), isPick = Boolean(opts?.isPick);
-    const customState = !isShadow && !isPick && !rttFormat && !baseKey.startsWith('pk') && hasCustomRenderState(look);
+    const customState = !isShadow && !isPick && !rttFormat && !baseKey.startsWith('pk') && !baseKey.includes(' pk') && hasCustomRenderState(look);
     const eff = pipes._effTraits ? pipes._effTraits(baseKey, pipes.traits) : pipes.traits;
     const dsFmt = isShadow ? 'depth16unorm' : (opts?.dsFmt ?? (isPick || rttFormat ? 'depth32float' : pipes.depthFormat));
     const sc = (isShadow || isPick || rttFormat) ? 1 : (opts?.ms ?? pipes.msaa);
@@ -502,7 +502,7 @@ export class PreSkinSystem {
   drawItem(pass, it, world, pipes, miBg, rttFormat = null, opts = null) {
     const outCur = this.outCur;
     if (!outCur || !it.sk) return -1;
-    const rawPipe = opts?.clipSh && /^shS[OCD](CW)?$/.test(it.pipe) ? `${it.pipe}Clip` : it.pipe;
+    const rawPipe = opts?.clipSh ? clipShadowPipe(it.pipe) : it.pipe;
     const pipeNames = it.back ? [it.back, rawPipe] : [rawPipe];
     const madePipes = [];
     for (let i = 0; i < pipeNames.length; i++) {

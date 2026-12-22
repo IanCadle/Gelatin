@@ -1,5 +1,5 @@
 // @gelatin/engine/gpu/extra-shaders — Lazy-loaded Skinned, Scatter, Cluster Lights, Scatter Cull & Custom Field PBR Shaders
-import { EVAL_CLIP_WGSL, SCATTER_WGSL, traitBits, rememberShaderCode } from './pbr-include.mjs';
+import { EVAL_CLIP_WGSL, SCATTER_WGSL, traitBits, rememberShaderCode, hasFieldVertex } from './pbr-include.mjs';
 import {
   G0_F, G0_FM, COMMON_WGSL, SHD_OPAQUE_COMMON_WGSL, MAT_UV_WGSL, PBR_GROUP0_BINDINGS_WGSL, PBR_SHADING_INCLUDE_WGSL,
   G1_I, V_COL, MESH_VSOUT, SHD_H, PBR_FS, PBR_FS_DIRECT, PBR_M_VS, PBR_MESH_WGSL,
@@ -606,6 +606,94 @@ ${MAT_UV_WGSL}
 export const SHADOW_CLIP_WGSL = `${SHD_CLIP_H}${G1_I}${V_COL}@vertex fn vs_shadow_clip(v:VertexInCol,@builtin(instance_index)ii:u32)->ShCO{let n=instances[ii];if((n.ids.z&1u)==0u){return ShCO(vec4f(2.0,2.0,2.0,1.0),v.uv,0u,v.uv1,vec3f(0.0));}let m=materials[n.ids.y];let wp=wSway(xPos(n,v.position),v.attr.z,m.windFlags.x,m.windFlags.y,f32(n.ids.w&1023u)*0.001,u_frame);return ShCO(shC(wp),v.uv,n.ids.y,v.uv1,wp);}`;
 export const SHADOW_SKINNED_CLIP_WGSL = `${SHD_CLIP_H}${SKIN_G1}${SKIN_H}@vertex fn vs_shadow_clip_skinned(v:VertexInSkinned,@builtin(vertex_index)vi:u32,@builtin(instance_index)ii:u32)->ShCO{let n=instances[ii];if((n.ids.z&1u)==0u){return ShCO(vec4f(2.0,2.0,2.0,1.0),v.uv,0u,v.uv1,vec3f(0.0));}let m=materials[n.ids.y];let sg=evSk(v,vi);let wp=wSway(xPos(n,sg.pos),v.attr.z,m.windFlags.x,m.windFlags.y,f32(n.ids.w&1023u)*0.001,u_frame);return ShCO(shC(wp),v.uv,n.ids.y,v.uv1,wp);}`;
 
+function buildFieldVertexCall(s, opts = {}) {
+  if (!/\bstruct\s+G4FieldUniforms\b/.test(s)) return 'let fvo=g4_eval_vertex(fvi);';
+  if (/\bfn\s+g4_default_uniforms\b/.test(s)) return 'var g4u:G4FieldUniforms=g4_default_uniforms();let fvo=g4_eval_vertex(fvi,g4u);';
+  if (/\bfn\s+g4_default_vertex_uniforms\b/.test(s)) return 'var g4u:G4FieldUniforms=g4_default_vertex_uniforms();let fvo=g4_eval_vertex(fvi,g4u);';
+  const fields = extractFieldUniforms({ wgsl: s, uniforms: opts?.uniforms, ast: opts?.ast });
+  const fNum = (n) => { const x = Number.isFinite(Number(n)) ? Number(n) : 0; const st = String(x); return st.includes('.') || st.includes('e') || st.includes('E') ? st : st + '.0'; };
+  const inits = fields.map((fl) => {
+    const val = fl.defaultValue;
+    if (fl.type === 'bool') return `g4u.${fl.wgslField}=${val ? 'true' : 'false'};`;
+    if (fl.type === 'f32') return `g4u.${fl.wgslField}=${fNum(Array.isArray(val) ? val[0] : val)};`;
+    const w = fl.type === 'vec4' ? 4 : fl.type === 'vec3' ? 3 : 2;
+    const arr = Array.isArray(val) || ArrayBuffer.isView(val) ? val : [0, 0, 0, 0];
+    return `g4u.${fl.wgslField}=vec${w}<f32>(${Array.from({ length: w }, (_, j) => fNum(arr[j] ?? 0)).join(',')});`;
+  }).join('');
+  return `var g4u:G4FieldUniforms;${inits}let fvo=g4_eval_vertex(fvi,g4u);`;
+}
+
+function displacedWpBody(mode, vtxWorld, vtxCall, instExpr) {
+  if (mode === 'skinned') {
+    return vtxWorld
+      ? `let sg=evSk(v,vi);let bp=xPos(n,sg.pos);let bn=xNrm(n,sg.norm);let bt=xTan(n,sg.tan);let fvi=G4FieldVertexIn(bp+u_frame.rteOrigin.xyz,bn,bt,v.uv,u_frame.camPosTime.w,u_frame.timeInfo.x,${instExpr},v.vCol);${vtxCall}let wp=wSway(bp+fvo.positionOffset,v.attr.z,m.windFlags.x,m.windFlags.y,f32(n.ids.w&1023u)*0.0009765625,u_frame);`
+      : `let sg=evSk(v,vi);let fvi=G4FieldVertexIn(sg.pos,sg.norm,sg.tan,v.uv,u_frame.camPosTime.w,u_frame.timeInfo.x,${instExpr},v.vCol);${vtxCall}let dp=sg.pos+fvo.positionOffset;let wp=wSway(xPos(n,dp),v.attr.z,m.windFlags.x,m.windFlags.y,f32(n.ids.w&1023u)*0.0009765625,u_frame);`;
+  }
+  if (mode === 'scatter') {
+    return vtxWorld
+      ? `let bp=r.posScale.xyz+qRot(q,v.position*r.posScale.w);let bn=safeNormalize(qRot(q,v.normal),vec3f(0.0,1.0,0.0));let rt0=qRot(q,v.tangent.xyz);let bt=vec4f(select(vec3f(0.0),safeNormalize(rt0,vec3f(0.0)),dot(rt0,rt0)>1e-8),v.tangent.w);let fvi=G4FieldVertexIn(bp+u_frame.rteOrigin.xyz,bn,bt,v.uv,u_frame.camPosTime.w,u_frame.timeInfo.x,${instExpr},v.vCol);${vtxCall}let sd=f32(r.packed.w&65535u)/65535.0;let bd=select(f32(r.packed.w>>16u)*(1.0/32767.0),0.0,(r.packed.w&0x80000000u)!=0u);let wp=wSway(bp+fvo.positionOffset,max(v.attr.z,bd*clamp(v.position.y*0.25,0.0,1.0)),max(m.windFlags.x,0.14*bd),m.windFlags.y,sd,u_frame);`
+      : `let fvi=G4FieldVertexIn(v.position,v.normal,v.tangent,v.uv,u_frame.camPosTime.w,u_frame.timeInfo.x,${instExpr},v.vCol);${vtxCall}let dp=v.position+fvo.positionOffset;let wp=scWp(r,q,dp,v.attr,m,u_frame);`;
+  }
+  return vtxWorld
+    ? `let bp=xPos(n,v.position);let bn=xNrm(n,v.normal);let bt=xTan(n,v.tangent);let fvi=G4FieldVertexIn(bp+u_frame.rteOrigin.xyz,bn,bt,v.uv,u_frame.camPosTime.w,u_frame.timeInfo.x,${instExpr},v.vCol);${vtxCall}let wp=wSway(bp+fvo.positionOffset,v.attr.z,m.windFlags.x,m.windFlags.y,f32(n.ids.w&1023u)*0.0009765625,u_frame);`
+    : `let fvi=G4FieldVertexIn(v.position,v.normal,v.tangent,v.uv,u_frame.camPosTime.w,u_frame.timeInfo.x,${instExpr},v.vCol);${vtxCall}let dp=v.position+fvo.positionOffset;let wp=wSway(xPos(n,dp),v.attr.z,m.windFlags.x,m.windFlags.y,f32(n.ids.w&1023u)*0.0009765625,u_frame);`;
+}
+
+const SCATTER_SHADOW_G1 = `${SCATTER_WGSL}\n@group(1)@binding(0)var<storage,read>scatterRecords:array<CompactScatterRecord>;struct CU{planes:array<vec4f,6>,params:vec4u,cam:vec4f,bnd:vec4f};@group(1)@binding(1)var<uniform>u_cull:CU;`;
+
+/** Build a vertex-displaced shadow WGSL module for `'mesh'`, `'skinned'`, or `'scatter'` (plain or clipped). */
+export function buildDisplacedShadowWgsl(fieldWgsl, mode = 'mesh', opts = {}) {
+  const m = mode === true ? 'skinned' : mode === false ? 'mesh' : (mode || 'mesh');
+  const s = String(fieldWgsl || ''), clip = Boolean(opts?.clip), vtxWorld = opts?.displacementSpace === 'world';
+  const vtxCall = buildFieldVertexCall(s, opts), extBind = opts?.extBindWgsl || '';
+  const hdr = clip ? SHD_CLIP_H : SHD_H, outT = clip ? 'ShCO' : 'ShO';
+  const cullRet = clip ? 'ShCO(vec4f(2.0,2.0,2.0,1.0),v.uv,0u,v.uv1,vec3f(0.0))' : 'ShO(vec4f(2.0,2.0,2.0,1.0),v.uv,0u,v.uv1)';
+  const outRet = (mid) => (clip ? `ShCO(shC(wp),v.uv,${mid},v.uv1,wp)` : `ShO(shC(wp),v.uv,${mid},v.uv1)`);
+  if (m === 'scatter') {
+    const ep = clip ? 'vs_shadow_clip_scatter' : 'vs_shadow_scatter';
+    const body = displacedWpBody('scatter', vtxWorld, vtxCall, 'f32(ii)');
+    return `${hdr}${SCATTER_SHADOW_G1}${V_COL}\n${extBind}${s}\n@vertex fn ${ep}(v:VertexInCol,@builtin(instance_index)ii:u32)->${outT}{let r=scatterRecords[ii];let nearCut=bitcast<f32>(u_cull.params.y);let offset=r.posScale.xyz-u_cull.cam.xyz;let d2=dot(offset,offset);if(d2<nearCut*nearCut||(u_cull.params.z!=0u&&u_cull.cam.w>0.0&&d2>=u_cull.cam.w*u_cull.cam.w)){return ${cullRet};}let q=uScQ(r);if(u_cull.params.z==0u){if(u_cull.cam.w>0.0&&distance(r.posScale.xyz+qRot(q,u_cull.bnd.xyz*abs(r.posScale.w)),u_cull.cam.xyz)>u_cull.cam.w+max(u_cull.bnd.w*abs(r.posScale.w),0.25)){return ${cullRet};}}let mid=r.packed.z>>16u;let m=materials[mid];${body}return ${outRet('mid')};}`;
+  }
+  if (m === 'skinned') {
+    const ep = clip ? 'vs_shadow_clip_skinned' : 'vs_shadow_mesh_skinned';
+    const body = displacedWpBody('skinned', vtxWorld, vtxCall, 'f32(ii)');
+    return `${hdr}${SKIN_G1}${SKIN_H}\n${extBind}${s}\n@vertex fn ${ep}(v:VertexInSkinned,@builtin(vertex_index)vi:u32,@builtin(instance_index)ii:u32)->${outT}{let n=instances[ii];if((n.ids.z&1u)==0u){return ${cullRet};}let m=materials[n.ids.y];${body}return ${outRet('n.ids.y')};}`;
+  }
+  const ep = clip ? 'vs_shadow_clip' : 'vs_shadow_mesh';
+  const body = displacedWpBody('mesh', vtxWorld, vtxCall, 'f32(ii)');
+  return `${hdr}${G1_I}${V_COL}\n${extBind}${s}\n@vertex fn ${ep}(v:VertexInCol,@builtin(instance_index)ii:u32)->${outT}{let n=instances[ii];if((n.ids.z&1u)==0u){return ${cullRet};}let m=materials[n.ids.y];${body}return ${outRet('n.ids.y')};}`;
+}
+
+/** Build a vertex-displaced opaque depth-prepass WGSL module (plain or clipped). */
+export function buildDisplacedDepthWgsl(fieldWgsl, opts = {}) {
+  const s = String(fieldWgsl || ''), clip = Boolean(opts?.clip), vtxWorld = opts?.displacementSpace === 'world';
+  const vtxCall = buildFieldVertexCall(s, opts), extBind = opts?.extBindWgsl || '';
+  const body = displacedWpBody('mesh', vtxWorld, vtxCall, 'f32(ii)');
+  if (clip) {
+    return `${SHD_OPAQUE_COMMON_WGSL}${EVAL_CLIP_WGSL}${G0_FM}${G1_I}${V_COL}\n${extBind}${s}\nstruct ZpCO{@builtin(position)clip:vec4f,@location(0)wp:vec3f,@location(1)@interpolate(flat)mid:u32};
+@vertex fn vs_depth_prepass_clip(v:VertexInCol,@builtin(instance_index)ii:u32)->ZpCO{let n=instances[ii];if((n.ids.z&1u)==0u){return ZpCO(vec4f(2.0,2.0,2.0,1.0),vec3f(0.0),0u);}let m=materials[n.ids.y];${body}return ZpCO(u_frame.viewProj*vec4f(wp,1.0),wp,n.ids.y);}
+@fragment fn fs_depth_prepass_clip(i:ZpCO){let m=materials[i.mid];if(evalClip(i.wp,u32(round(max(m.windFlags.z,0.0))),u_frame)){discard;}}`;
+  }
+  return `${SHD_OPAQUE_COMMON_WGSL}${G0_FM}${G1_I}${V_COL}\n${extBind}${s}\n@vertex fn vs_depth_prepass(v:VertexInCol,@builtin(instance_index)ii:u32)->@builtin(position)vec4f{let n=instances[ii];if((n.ids.z&1u)==0u){return vec4f(2.0,2.0,2.0,1.0);}let m=materials[n.ids.y];${body}return u_frame.viewProj*vec4f(wp,1.0);}`;
+}
+
+/** Build a vertex-displaced pick WGSL module for `'mesh'`, `'skinned'`, or `'scatter'`. */
+export function buildDisplacedPickWgsl(fieldWgsl, mode = 'mesh', opts = {}) {
+  const m = mode === true ? 'skinned' : mode === false ? 'mesh' : (mode || 'mesh');
+  const s = String(fieldWgsl || ''), vtxWorld = opts?.displacementSpace === 'world';
+  const vtxCall = buildFieldVertexCall(s, opts), extBind = opts?.extBindWgsl || '';
+  if (m === 'scatter') {
+    const body = displacedWpBody('scatter', vtxWorld, vtxCall, 'f32(ri)');
+    return `${PICK_HDR}${G1_SC}${V_COL}${PICK_TAIL}\n${extBind}${s}\n@vertex fn vs_pick_scatter(v:VertexInCol,@builtin(instance_index)ii:u32)->PO{let ri=visibleIndices[ii];let r=scatterRecords[ri];let q=uScQ(r);let mid=r.packed.z>>16u;let m=materials[mid];${body}return PO(u_frame.viewProj*vec4f(wp,1.0),(r.packed.z&65535u)+1048576u+(ri&65535u),v.uv,mid,v.vCol.a,v.uv1,wp);}`;
+  }
+  if (m === 'skinned') {
+    const body = displacedWpBody('skinned', vtxWorld, vtxCall, 'f32(ii)');
+    return `${PICK_HDR}${SKIN_G1}${SKIN_H}${PICK_TAIL}\n${extBind}${s}\n@vertex fn vs_pick_mesh_skinned(v:VertexInSkinned,@builtin(vertex_index)vi:u32,@builtin(instance_index)ii:u32)->PO{let n=instances[ii];if((n.ids.z&1u)==0u){return PO(vec4f(2.0,2.0,2.0,1.0),0u,v.uv,0u,0.0,v.uv1,vec3f(0.0));}let m=materials[n.ids.y];${body}return PO(u_frame.viewProj*vec4f(wp,1.0),n.ids.w,v.uv,n.ids.y,v.vCol.a,v.uv1,wp);}`;
+  }
+  const body = displacedWpBody('mesh', vtxWorld, vtxCall, 'f32(ii)');
+  return `${PICK_HDR}${G1_I}${V_COL}${PICK_TAIL}\n${extBind}${s}\n@vertex fn vs_pick_mesh(v:VertexInCol,@builtin(instance_index)ii:u32)->PO{let n=instances[ii];if((n.ids.z&1u)==0u){return PO(vec4f(2.0,2.0,2.0,1.0),0u,v.uv,0u,0.0,v.uv1,vec3f(0.0));}let m=materials[n.ids.y];${body}return PO(u_frame.viewProj*vec4f(wp,1.0),n.ids.w,v.uv,n.ids.y,v.vCol.a,v.uv1,wp);}`;
+}
+
 // WebGPU 1.0 depth-only 1x copy (avoids illegal copyTextureToTexture on depth24plus-stencil8) & sparse MSAA stencil bit-plane resolve.
 export const DEPTH_COPY_1X_WGSL = `@group(0)@binding(0)var srcDepth:texture_depth_2d;
 @vertex fn vs_depth_copy_1x(@builtin(vertex_index)v:u32)->@builtin(position)vec4f{let p=vec2f(f32((v<<1u)&2u),f32(v&2u))*2.0-1.0;return vec4f(p,0.0,1.0);}
@@ -862,12 +950,13 @@ export function buildFieldPipelines(pipes, graph, mode, made, BLEND, injectDdgiW
   const group2Layout = fields.length || extTextures.length ? getFieldGroup2Layout(d, l, extTextures) : null;
   made.group2Layout = group2Layout;
   made.extTextures = extTextures;
+  const dispSpace = graph.displacementSpace ?? graph.vertexCompiled?.displacementSpace;
   d.pushErrorScope?.('validation');
   const code = injectDdgiWgsl(patchCrowdSkinWgsl(buildCustomFieldPbrWgsl(withLiveUniforms(graph.wgsl, fields), mode, {
     ast: graph.ast,
     hasAnalyticalHeightGrad: graph.hasAnalyticalHeightGrad,
     heightGradFn: graph.heightGradFn,
-    displacementSpace: graph.vertexCompiled?.displacementSpace,
+    displacementSpace: dispSpace,
     hasThickness: graph.hasThickness,
     hasClearcoatIor: graph.hasClearcoatIor,
     hasClearcoatNormal: graph.hasClearcoatNormal,
@@ -894,6 +983,105 @@ export function buildFieldPipelines(pipes, graph, mode, made, BLEND, injectDdgiW
           multisample: { count: sampleCount },
         };
       }, { fs: entryPoint, code });
+    }
+  }
+  if (hasFieldVertex(graph)) {
+    const vtxSrc = withLiveUniforms(graph.wgslVertex || graph.wgsl, fields);
+    const vtxExt = extTextures.filter((t) => new RegExp(`\\b${t.wgslName}\\b`).test(vtxSrc));
+    const vtxExtBind = buildExternalTextureBindingsWgsl(vtxExt, /\bvar<uniform>\s*u_g4f\b/.test(vtxSrc));
+    const vtxOpts = { ast: graph.ast, uniforms: graph.uniforms, displacementSpace: dispSpace, extBindWgsl: vtxExtBind };
+    const mkLazyMod = (src) => { let modRef = null; return () => (modRef ??= rememberShaderCode(d.createShaderModule({ code: src }), src)); };
+
+    // 1. Displaced shadows (sun + local lamps, plain + clipped)
+    const shGroups = [l.sh, { mesh: l.mi, skinned: l.ms, scatter: l.ss }[mode], ...(group2Layout ? [group2Layout] : [])];
+    const shLayout = d.createPipelineLayout({ bindGroupLayouts: shGroups });
+    pipes._plGroups?.set(shLayout, shGroups);
+    const likeSh = pipes.described[{ mesh: 'shO', skinned: 'shSO', scatter: 'shScO' }[mode]];
+    const shCode = patchCrowdSkinWgsl(buildDisplacedShadowWgsl(vtxSrc, mode, { ...vtxOpts, clip: false }));
+    const shClipCode = patchCrowdSkinWgsl(buildDisplacedShadowWgsl(vtxSrc, mode, { ...vtxOpts, clip: true }));
+    const getShMod = mkLazyMod(shCode), getShClipMod = mkLazyMod(shClipCode);
+    const shVs = { mesh: 'vs_shadow_mesh', skinned: 'vs_shadow_mesh_skinned', scatter: 'vs_shadow_scatter' }[mode];
+    const shClipVs = { mesh: 'vs_shadow_clip', skinned: 'vs_shadow_clip_skinned', scatter: 'vs_shadow_clip_scatter' }[mode];
+    const shSpecs = mode === 'scatter'
+      ? [['shO', null, 'back', 'ccw'], ['shC', 'fs_shadow_cutout', 'none', 'ccw'], ['shD', null, 'none', 'ccw']]
+      : [['shO', null, 'back', 'ccw'], ['shOCW', null, 'back', 'cw'], ['shC', 'fs_shadow_cutout', 'none', 'ccw'], ['shD', null, 'none', 'ccw']];
+    for (const [vk, fsEp, cullMode, frontFace] of shSpecs) {
+      pipes.described[made.name(vk)] = Object.assign((overrideMod = null) => {
+        const base = likeSh(), m = overrideMod ?? getShMod();
+        return {
+          layout: shLayout,
+          vertex: { ...base.vertex, module: m, entryPoint: shVs },
+          ...(fsEp ? { fragment: { module: m, entryPoint: fsEp, targets: [] } } : {}),
+          primitive: { topology: 'triangle-list', cullMode, frontFace },
+          depthStencil: base.depthStencil,
+        };
+      }, { fs: fsEp, code: shCode });
+      const clipFs = fsEp ? 'fs_shadow_clip_cutout' : 'fs_shadow_clip';
+      pipes.described[made.name(`${vk}Clip`)] = Object.assign((overrideMod = null) => {
+        const base = likeSh(), m = overrideMod ?? getShClipMod();
+        return {
+          layout: shLayout,
+          vertex: { ...base.vertex, module: m, entryPoint: shClipVs },
+          fragment: { module: m, entryPoint: clipFs, targets: [] },
+          primitive: { topology: 'triangle-list', cullMode, frontFace },
+          depthStencil: base.depthStencil,
+        };
+      }, { fs: clipFs, code: shClipCode });
+    }
+
+    // 2. Displaced opaque depth prepass (mesh mode: plain + clipped)
+    if (mode === 'mesh') {
+      const likeZ = pipes.described.zPreO;
+      const zCode = buildDisplacedDepthWgsl(vtxSrc, { ...vtxOpts, clip: false });
+      const zClipCode = buildDisplacedDepthWgsl(vtxSrc, { ...vtxOpts, clip: true });
+      const getZMod = mkLazyMod(zCode), getZClipMod = mkLazyMod(zClipCode);
+      for (const [vk, cullMode, frontFace] of [['zPreO', 'back', 'ccw'], ['zPreOCW', 'back', 'cw'], ['zPreD', 'none', 'ccw']]) {
+        pipes.described[made.name(vk)] = Object.assign((overrideMod = null) => {
+          const base = likeZ(), m = overrideMod ?? getZMod();
+          return {
+            layout,
+            vertex: { ...base.vertex, module: m, entryPoint: 'vs_depth_prepass' },
+            primitive: { topology: 'triangle-list', cullMode, frontFace },
+            depthStencil: base.depthStencil,
+            multisample: base.multisample,
+          };
+        }, { fs: null, code: zCode });
+        pipes.described[made.name(`${vk}Clip`)] = Object.assign((overrideMod = null) => {
+          const base = likeZ(), m = overrideMod ?? getZClipMod();
+          return {
+            layout,
+            vertex: { ...base.vertex, module: m, entryPoint: 'vs_depth_prepass_clip' },
+            fragment: { module: m, entryPoint: 'fs_depth_prepass_clip', targets: [] },
+            primitive: { topology: 'triangle-list', cullMode, frontFace },
+            depthStencil: base.depthStencil,
+            multisample: base.multisample,
+          };
+        }, { fs: 'fs_depth_prepass_clip', code: zClipCode });
+      }
+    }
+
+    // 3. Displaced picking (mesh, skinned, scatter)
+    const pkGroups = [l.pk, { mesh: l.mi, skinned: l.ms, scatter: l.sc }[mode], ...(group2Layout ? [group2Layout] : [])];
+    const pkLayout = d.createPipelineLayout({ bindGroupLayouts: pkGroups });
+    pipes._plGroups?.set(pkLayout, pkGroups);
+    const likePk = pipes.described[{ mesh: 'pk', skinned: 'pkS', scatter: 'pkScO' }[mode]];
+    const pkCode = patchCrowdSkinWgsl(buildDisplacedPickWgsl(vtxSrc, mode, vtxOpts));
+    const getPkMod = mkLazyMod(pkCode);
+    const pkVs = { mesh: 'vs_pick_mesh', skinned: 'vs_pick_mesh_skinned', scatter: 'vs_pick_scatter' }[mode];
+    const pkSpecs = mode === 'scatter'
+      ? [['pkO', 'fs_pick', 'back', 'ccw'], ['pkC', 'fs_pick_cutout', 'none', 'ccw']]
+      : [['pk', 'fs_pick', 'back', 'ccw'], ['pkCW', 'fs_pick', 'back', 'cw'], ['pkC', 'fs_pick_cutout', 'none', 'ccw']];
+    for (const [vk, fsEp, cullMode, frontFace] of pkSpecs) {
+      pipes.described[made.name(vk)] = Object.assign((overrideMod = null) => {
+        const base = likePk(), m = overrideMod ?? getPkMod();
+        return {
+          layout: pkLayout,
+          vertex: { ...base.vertex, module: m, entryPoint: pkVs },
+          fragment: { module: m, entryPoint: fsEp, targets: base.fragment.targets },
+          primitive: { topology: 'triangle-list', cullMode, frontFace },
+          depthStencil: base.depthStencil,
+        };
+      }, { fs: fsEp, code: pkCode });
     }
   }
   return shaderProblem(d, module).then((why) => { if (why) made.fail(why); });

@@ -160,11 +160,14 @@ function itemHasPom(it) {
   return false;
 }
 
+const ZPRE_MAP_HDR = { pO: 'zPreO', pOCW: 'zPreOCW', pD: 'zPreD', pDCW: 'zPreD' };
+
 function zPreKeyFor(it, zpreMap, hasGlobalClip) {
-  if (!it.n || it.sk || it.uniforms || it.back) return null;
+  if (!it.n || it.sk || it.back) return null;
+  if (it.uniforms && !it.zPre) return null;
   const look = it.r?.material?.look;
   if (look?.depthWrite === false || look?.depthTest === false || itemHasPom(it)) return null;
-  const base = zpreMap[it.pipe];
+  const base = it.zPre || zpreMap[it.pipe];
   if (!base) return null;
   return itemHasClip(it, hasGlobalClip) ? `${base}Clip` : base;
 }
@@ -507,23 +510,25 @@ export function renderHdrPath(r, c) {
       const pO = pipes.use('zPreO'), pOCW = pipes.use('zPreOCW'), pD = pipes.use('zPreD');
       const pOClip = pipes.use('zPreOClip'), pOCWClip = pipes.use('zPreOCWClip'), pDClip = pipes.use('zPreDClip');
       const isExcluded = (it) => Boolean(ex && it.r && (ex.has(it.r.id) || (it.r.parent && ex.has(it.r.parent.id)) || (it.n > 1 && it.r.group?.records?.every((x) => x.visible === false || ex.has(x.id) || (x.parent && ex.has(x.parent.id))))));
-      const zEligible = (it, inBundle = false) => {
-        if (!it.n || it.sk || it.uniforms || it.back) return false;
-        if (!inBundle && it.n === 1 && it.r?.visible === false) return false;
-        if ((((it.layerMask ?? 1) >>> 0) & camMask) === 0) return false;
-        const look = it.r?.material?.look;
-        if (look?.depthWrite === false || look?.depthTest === false || itemHasPom(it)) return false;
-        if (isExcluded(it)) return false;
-        return it.pipe === 'pO' || it.pipe === 'pOCW' || it.pipe === 'pD' || it.pipe === 'pDCW';
+      const zKey = (it, inBundle = false) => {
+        if (!inBundle && it.n === 1 && it.r?.visible === false) return null;
+        if ((((it.layerMask ?? 1) >>> 0) & camMask) === 0) return null;
+        if (isExcluded(it)) return null;
+        return zPreKeyFor(it, ZPRE_MAP_HDR, hasGlobalClip);
       };
+      const zEligible = (it, inBundle = false) => Boolean(zKey(it, inBundle));
       const zPipe = (it, inBundle = false) => {
-        if (!zEligible(it, inBundle)) return null;
-        const clip = itemHasClip(it, hasGlobalClip);
-        if (it.pipe === 'pO') return clip ? pOClip : pO;
-        if (it.pipe === 'pOCW') return clip ? pOCWClip : pOCW;
-        return clip ? pDClip : pD;
+        const k = zKey(it, inBundle);
+        if (!k) return null;
+        if (k === 'zPreO') return pO;
+        if (k === 'zPreOCW') return pOCW;
+        if (k === 'zPreD') return pD;
+        if (k === 'zPreOClip') return pOClip;
+        if (k === 'zPreOCWClip') return pOCWClip;
+        if (k === 'zPreDClip') return pDClip;
+        return pipes.use(k);
       };
-      if ((pO || pOCW || pD || pOClip || pOCWClip || pDClip) && lists.main.some((it) => zPipe(it, false))) {
+      if (lists.main.some((it) => zPipe(it, false))) {
         const emitZ = (t, inBundle = false) => {
           t.setBindGroup(0, bg.mainScene); t.setBindGroup(1, bg.mi);
           t.setVertexBuffer(0, r._world.vertexBuffer); t.setVertexBuffer(1, r._world.extraBuffer);
@@ -534,6 +539,7 @@ export function renderHdrPath(r, c) {
             if (r.opts.gpuCull === 'bounds' && it.mesh?.source?.depthPrepass === false) continue;
             const dp = zPipe(it, inBundle);
             if (!dp) continue;
+            if (!bindPipelineGroups23(t, pipes, dp, it.uniforms, bg.empty, null)) continue;
             const fmt = it.mesh.indexFormat ?? 'uint32';
             if (fmt !== curFmt) { curFmt = fmt; t.setIndexBuffer(fmt === 'uint16' ? r._world.indexBuffer16 : r._world.indexBuffer, fmt); }
             if (dp !== curP) { curP = dp; t.setPipeline(dp); }

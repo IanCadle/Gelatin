@@ -3,7 +3,7 @@ import { applyCameraRoll, clamp, computeBounds, ENV_MODES, mat4, vec3, warnOnce 
 import { R1_FEATURES, buildGpuDeviceDesc } from '../core/names.mjs';
 import { extractReversedZFrustumPlanes } from './frustum.mjs';
 import { shadowSphere, sunAreas, sunMatrix } from './sun-shadow.mjs';
-import { traitBits, traitConstants, filterStageConstants, rememberShaderCode } from './pbr-include.mjs';
+import { traitBits, traitConstants, filterStageConstants, rememberShaderCode, clipShadowPipe, hasFieldVertex } from './pbr-include.mjs';
 import { hasLightExt, MAX_LOCAL_SHADOWS, MAX_UNIFORM_LIGHTS, packLights } from './light-pack.mjs';
 import { bindPipelineGroups23, hasCustomRenderState } from './pipelines.mjs';
 import { CLUSTER_COUNT, CLUSTER_MAX_LIGHTS, FRAME_UNIFORM_BYTES, MAX_CLUSTER_LIGHTS } from './shaders-core.mjs';
@@ -43,10 +43,10 @@ export function planBootPipesOp(r, direct, lists, directPipeRe, directScatterRe,
     if (s.lights.length > maxUniformLights || (s.msaa <= 1 && lists.main.length >= 24 && r._world.triangles >= 40000)) {
       const hasGlobalClip = (r._clipPlanes?.length ?? 0) > 0;
       for (const it of lists.main) {
-        if (it.sk || it.uniforms || it.back) continue;
+        if (it.sk || (it.uniforms && !it.zPre) || it.back) continue;
         const look = it.r?.material?.look;
         if (look?.depthWrite === false || look?.depthTest === false || look?.relief === 'pom' || look?.fieldGraph?.relief === 'pom') continue;
-        const zk = zpreMap[it.pipe];
+        const zk = it.zPre || zpreMap[it.pipe];
         if (!zk) continue;
         const clip = hasGlobalClip || Boolean(look?.clipPlanes?.length > 0 || (it.n > 1 && it.r?.group?.records?.some((rec) => rec.material?.look?.clipPlanes?.length > 0)));
         plainNeed.push(clip ? `${zk}Clip` : zk);
@@ -253,13 +253,11 @@ export function filterShadowItemsOp(r, items, planes, out, layerMask = 0xfffffff
     if (checkLayer && (((it.layerMask ?? 1) & layerMask) === 0)) continue;
     if (!planes || itemInShadowFrustum(it, planes, ox, oy, oz, hasDirtyPos, instF32, shVer)) {
       out.push(it);
-      if (it.hasWind) hasDynamic = true;
+      if (it.hasWind || it.hasDynamicVtx) hasDynamic = true;
     }
   }
   return { allVisible: out.length === items.length, culled: items.length - out.length, hasDynamic };
 }
-
-const CLIP_SH_RE = /^shS?[OCD](CW)?$/;
 
 /** Per-face/spot frustum culling, layerMask filtering & static local shadow map caching (`P1-2`, `20.02`, `20.04`, Wave 6 B2). */
 export function renderLocalShadowsOp(r, enc, ctx) {
@@ -277,9 +275,9 @@ export function renderLocalShadowsOp(r, enc, ctx) {
   // potentially moving layers once, before any per-light frustum work.
   const hasDeformer = r._working('compute').some((c) => c.deformsShadowCasters);
   let windMask = 0;
-  for (const it of lists.shadow) if (it.n && it.hasWind) windMask |= it.layerMask ?? 1;
+  for (const it of lists.shadow) if (it.n && (it.hasWind || it.hasDynamicVtx)) windMask |= it.layerMask ?? 1;
   for (const sc of w.scatter) {
-    if (!sc.hidden && sc.castShadow && sc.material?.look?.wind > 0.001) windMask |= sc.obj?.shadowLayerMask ?? sc.layerMask ?? 1;
+    if (!sc.hidden && sc.castShadow && (sc.material?.look?.wind > 0.001 || sc.hasDynamicVtx)) windMask |= sc.obj?.shadowLayerMask ?? sc.layerMask ?? 1;
   }
   let calls = 0, allLocalReady = true;
   for (let k = 0; k < count; k++) {
@@ -307,7 +305,7 @@ export function renderLocalShadowsOp(r, enc, ctx) {
     if (!hasDynamic && w.scatter.length) {
       for (let i = 0; i < w.scatter.length; i++) {
         const sc = w.scatter[i];
-        if (!sc.hidden && sc.castShadow && ((sc.obj?.shadowLayerMask ?? sc.layerMask ?? 1) & sliceMask) && sc.material?.look?.wind > 0.001 && scatterInFrustumOp(sc, entry.planes, ox, oy, oz)) {
+        if (!sc.hidden && sc.castShadow && ((sc.obj?.shadowLayerMask ?? sc.layerMask ?? 1) & sliceMask) && (sc.material?.look?.wind > 0.001 || sc.hasDynamicVtx) && scatterInFrustumOp(sc, entry.planes, ox, oy, oz)) {
           hasDynamic = true; break;
         }
       }
@@ -319,8 +317,8 @@ export function renderLocalShadowsOp(r, enc, ctx) {
     calls += r._drawShadow(enc, 2 + k, r._localShadowSlices[k], ctx, entry.planes, r._shVisTmp, sliceMask);
     r._shadowStats.localDraws++;
     r._shadowStats.localCulled += culled;
-    const allReady = r._shVisTmp.every((it) => Boolean((r._preSkinActive && it.sk && r._preSkin?.outCur) || pipes.use(r.hasClipPlanes && CLIP_SH_RE.test(it.pipe) ? `${it.pipe}Clip` : it.pipe)))
-      && w.scatter.every((sc) => sc.hidden || !sc.shadow || Boolean(pipes.use(sc.shadow)));
+    const allReady = r._shVisTmp.every((it) => Boolean((r._preSkinActive && it.sk && r._preSkin?.outCur) || pipes.use(r.hasClipPlanes ? clipShadowPipe(it.pipe) : it.pipe)))
+      && w.scatter.every((sc) => sc.hidden || !sc.shadow || Boolean(pipes.use(r.hasClipPlanes ? clipShadowPipe(sc.shadow) : sc.shadow)));
     if (allReady && (!r._aside || r._shareRttShadows)) {
       entry.valid = true;
       entry.shadowVer = shVer;
@@ -345,7 +343,11 @@ export function updateSunShadows(r, e, sun, eyeRel, targetRel, useRte, ox, oy, o
     (r._world?.lists?.shadow?.some((it) => it.n > 0 && (it.hasWind || (it.r?.material?.look?.wind ?? 0) > 0.001)) ?? false)
     || (r._world?.scatter?.some((sc) => !sc.hidden && sc.castShadow && (sc.material?.look?.wind ?? 0) > 0.001) ?? false)
   );
-  const windMoved = hasWindCasters && (Math.abs((r._time ?? 0) - (r._lastShadowTime ?? -1e9)) > 1e-4 || Math.abs(windSpd - (r._lastShadowWind ?? -1)) > 1e-4);
+  const hasDynVtxCasters = (r._world?.lists?.shadow?.some((it) => it.n > 0 && it.hasDynamicVtx) ?? false)
+    || (r._world?.scatter?.some((sc) => !sc.hidden && sc.castShadow && sc.hasDynamicVtx) ?? false);
+  const timeMoved = Math.abs((r._time ?? 0) - (r._lastShadowTime ?? -1e9)) > 1e-4;
+  const windMoved = (hasWindCasters && (timeMoved || Math.abs(windSpd - (r._lastShadowWind ?? -1)) > 1e-4))
+    || (hasDynVtxCasters && timeMoved);
   // A fixed light-space projection can reuse its last depth map briefly
   // while casters move. New lighting, origin changes and manual invalidation
   // still take effect on the very next frame.
@@ -1153,9 +1155,10 @@ export function runSetMaterialTextures(w, ref, viewsMap, warn = console.warn) {
       if (u.isScatter) u.uniformGroup = m.uniformGroup;
       else if (u.group) {
         u.group.uniforms = m.uniformGroup;
-        if (u.group.items) for (const it of u.group.items) if (it.pipe === u.group.pipe) it.uniforms = m.uniformGroup;
+        if (u.group.items) for (const it of u.group.items) it.uniforms = m.uniformGroup;
       }
     }
+    if (hasFieldVertex(m.look.fieldGraph)) w.shadowVersion++;
     w.listsDirty = true;
     w.bundlesDirty = true;
   };
@@ -1319,7 +1322,11 @@ export async function runPick(r, x, y, opts = null) {
     sampleCount: 1,
     ...(opts?.layerMask != null || layerMask !== 1 || w.hasCustomLayers ? { layerMask } : null),
   });
-  r._drawScatter(p, (s) => ((s.layerMask != null && ((s.layerMask & layerMask) === 0)) ? null : s.pick), (s) => { p.setBindGroup(1, s.drawGroup); p.drawIndexedIndirect(s.draw, 0); });
+  r._drawScatter(p, (s) => ((s.layerMask != null && ((s.layerMask & layerMask) === 0)) ? null : s.pick), (s, pipe) => {
+    if (!bindPipelineGroups23(p, r._pipes, pipe, s.uniformGroup, r._bg.empty, null)) return false;
+    p.setBindGroup(1, s.drawGroup);
+    p.drawIndexedIndirect(s.draw, 0);
+  });
   for (const c of passes) {
     if (c.pipeline) {
       p.setPipeline(c.pipeline);
@@ -2999,15 +3006,16 @@ export function drawShadowOp(r, enc, slot, view, ctx, planes = null, prefiltered
   }
   const ox = r._rteActive ? r._rteOrigin[0] : 0, oy = r._rteActive ? r._rteOrigin[1] : 0, oz = r._rteActive ? r._rteOrigin[2] : 0;
   const trim = slot === 0 && r._settings.environment?.shadowBounds?.landscape && !r._working('compute').length;
+  const clipSh = r.hasClipPlanes;
   calls += r._drawScatter(
     p,
-    (s) => ((((s.obj?.shadowLayerMask ?? s.layerMask ?? 1) & shMask) === 0) || (slot === 1 && s.mesh.bounds.radius < r._farTexel * 0.5) || (shPlanes && !scatterInFrustumOp(s, shPlanes, ox, oy, oz)) ? null : s.shadow),
-    (s) => {
+    (s) => ((((s.obj?.shadowLayerMask ?? s.layerMask ?? 1) & shMask) === 0) || (slot === 1 && s.mesh.bounds.radius < r._farTexel * 0.5) || (shPlanes && !scatterInFrustumOp(s, shPlanes, ox, oy, oz)) ? null : (clipSh ? clipShadowPipe(s.shadow) : s.shadow)),
+    (s, pipe) => {
       const count = trim ? shadowDrawCount(s) : s.count;
-      if (count) {
-        p.setBindGroup(1, s.shadowGroup);
-        p.drawIndexed(s.mesh.count, count, s.mesh.firstIndex, s.mesh.baseVertex, 0);
-      }
+      if (!count) return false;
+      if (!bindPipelineGroups23(p, r._pipes, pipe, s.uniformGroup, r._bg.empty, null)) return false;
+      p.setBindGroup(1, s.shadowGroup);
+      p.drawIndexed(s.mesh.count, count, s.mesh.firstIndex, s.mesh.baseVertex, 0);
     },
   );
   if (slot < 2) for (const c of r._working('shadow')) {

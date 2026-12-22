@@ -1,6 +1,10 @@
 // @gelatin/engine/gpu/pbr-include — Shared PBR/CSM/Clustered-Lights/HDRI WGSL include (tree-shakeable for @gelatin/engine/meshlet)
 export const G0_F = `@group(0)@binding(0)var<uniform>u_frame:FrameUniforms;`;
 export const G0_FM = `${G0_F}@group(0)@binding(1)var<storage,read>materials:array<MaterialGpu>;`;
+/** True when a `defineMaterial()` field graph compiles or defines a vertex displacement stage (`g4_eval_vertex`). */
+export const hasFieldVertex = (g) => Boolean(g?.hasVertexStage || (typeof g?.wgsl === 'string' && /\bfn\s+g4_eval_vertex\b/.test(g.wgsl)));
+/** Append `Clip` to built-in (`shO`/`shSO`) or displaced field (`<id> shO`) shadow pipeline names when clip planes are active. */
+export const clipShadowPipe = (name) => (name && /^(shS?[OCD](CW)?|.+ sh[OCD](CW)?)$/.test(name) ? `${name}Clip` : name);
 
 /**
  * What a scene may use of the surface shader. The shader with all of it is built first and can draw everything; then one with only
