@@ -176,8 +176,7 @@ export function compileMeshletFieldEval(fieldOrGraph, opts = {}, vars = {}) {
     }
     if (hShC || hShR) {
       out = `${out}\nvar<private> g4_fShC:vec3f;var<private> g4_fShR:f32;var<private> g4_fShOn:bool;`
-        .replace('let ie=matExt[eB+13u];irK=ie.x;if(irK>0.001){irF=evalIrid(1.0,ie.y,nv,ie.w,F0);}}',
-          'let ie=matExt[eB+13u];irK=ie.x;if(irK>0.001){irF=evalIrid(1.0,ie.y,nv,ie.w,F0);}}if(g4_fShOn){shC=g4_fShC;shR=clamp(g4_fShR,0.07,1.0);shM=max(shC.r,max(shC.g,shC.b));}')
+        .replace('/*G4_FSH*/', 'if(g4_fShOn){shC=g4_fShC;shR=clamp(g4_fShR,0.07,1.0);shM=max(shC.r,max(shC.g,shC.b));}')
         .replaceAll('G4_KHR_EXT&&bp.shM>0.001', '(G4_KHR_EXT||g4_fShOn)&&bp.shM>0.001')
         .replaceAll('G4_KHR_EXT&&q.shM>0.001', '(G4_KHR_EXT||g4_fShOn)&&q.shM>0.001')
         .replaceAll('G4_KHR_EXT&&shM>0.001', '(G4_KHR_EXT||g4_fShOn)&&shM>0.001');
@@ -219,7 +218,7 @@ export const cutoutWgsl = (pick) => (pick ? buildMeshletCutoutPickWgsl() : build
 /** Inject lightmap WGSL for forward meshlets (supports both scene `matExt` and own `meshletMaterials` + `oA`). */
 export function injectMeshletLightmapWgsl(code) {
   if (!code || !code.includes('/*G4_LIGHTMAP*/')) return code;
-  const body = `if(G4_LIGHTMAP){if(up.r.y>0.5){let oc=u32(round(up.r.w));if(oc>0u&&oc+i.materialId<arrayLength(&meshletMaterials)){let lp=meshletMaterials[oc+i.materialId];let lF=u32(round(max(lp.baseColorRough.z,0.0)));let lO=lF&3u;let lI=lp.baseColorRough.y;let lL=i32(round(m.texMapping.x));if(lO>0u&&lL>=0&&u32(lL)+lO<textureNumLayers(oA)){let lR=lp.baseColorRough.w;let lS0=lp.metalClearcoat.zw;let lS=select(lS0,vec2f(1.0),dot(lS0,lS0)<1e-8);let lP=i.uv*lS;var lU=lP+lp.metalClearcoat.xy;if(abs(lR)>1e-6){let lc=cos(lR);let ls=sin(lR);lU=vec2f(lP.x*lc+lP.y*ls,lP.y*lc-lP.x*ls)+lp.metalClearcoat.xy;}let lC=textureSampleLevel(oA,texSampler,lU,u32(lL)+lO,0.0).rgb;let lD=al*(1.0-mt)*lC*(lI*INV_PI);if((lF&8u)!=0u){indRd=lD;}else{indRd+=lD;}}}}else{let lb=i.materialId*14u;if(lb+11u<arrayLength(&matExt)){let lF=u32(round(max(matExt[lb+3u].w,0.0)));let lO=lF&3u;let lI=matExt[lb+3u].z;let lL=i32(round(m.texMapping.x));let lEx=(mf0&16u)!=0u;let lMx=select(textureNumLayers(albedoTex),textureNumLayers(extAlbedoTex),lEx);if(lO>0u&&lL>=0&&u32(lL)+lO<lMx){let lR=matExt[lb+7u].w;let lS0=matExt[lb+11u].zw;let lS=select(lS0,vec2f(1.0),dot(lS0,lS0)<1e-8);let lP=i.uv*lS;var lU=lP+matExt[lb+9u].zw;if(abs(lR)>1e-6){let lc=cos(lR);let ls=sin(lR);lU=vec2f(lP.x*lc+lP.y*ls,lP.y*lc-lP.x*ls)+matExt[lb+9u].zw;}var lC=vec3f(0.0);if(lEx){lC=textureSampleLevel(extAlbedoTex,texSampler,lU,u32(lL)+lO,0.0).rgb;}else{lC=textureSampleLevel(albedoTex,texSampler,lU,u32(lL)+lO,0.0).rgb;}let lD=al*(1.0-mt)*lC*(lI*INV_PI);if((lF&8u)!=0u){indRd=lD;}else{indRd+=lD;}}}}}`;
+  const body = `if(G4_LIGHTMAP){if(up.r.y>0.5){let oc=u32(round(up.r.w));if(oc>0u&&oc+i.materialId<arrayLength(&meshletMaterials)){let lp=meshletMaterials[oc+i.materialId];let lF=u32(round(max(lp.baseColorRough.z,0.0)));let lO=lF&3u;let lI=lp.baseColorRough.y;let lL=i32(round(m.texMapping.x));if(lO>0u&&lL>=0&&u32(lL)+lO<textureNumLayers(oA)){let lR=lp.baseColorRough.w;let lS0=lp.metalClearcoat.zw;let lS=select(lS0,vec2f(1.0),dot(lS0,lS0)<1e-8);let lP=i.uv*lS;var lU=lP+lp.metalClearcoat.xy;if(abs(lR)>1e-6){let lc=cos(lR);let ls=sin(lR);lU=vec2f(lP.x*lc+lP.y*ls,lP.y*lc-lP.x*ls)+lp.metalClearcoat.xy;}let lC=textureSampleLevel(oA,texSampler,lU,u32(lL)+lO,0.0).rgb;let lD=al*(1.0-mt)*lC*(lI*INV_PI);if((lF&8u)!=0u){indRd=lD;}else{indRd+=lD;}}}}else{let lb=i.materialId*16u;if(lb+15u<arrayLength(&matExt)){let lF=u32(round(max(matExt[lb+3u].w,0.0)));let lO=lF&3u;let lI=matExt[lb+3u].z;let lL=i32(round(m.texMapping.x));let lEx=(mf0&16u)!=0u;let lMx=select(textureNumLayers(albedoTex),textureNumLayers(extAlbedoTex),lEx);if(lO>0u&&lL>=0&&u32(lL)+lO<lMx){let lR=matExt[lb+7u].w;let lS0=matExt[lb+11u].zw;let lS=select(lS0,vec2f(1.0),dot(lS0,lS0)<1e-8);let lP=i.uv*lS;var lU=lP+matExt[lb+9u].zw;if(abs(lR)>1e-6){let lc=cos(lR);let ls=sin(lR);lU=vec2f(lP.x*lc+lP.y*ls,lP.y*lc-lP.x*ls)+matExt[lb+9u].zw;}var lC=vec3f(0.0);if(lEx){lC=textureSampleLevel(extAlbedoTex,texSampler,lU,u32(lL)+lO,0.0).rgb;}else{lC=textureSampleLevel(albedoTex,texSampler,lU,u32(lL)+lO,0.0).rgb;}let lD=al*(1.0-mt)*lC*(lI*INV_PI);if((lF&8u)!=0u){indRd=lD;}else{indRd+=lD;}}}}}`;
   return code.replace('/*G4_LIGHTMAP*/', body);
 }
 
@@ -231,7 +230,7 @@ export function mountMeshletVisBufferImpl(visMod, id, device, queue, host, opts,
   const slab0 = multiSlab.slabs[0], field = s0.field;
   const computeTraits = () => {
     const now = snap().looks;
-    if (!now.length) return { hasPictures: true, hasCoat: true, hasAniso: true, hasSss: true, hasTriplanar: false, hasLightmap: false };
+    if (!now.length) return { hasPictures: true, hasCoat: true, hasAniso: true, hasSss: true, hasTriplanar: false, hasLightmap: false, hasKhrExt: false };
     const any = (fn) => now.some(fn);
     return {
       hasPictures: any((m) => Boolean((m.texture && m.texture !== 'none') || textureSlots.some((k) => Boolean(m[k])))),
@@ -240,6 +239,10 @@ export function mountMeshletVisBufferImpl(visMod, id, device, queue, host, opts,
       hasSss: any((m) => (m.sss ?? 0) > 0.001 || Boolean(m.fieldGraph?.wgsl?.includes('sss:'))),
       hasTriplanar: any((m) => (m.triplanar ?? 0) > 0.001),
       hasLightmap: any((m) => m.lightmapTexture != null),
+      hasKhrExt: any((m) => (m.iridescence ?? 0) > 0.001 || (m.sheenColor && (m.sheenColor[0] > 0.001 || m.sheenColor[1] > 0.001 || m.sheenColor[2] > 0.001))
+        || Math.abs((m.specularFactor ?? 1) - 1) > 1e-4
+        || (m.specularColor && (Math.abs(m.specularColor[0] - 1) > 1e-4 || Math.abs(m.specularColor[1] - 1) > 1e-4 || Math.abs(m.specularColor[2] - 1) > 1e-4))
+        || Boolean(m.sheenColorTexture || m.sheenRoughnessTexture || m.iridescenceTexture || m.iridescenceThicknessTexture || m.anisotropyTexture || m.thicknessTexture)),
     };
   };
   const vc = visMod.createVisBufferController({

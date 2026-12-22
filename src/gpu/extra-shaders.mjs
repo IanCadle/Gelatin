@@ -383,8 +383,7 @@ export function buildCustomFieldPbrWgsl(fieldWgsl, mode = 'mesh', opts = {}) {
   if (hSss) pbrInclude = pbrInclude.replace(/G4_SSS&&/g, 'true&&');
   if (hShC || hShR) {
     pbrInclude = `${pbrInclude}\nvar<private> g4_fShC:vec3f;var<private> g4_fShR:f32;var<private> g4_fShOn:bool;`
-      .replace('let ie=matExt[eB+13u];irK=ie.x;if(irK>0.001){irF=evalIrid(1.0,ie.y,nv,ie.w,F0);}}',
-        'let ie=matExt[eB+13u];irK=ie.x;if(irK>0.001){irF=evalIrid(1.0,ie.y,nv,ie.w,F0);}}if(g4_fShOn){shC=g4_fShC;shR=clamp(g4_fShR,0.07,1.0);shM=max(shC.r,max(shC.g,shC.b));}')
+      .replace('/*G4_FSH*/', 'if(g4_fShOn){shC=g4_fShC;shR=clamp(g4_fShR,0.07,1.0);shM=max(shC.r,max(shC.g,shC.b));}')
       .replaceAll('G4_KHR_EXT&&bp.shM>0.001', '(G4_KHR_EXT||g4_fShOn)&&bp.shM>0.001')
       .replaceAll('G4_KHR_EXT&&q.shM>0.001', '(G4_KHR_EXT||g4_fShOn)&&q.shM>0.001')
       .replaceAll('G4_KHR_EXT&&shM>0.001', '(G4_KHR_EXT||g4_fShOn)&&shM>0.001');
@@ -663,6 +662,9 @@ var rg=clamp(m.baseColorRough.w*select(select(1.0,mix(0.65,1.35,to.g),ht),to.g,e
 let mt=clamp(m.metalClearcoat.x*select(select(1.0,mix(0.88,1.06,to.b),ht&&m.metalClearcoat.x>0.5),to.b,ex&&ht),0.0,1.0);
 let cv=select(clamp(i.attr.y,0.05,1.0),1.0,(xF&8388608u)!=0u&&i.attr.w< -0.5);let ao=clamp(mix(1.0,to.r,clamp(m.wearCavity.w,0.0,1.0))*mix(1.0,cv,clamp(m.wearCavity.y,0.0,1.0)),0.1,1.0);
 var em=m.emissiveStrength.rgb*m.emissiveStrength.w;if(useBvl){em+=al*(1.0-mt)*i.vCol.rgb*INV_PI;}
+if(G4_KHR_EXT&&ht){let kb=i.materialId*16u;if(kb+15u<arrayLength(&matExt)){let kf=u32(round(max(matExt[kb+15u].x,0.0)));let shO=kf&3u;let irO=(kf>>2u)&3u;let mid=i.materialId;
+if(shO>0u){let aMx=select(textureNumLayers(albedoTex),textureNumLayers(extAlbedoTex),uExt);if(lu+shO<aMx){let shS=select(0u,5u,(kf&256u)!=0u);let shT=select(10u,9u,(kf&16u)!=0u);let gxS=matSlotUvD(ux,us,mid,shS);let gyS=matSlotUvD(uy,us,mid,shS);let uvS=matSlotUv(slotPick(i.uv,i.uv1,mid,shT),us,mid,shS,max(max(abs(gxS.x),abs(gxS.y)),max(abs(gyS.x),abs(gyS.y))));var s0:vec4f;if(uExt){s0=textureSampleGrad(extAlbedoTex,texSampler,uvS,lu+shO,gxS,gyS);}else{s0=textureSampleGrad(albedoTex,texSampler,uvS,lu+shO,gxS,gyS);}g4_shMap=vec4f(select(vec3f(1.0),s0.rgb,(kf&16u)!=0u),select(1.0,s0.a,(kf&32u)!=0u));}}
+if(irO>0u){let oMx=select(textureNumLayers(ormTex),textureNumLayers(extOrmTex),uExt);if(lu+irO<oMx){let irS=select(0u,5u,(kf&512u)!=0u);let irT=select(12u,11u,(kf&64u)!=0u);let gxI=matSlotUvD(ux,us,mid,irS);let gyI=matSlotUvD(uy,us,mid,irS);let uvI=matSlotUv(slotPick(i.uv,i.uv1,mid,irT),us,mid,irS,max(max(abs(gxI.x),abs(gxI.y)),max(abs(gyI.x),abs(gyI.y))));var o0:vec4f;if(uExt){o0=textureSampleGrad(extOrmTex,texSampler,uvI,lu+irO,gxI,gyI);}else{o0=textureSampleGrad(ormTex,texSampler,uvI,lu+irO,gxI,gyI);}g4_irMap=vec2f(select(1.0,o0.r,(kf&64u)!=0u),select(1.0,o0.g,(kf&128u)!=0u));}}}}
 let pv=PbrVsOut(i.clip,i.worldPos,i.worldNorm,i.uv,i.attr,i.worldRad,i.materialId,i.pickId,i.instSeed);
 let cr0=clamp(m.metalClearcoat.z,0.02,0.95);let res=shadePbrSurfaceEx(pv,m,Ng,N,dx,dy,ux,uy,al,sqrt(clamp(rg*rg+gAa,0.0009,0.9604)),mt,m.metalClearcoat.y,sqrt(clamp(cr0*cr0+gAa,0.0004,0.9025)),ao,em,vT,vB,hasVT,vec3f(1.0,0.5,1.0));
 return MrtOut(${vals});}

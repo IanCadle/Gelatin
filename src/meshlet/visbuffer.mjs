@@ -444,6 +444,23 @@ const VISBUF_SHADE_BODY = `
         let cn = recN(vNrm(muv, lu + 1u, gx, gy, mf).xy);
         g4_cc = vec4f(safeNormalize(cotF(Ng, dx, dy, gx, gy) * vec3f(cn.xy, max(cn.z, 0.05)), Ng), 0.0);
       }
+      if (G4_KHR_EXT && u_vis.cfg.y == 0u) {
+        let kb = matId * 16u;
+        if (kb + 15u < arrayLength(&matExt)) {
+          let kf = u32(round(max(matExt[kb + 15u].x, 0.0)));
+          let shO = kf & 3u;
+          let irO = (kf >> 2u) & 3u;
+          let uExt = (mf & 16u) != 0u;
+          if (shO > 0u && lu + shO < select(textureNumLayers(albedoTex), textureNumLayers(extAlbedoTex), uExt)) {
+            let s0 = vAlb(muv, lu + shO, gx, gy, mf);
+            g4_shMap = vec4f(select(vec3f(1.0), s0.rgb, (kf & 16u) != 0u), select(1.0, s0.a, (kf & 32u) != 0u));
+          }
+          if (irO > 0u && lu + irO < select(textureNumLayers(ormTex), textureNumLayers(extOrmTex), uExt)) {
+            let o0 = vOrm(muv, lu + irO, gx, gy, mf & ~128u);
+            g4_irMap = vec2f(select(1.0, o0.r, (kf & 64u) != 0u), select(1.0, o0.g, (kf & 128u) != 0u));
+          }
+        }
+      }
     }
     let icr = unpack4x8unorm(ipX);
     let imt = unpack4x8unorm(ipY);
@@ -643,7 +660,7 @@ export function createVisBufferController({
 
   const injectVisLightmapWgsl = (code) => {
     if (!code || !code.includes('/*G4_LIGHTMAP*/')) return code;
-    const body = `if(G4_LIGHTMAP){if(u_vis.cfg.y!=0u){let oc=u_vis.pass2Base.y;if(oc>0u){let lp=readMaterialPacked(u_vis.dynOff.w,oc+i.materialId);let lF=u32(round(max(lp.baseColorRough.z,0.0)));let lO=lF&3u;let lI=lp.baseColorRough.y;let lL=i32(round(m.texMapping.x));if(lO>0u&&lL>=0&&u32(lL)+lO<textureNumLayers(ownAlbedoTex)){let lR=lp.baseColorRough.w;let lS0=lp.metalClearcoat.zw;let lS=select(lS0,vec2f(1.0),dot(lS0,lS0)<1e-8);let lP=i.uv*lS;var lU=lP+lp.metalClearcoat.xy;if(abs(lR)>1e-6){let lc=cos(lR);let ls=sin(lR);lU=vec2f(lP.x*lc+lP.y*ls,lP.y*lc-lP.x*ls)+lp.metalClearcoat.xy;}let lC=textureSampleLevel(ownAlbedoTex,texSampler,lU,u32(lL)+lO,0.0).rgb;let lD=al*(1.0-mt)*lC*(lI*INV_PI);if((lF&8u)!=0u){indRd=lD;}else{indRd+=lD;}}}}else{let lb=i.materialId*14u;if(lb+11u<arrayLength(&matExt)){let lF=u32(round(max(matExt[lb+3u].w,0.0)));let lO=lF&3u;let lI=matExt[lb+3u].z;let lL=i32(round(m.texMapping.x));let lEx=(mf0&16u)!=0u;let lMx=select(textureNumLayers(albedoTex),textureNumLayers(extAlbedoTex),lEx);if(lO>0u&&lL>=0&&u32(lL)+lO<lMx){let lR=matExt[lb+7u].w;let lS0=matExt[lb+11u].zw;let lS=select(lS0,vec2f(1.0),dot(lS0,lS0)<1e-8);let lP=i.uv*lS;var lU=lP+matExt[lb+9u].zw;if(abs(lR)>1e-6){let lc=cos(lR);let ls=sin(lR);lU=vec2f(lP.x*lc+lP.y*ls,lP.y*lc-lP.x*ls)+matExt[lb+9u].zw;}var lC=vec3f(0.0);if(lEx){lC=textureSampleLevel(extAlbedoTex,texSampler,lU,u32(lL)+lO,0.0).rgb;}else{lC=textureSampleLevel(albedoTex,texSampler,lU,u32(lL)+lO,0.0).rgb;}let lD=al*(1.0-mt)*lC*(lI*INV_PI);if((lF&8u)!=0u){indRd=lD;}else{indRd+=lD;}}}}}`;
+    const body = `if(G4_LIGHTMAP){if(u_vis.cfg.y!=0u){let oc=u_vis.pass2Base.y;if(oc>0u){let lp=readMaterialPacked(u_vis.dynOff.w,oc+i.materialId);let lF=u32(round(max(lp.baseColorRough.z,0.0)));let lO=lF&3u;let lI=lp.baseColorRough.y;let lL=i32(round(m.texMapping.x));if(lO>0u&&lL>=0&&u32(lL)+lO<textureNumLayers(ownAlbedoTex)){let lR=lp.baseColorRough.w;let lS0=lp.metalClearcoat.zw;let lS=select(lS0,vec2f(1.0),dot(lS0,lS0)<1e-8);let lP=i.uv*lS;var lU=lP+lp.metalClearcoat.xy;if(abs(lR)>1e-6){let lc=cos(lR);let ls=sin(lR);lU=vec2f(lP.x*lc+lP.y*ls,lP.y*lc-lP.x*ls)+lp.metalClearcoat.xy;}let lC=textureSampleLevel(ownAlbedoTex,texSampler,lU,u32(lL)+lO,0.0).rgb;let lD=al*(1.0-mt)*lC*(lI*INV_PI);if((lF&8u)!=0u){indRd=lD;}else{indRd+=lD;}}}}else{let lb=i.materialId*16u;if(lb+15u<arrayLength(&matExt)){let lF=u32(round(max(matExt[lb+3u].w,0.0)));let lO=lF&3u;let lI=matExt[lb+3u].z;let lL=i32(round(m.texMapping.x));let lEx=(mf0&16u)!=0u;let lMx=select(textureNumLayers(albedoTex),textureNumLayers(extAlbedoTex),lEx);if(lO>0u&&lL>=0&&u32(lL)+lO<lMx){let lR=matExt[lb+7u].w;let lS0=matExt[lb+11u].zw;let lS=select(lS0,vec2f(1.0),dot(lS0,lS0)<1e-8);let lP=i.uv*lS;var lU=lP+matExt[lb+9u].zw;if(abs(lR)>1e-6){let lc=cos(lR);let ls=sin(lR);lU=vec2f(lP.x*lc+lP.y*ls,lP.y*lc-lP.x*ls)+matExt[lb+9u].zw;}var lC=vec3f(0.0);if(lEx){lC=textureSampleLevel(extAlbedoTex,texSampler,lU,u32(lL)+lO,0.0).rgb;}else{lC=textureSampleLevel(albedoTex,texSampler,lU,u32(lL)+lO,0.0).rgb;}let lD=al*(1.0-mt)*lC*(lI*INV_PI);if((lF&8u)!=0u){indRd=lD;}else{indRd+=lD;}}}}}`;
     return code.replace('/*G4_LIGHTMAP*/', body);
   };
   const syncDdgiModuleCache = (wantLm = false) => {
@@ -733,7 +750,7 @@ export function createVisBufferController({
       SHADOW: (renderer?.shadowsEnabled ?? true) && (env ? (env.shadowStrength ?? 0) > 0.001 : true),
       LAMPS: lc > 0, MANY_LAMPS: lc > 8, LAMP_SHADOWS: (renderer?.localShadowCount ?? 0) > 0,
       PICTURES: mt ? Boolean(mt.hasPictures) : true, COAT: mt ? Boolean(mt.hasCoat) : true, ANISO: mt ? Boolean(mt.hasAniso) : true,
-      SSS: mt ? Boolean(mt.hasSss) : true, TRIPLANAR: Boolean(mt?.hasTriplanar), VIEWS: Boolean(renderer?.aovMode),
+      SSS: mt ? Boolean(mt.hasSss) : true, TRIPLANAR: Boolean(mt?.hasTriplanar), KHR_EXT: Boolean(mt?.hasKhrExt), VIEWS: Boolean(renderer?.aovMode),
       DDGI: Boolean(renderer?.ddgiEnabled), CLIP: Boolean(renderer?.hasClipPlanes), LIGHTMAP: Boolean(mt?.hasLightmap),
     });
     return { bits, constants: traitConstants(bits), hasLightmap: Boolean(mt?.hasLightmap) };

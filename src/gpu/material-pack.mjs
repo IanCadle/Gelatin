@@ -1,8 +1,8 @@
 // A resolved material (what normalizeMaterial() returns) -> the numbers the shaders read.
 import { clamp, resolveTextureLayer, TEXTURE_SLOTS } from '../core/index.mjs';
 
-/** Byte size of one `matExt` entry (14 vec4f = 56 floats = 224 bytes): 6 per-slot UV transforms + sheen + iridescence. */
-export const MAT_EXT_FLOATS = 56;
+/** Byte size of one `matExt` entry (16 vec4f = 64 floats = 256 bytes): 6 per-slot UV transforms + sheen + iridescence + specular + KHR texture flags. */
+export const MAT_EXT_FLOATS = 64;
 export const MAT_EXT_BYTES = MAT_EXT_FLOATS * 4;
 
 /**
@@ -40,15 +40,26 @@ function slotXf(m, key) {
     const off = t.uvOffset ?? [0, 0], sc = typeof t.uvScale === 'number' ? [t.uvScale, t.uvScale] : (t.uvScale ?? [1, 1]), r = t.uvRotation ?? 0;
     return [off[0] || 0, off[1] || 0, sc[0] ?? 1, sc[1] ?? 1, Math.cos(r), Math.sin(r)];
   }
-  if (t && t.index !== undefined && (key === 'anisotropyTexture' || key === 'thicknessTexture')) return [0, 0, 1, 1, 1, 0];
+  if (t && t.index !== undefined && (key === 'anisotropyTexture' || key === 'thicknessTexture' || key === 'sheenColorTexture' || key === 'sheenRoughnessTexture' || key === 'iridescenceTexture' || key === 'iridescenceThicknessTexture')) return [0, 0, 1, 1, 1, 0];
   return [m.uvOffset[0], m.uvOffset[1], m.uvScale[0], m.uvScale[1], Math.cos(m.uvRotation), Math.sin(m.uvRotation)];
 }
 
-/** Write per-slot texture transforms, wrap modes, UV set bits, lightmap, sprite, sheen & iridescence: 224 bytes (56 floats) at `out[o]`. */
+/** Write per-slot texture transforms, wrap modes, UV set bits, lightmap, sprite, sheen, iridescence & specular: 256 bytes (64 floats) at `out[o]`. */
 export function packMaterialExt(m, out, o = 0, { images = null } = {}) {
+  const slot5Key = m.layer === 'glass'
+    ? (m.thicknessTexture ? 'thicknessTexture' : m.iridescenceTexture ? 'iridescenceTexture' : m.iridescenceThicknessTexture ? 'iridescenceThicknessTexture' : 'transmissionTexture')
+    : (m.anisotropyTexture ? 'anisotropyTexture'
+      : m.clearcoatNormalTexture ? 'clearcoatNormalTexture'
+      : m.sheenColorTexture ? 'sheenColorTexture'
+      : m.sheenRoughnessTexture ? 'sheenRoughnessTexture'
+      : m.iridescenceTexture ? 'iridescenceTexture'
+      : m.iridescenceThicknessTexture ? 'iridescenceThicknessTexture'
+      : 'transmissionTexture');
+  const slot5Owner = (slot5Key === 'sheenColorTexture' || slot5Key === 'sheenRoughnessTexture') ? 'sheen'
+    : (slot5Key === 'iridescenceTexture' || slot5Key === 'iridescenceThicknessTexture') ? 'irid' : '';
   const slots = [
     'baseColorTexture', 'normalTexture', 'metallicRoughnessTexture', 'occlusionTexture', 'emissiveTexture',
-    m.layer === 'glass' ? (m.thicknessTexture ? 'thicknessTexture' : 'transmissionTexture') : (m.anisotropyTexture ? 'anisotropyTexture' : (m.clearcoatNormalTexture ? 'clearcoatNormalTexture' : 'transmissionTexture')),
+    slot5Key,
   ].map((k) => slotXf(m, k));
   const s0 = slots[0];
   let diff = 0;
@@ -74,11 +85,24 @@ export function packMaterialExt(m, out, o = 0, { images = null } = {}) {
   out[o + 46] = (typeof lmS === 'number' ? lmS : lmS?.[0]) ?? 1; out[o + 47] = (typeof lmS === 'number' ? lmS : lmS?.[1]) ?? 1;
   const shC = m.sheenColor ?? shX?.sheenColorFactor ?? [0, 0, 0], shR = Number(m.sheenRoughness ?? shX?.sheenRoughnessFactor ?? 0) || 0;
   const irRng = m.iridescenceThicknessRange ?? [irX?.iridescenceThicknessMinimum ?? 100, irX?.iridescenceThicknessMaximum ?? 400];
+  const spX = ex?.KHR_materials_specular, spC = m.specularColor ?? spX?.specularColorFactor;
+  const spFRaw = m.specularFactor ?? spX?.specularFactor;
+  const spF = clamp(Number.isFinite(spFRaw) ? Number(spFRaw) : 1, 0, 1);
+  const spCR = Number.isFinite(spC?.[0]) ? Math.max(0, Number(spC[0])) : 1;
+  const spCG = Number.isFinite(spC?.[1]) ? Math.max(0, Number(spC[1])) : 1;
+  const spCB = Number.isFinite(spC?.[2]) ? Math.max(0, Number(spC[2])) : 1;
+  const shOff = images?.sheenOffset ?? 0, irOff = images?.iridOffset ?? 0;
+  const khrTexFlags = (shOff & 3) | ((irOff & 3) << 2)
+    | (images?.hasSheenColor ? 16 : 0) | (images?.hasSheenRough ? 32 : 0)
+    | (images?.hasIridTex ? 64 : 0) | (images?.hasIridThick ? 128 : 0)
+    | (slot5Owner === 'sheen' ? 256 : 0) | (slot5Owner === 'irid' ? 512 : 0);
   out.set([
     shC[0] || 0, shC[1] || 0, shC[2] || 0, shR,
     clamp(Number(m.iridescence ?? irX?.iridescenceFactor ?? 0) || 0, 0, 1),
     Math.max(1, Number(m.iridescenceIor ?? irX?.iridescenceIor ?? 1.3) || 1.3),
     irRng[0] ?? 100, irRng[1] ?? 400,
+    spCR, spCG, spCB, spF,
+    khrTexFlags, 0, 0, 0,
   ], o + 48);
   return out;
 }

@@ -443,7 +443,7 @@ export class GpuScene extends LiveScene {
     // Eagerly declare PICTURES/KHR_EXT traits whenever referenced so frame 0 compiles trimmed pipelines ONCE.
     const hasTex = Boolean(m.textures || m.look.texture !== null || TEXTURE_SLOTS.some((k) => m.look[k] != null));
     if (hasTex) this.traits |= traitBits({ PICTURES: true });
-    if (m.look.anisotropyTexture != null || m.look.thicknessTexture != null) this.traits |= traitBits({ KHR_EXT: true });
+    if (m.look.anisotropyTexture != null || m.look.thicknessTexture != null || m.look.sheenColorTexture != null || m.look.sheenRoughnessTexture != null || m.look.iridescenceTexture != null || m.look.iridescenceThicknessTexture != null) this.traits |= traitBits({ KHR_EXT: true });
     if (before || hasTex) this.texturesDirty = true;
   }
 
@@ -561,11 +561,15 @@ export class GpuScene extends LiveScene {
   hasSimpleMaterials() {
     for (const m of this.bySource.values()) {
       if (m.users <= 0 && !m.declared) continue;
-      const l = m.look, em = l?.emissive, sh = l?.sheenColor;
+      const l = m.look, em = l?.emissive, sh = l?.sheenColor, sp = l?.specularColor;
       if (!l || l.fieldGraph || l.shadowCatcher || l.wind > 1e-5 || l.edgeWear > 1e-4 || l.cavityDarken > 1e-4
           || (em && l.emissiveIntensity > 1e-4 && (em[0] > 1e-5 || em[1] > 1e-5 || em[2] > 1e-5))
           || l.unlit || l.doubleSided || (l.sheen ?? 0) > 1e-4 || (sh && (sh[0] > 1e-4 || sh[1] > 1e-4 || sh[2] > 1e-4))
-          || (l.iridescence ?? 0) > 1e-4 || l.anisotropyTexture || l.thicknessTexture || l.bakedVertexLight || l.vertexIrradiance || l.hashedAlpha
+          || (l.iridescence ?? 0) > 1e-4 || l.anisotropyTexture || l.thicknessTexture
+          || l.sheenColorTexture || l.sheenRoughnessTexture || l.iridescenceTexture || l.iridescenceThicknessTexture
+          || Math.abs((l.specularFactor ?? 1) - 1) > 1e-4
+          || (sp && (Math.abs((sp[0] ?? 1) - 1) > 1e-4 || Math.abs((sp[1] ?? 1) - 1) > 1e-4 || Math.abs((sp[2] ?? 1) - 1) > 1e-4))
+          || l.bakedVertexLight || l.vertexIrradiance || l.hashedAlpha
           || l.lightmapUv1 || l.depthTest === false || l.depthWrite != null || l.colorWrite === false || l.blending !== 'normal'
           || l.blend || l.wireframe || l.billboard || l.stencil || l.polygonOffset || l.clipPlanes?.length > 0
           || l.geometricAA === false || l.clearcoatMode === 'additive' || l.relief === 'pom'
