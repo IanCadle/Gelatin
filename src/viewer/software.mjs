@@ -311,6 +311,7 @@ export function renderSoftware(input, camera = null, opts = {}) {
   };
   const fieldInput = {
     pos: [0, 0, 0], normal: [0, 0, 0], uv: [0, 0], uv1: [0, 0], tangent: [0, 0, 0, 0], localPos: [0, 0, 0], vertexScalar: 0,
+    dpPos: [0, 0, 0], dpUv: [0, 0], dpLocalPos: [0, 0, 0],
     time, curvature: 0, cavity: 1, thickness: 1, viewDir: [0, 0, 1], cameraPos: cam.eye, uniforms: null, sampleTexture: null, loadTexture: null,
   };
   const fieldExt = { coatRough: 0.05, coatIor: 1.5, coatNormal: null, thickness: null, specular: 1, sss: 0, sheenColor: null, sheenRough: 0.5 };
@@ -536,6 +537,10 @@ export function renderSoftware(input, camera = null, opts = {}) {
     let r1 = dx20 * (sy0 - yd) - dy20 * (sx0 - xd);
     let r2 = dx01 * (sy0 - ya) - dy01 * (sx0 - xa);
     const za = data[a + 2], zb = data[b + 2], zd = data[d + 2];
+    const wantBl = Boolean(item.material.fieldGraph?.bandLimit && item.material.fieldGraph?.cpu);
+    const wA = isOrtho ? invArea : waA, wB = isOrtho ? invArea : wbA, wD = isOrtho ? invArea : wdA;
+    const dqax = -dy12 * wA, dqbx = -dy20 * wB, dqdx = -dy01 * wD, dSx = isOrtho ? 0 : (dqax + dqbx + dqdx);
+    const dqay = dx12 * wA, dqby = dx20 * wB, dqdy = dx01 * wD, dSy = isOrtho ? 0 : (dqay + dqby + dqdy);
     let hasT = false;
     if (item.material.fieldGraph?.cpu || item.ccNormImg) {
       const du1 = data[b + 10] - data[a + 10], dv1 = data[b + 11] - data[a + 11], du2 = data[d + 10] - data[a + 10], dv2 = data[d + 11] - data[a + 11], det = du1 * dv2 - dv1 * du2;
@@ -564,6 +569,18 @@ export function renderSoftware(input, camera = null, opts = {}) {
         const pixel = rowPix + x;
         if (distance < nearZ || (!noDepth && distance >= depth[pixel])) continue;
         for (let k = 4; k < STRIDE; k++) P[k] = fa * data[a + k] + fb * data[b + k] + fd * data[d + k];
+        if (wantBl) {
+          const sd = isOrtho ? 1 : distance;
+          const fxA = (dqax - fa * dSx) * sd, fxB = (dqbx - fb * dSx) * sd, fxD = (dqdx - fd * dSx) * sd;
+          const fyA = (dqay - fa * dSy) * sd, fyB = (dqby - fb * dSy) * sd, fyD = (dqdy - fd * dSy) * sd;
+          for (let k = 0; k < 3; k++) {
+            fieldInput.dpPos[k] = Math.hypot(fxA * data[a + 4 + k] + fxB * data[b + 4 + k] + fxD * data[d + 4 + k], fyA * data[a + 4 + k] + fyB * data[b + 4 + k] + fyD * data[d + 4 + k]);
+            fieldInput.dpLocalPos[k] = Math.hypot(fxA * data[a + LPOS + k] + fxB * data[b + LPOS + k] + fxD * data[d + LPOS + k], fyA * data[a + LPOS + k] + fyB * data[b + LPOS + k] + fyD * data[d + LPOS + k]);
+          }
+          for (let k = 0; k < 2; k++) {
+            fieldInput.dpUv[k] = Math.hypot(fxA * data[a + 10 + k] + fxB * data[b + 10 + k] + fxD * data[d + 10 + k], fyA * data[a + 10 + k] + fyB * data[b + 10 + k] + fyD * data[d + 10 + k]);
+          }
+        }
         const cover = shade(item, copy, kind, isBack, x, y, noDepth ? nearZ : distance, hasT);
         if (cover === 0) continue;
         blendPixel(picture, pixel * 3, c, cover, item.material.blending);

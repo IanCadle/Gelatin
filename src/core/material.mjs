@@ -16,7 +16,7 @@ export const MATERIAL_KEYS = /* @__PURE__ */ new Set([
 ]);
 
 // Only defineMaterial() writes these, next to the fieldGraph they describe.
-const FIELD_KEYS = ['kind', 'height', 'hash', 'isDynamic', 'estimatedCost', 'normalSpace'];
+const FIELD_KEYS = ['kind', 'height', 'hash', 'isDynamic', 'estimatedCost', 'normalSpace', 'bandLimit'];
 /** The keys `m` may have: those of a material, and for a defineMaterial() result its own as well. */
 export const materialKeysFor = (m) => (m?.fieldGraph != null ? new Set([...MATERIAL_KEYS, ...FIELD_KEYS]) : MATERIAL_KEYS);
 

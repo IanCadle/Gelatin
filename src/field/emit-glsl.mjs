@@ -2,6 +2,10 @@
 // with tree-shaken helpers (PCG3D/2D, Quilez Voronoi, unrolled fbm/ridged) matching WGSL and CPU JS 1:1.
 
 import { analyzeFieldGraph, fmtFloat, tagComment } from './ast.mjs';
+import {
+  BL_OPS, BL_HELPER_ORDER, planBandLimit, addBandLimitHelpers, emitBandLimitCall,
+  emitFwExpr, emitScalarFw, emitLostVarExpr, buildBandLimitHelper,
+} from './band-limit.mjs';
 
 const GLSL_TYPE = /* @__PURE__ */ Object.freeze({
   f32: 'float',
@@ -451,19 +455,31 @@ export function fmtGlslLiteral(type, val) {
 export function collectGlslHelpers(usedHelpers) {
   const names = [];
   const blocks = [];
+  const emitted = new Set();
   for (const hKey of GLSL_HELPER_ORDER) {
     if (usedHelpers.has(hKey)) {
       names.push(hKey);
       blocks.push(GLSL_HELPERS[hKey]);
+      emitted.add(hKey);
+    }
+  }
+  for (const hKey of BL_HELPER_ORDER) {
+    if (usedHelpers.has(hKey)) {
+      const code = buildBandLimitHelper(hKey, 'glsl');
+      if (code) {
+        names.push(hKey);
+        blocks.push(code);
+        emitted.add(hKey);
+      }
     }
   }
   const dynKeys = [];
   for (const hKey of usedHelpers) {
-    if (!Object.hasOwn(GLSL_HELPERS, hKey)) dynKeys.push(hKey);
+    if (!emitted.has(hKey)) dynKeys.push(hKey);
   }
   dynKeys.sort();
   for (const hKey of dynKeys) {
-    const fnCode = buildUnrolledFractalGlsl(hKey);
+    const fnCode = buildUnrolledFractalGlsl(hKey) ?? buildBandLimitHelper(hKey, 'glsl');
     if (fnCode) {
       names.push(hKey);
       blocks.push(fnCode);
@@ -585,10 +601,33 @@ export function emitGLSL(exprOrMaterial, opts = {}) {
   const includeHeader = Boolean(opts.includeHeader || opts.standalone);
   const debugComments = opts.release ? false : (opts.debugComments !== false);
   const fnName = opts.fnName ?? (graph.isMaterial ? 'g4_eval_material' : 'g4_eval_field');
+  const bandLimit = Boolean(opts.bandLimit);
+  const bumpScale = opts.bumpScale !== undefined ? Math.max(0, Number(opts.bumpScale) || 0) : 0.35;
+  const blPlan = bandLimit ? planBandLimit(graph, { bumpScale }) : null;
+  const useBl = Boolean(blPlan?.hasAny);
 
-  const canPosOnly = !graph.isMaterial &&
+  const canPosOnly = !graph.isMaterial && !useBl &&
     Array.from(graph.usedInputs).every((inp) => inp === 'pos');
   const inputMode = (opts.inputMode === 'posOnly' && canPosOnly) ? 'posOnly' : 'struct';
+
+  const helperSet = new Set(graph.usedHelpers);
+  if (useBl) {
+    const keepUnfiltered = new Set();
+    for (const node of graph.topoNodes) {
+      if (blPlan.blNodeKeys.has(node.key)) {
+        addBandLimitHelpers(helperSet, node, { isAd: false, hasLostVar: blPlan.heightVarKeys.has(node.key) });
+      } else if (BL_OPS.has(node.op)) {
+        if (node.op === 'checker') keepUnfiltered.add('checker');
+        else if (node.op === 'fbm' || node.op === 'fbm2D' || node.op === 'ridged' || node.op === 'ridged2D') {
+          keepUnfiltered.add(`${node.op === 'fbm2D' ? 'fbm2d' : node.op === 'ridged2D' ? 'ridged2d' : node.op}_${node.value.octaves}`);
+        }
+      }
+      if (blPlan.hasFwKeys.has(node.key) && BL_OPS.has(node.op)) helperSet.add('bl_fade');
+    }
+    for (const h of [...helperSet]) {
+      if ((h === 'checker' || /^(fbm2d|ridged2d|fbm|ridged)_\d+$/.test(h)) && !keepUnfiltered.has(h)) helperSet.delete(h);
+    }
+  }
 
   const sections = [];
 
@@ -601,6 +640,11 @@ export function emitGLSL(exprOrMaterial, opts = {}) {
       let extraIn = '';
       for (const [k, gt] of [['tangent', 'vec4'], ['uv1', 'vec2'], ['localPos', 'vec3'], ['vertexScalar', 'float']]) {
         if (graph.usedInputs.has(k)) extraIn += `  ${gt} ${k};\n`;
+      }
+      if (useBl) {
+        if (blPlan.needDpPos) extraIn += '  vec3 dpPos;\n';
+        if (blPlan.needDpUv) extraIn += '  vec2 dpUv;\n';
+        if (blPlan.needDpLocalPos) extraIn += '  vec3 dpLocalPos;\n';
       }
       sections.push(extraIn ? FIELD_INPUT_STRUCT.replace('};', `${extraIn}};`) : FIELD_INPUT_STRUCT);
     }
@@ -621,8 +665,8 @@ export function emitGLSL(exprOrMaterial, opts = {}) {
     }
   }
 
-  // Tree-shaken GLSL helpers (static + unrolled fractals)
-  const { names: emittedHelperNames, blocks: helperBlocks } = collectGlslHelpers(graph.usedHelpers);
+  // Tree-shaken GLSL helpers (static + unrolled fractals + band-limit helpers)
+  const { names: emittedHelperNames, blocks: helperBlocks } = collectGlslHelpers(helperSet);
   if (helperBlocks.length > 0) {
     sections.push(helperBlocks.join('\n\n'));
   }
@@ -636,8 +680,38 @@ export function emitGLSL(exprOrMaterial, opts = {}) {
   };
 
   const lines = [];
+  const fwCache = new Map();
+  const lvCache = new Map();
+  let fwIdx = 0;
+  let lvIdx = 0;
+  if (useBl && blPlan.hasLostBump) {
+    const dpP = blPlan.needDpPos ? 'max(inp.dpPos.x, max(inp.dpPos.y, inp.dpPos.z))' : '0.0';
+    const dpU = blPlan.needDpUv ? 'max(inp.dpUv.x, inp.dpUv.y)' : '0.0';
+    const dpL = blPlan.needDpLocalPos ? 'max(inp.dpLocalPos.x, max(inp.dpLocalPos.y, inp.dpLocalPos.z))' : '0.0';
+    lines.push(`  float _bl_dpP = ${dpP};`);
+    let refExpr = '_bl_dpP';
+    if (blPlan.needDpUv || blPlan.needDpLocalPos) {
+      const fb = blPlan.needDpUv && blPlan.needDpLocalPos
+        ? `((${dpU} > 1e-6) ? (${dpU}) : (${dpL}))`
+        : (blPlan.needDpUv ? dpU : dpL);
+      refExpr = `((_bl_dpP > 1e-6) ? _bl_dpP : (${fb}))`;
+    }
+    lines.push(`  float _bl_dpRef = ${refExpr};`);
+  }
+  const hasFw = (c) => Boolean(useBl && blPlan.hasFwKeys.has(c.key) && fwCache.has(c.key));
+  const fwRef = (c) => fwCache.get(c.key);
+  const hasLv = (c) => Boolean(useBl && blPlan.heightVarKeys.has(c.key) && lvCache.has(c.key));
+  const lvRef = (c) => lvCache.get(c.key);
+
   for (const node of graph.topoNodes) {
-    const code = emitNodeExprGlsl(node, ref, inputMode);
+    let code;
+    if (useBl && blPlan.blNodeKeys.has(node.key)) {
+      const a0 = node.args[0];
+      const fwArg0 = fwRef(a0);
+      code = emitBandLimitCall(node, ref(a0), fwArg0, emitScalarFw(fwArg0, a0.type, 'glsl'), false);
+    } else {
+      code = emitNodeExprGlsl(node, ref, inputMode);
+    }
     const varName = graph.boundVars.get(node.key);
     if (varName) {
       if (debugComments) {
@@ -649,6 +723,22 @@ export function emitGLSL(exprOrMaterial, opts = {}) {
     } else {
       exprCache.set(node.key, code);
     }
+    if (useBl && blPlan.hasFwKeys.has(node.key)) {
+      const fwCode = emitFwExpr(node, 'glsl', fwRef, ref, hasFw);
+      if (node.op === 'input') {
+        fwCache.set(node.key, fwCode);
+      } else {
+        const fn = `_fw${fwIdx++}`;
+        lines.push(`  ${GLSL_TYPE[node.type]} ${fn} = ${fwCode};`);
+        fwCache.set(node.key, fn);
+      }
+    }
+    if (useBl && blPlan.heightVarKeys.has(node.key)) {
+      const lvCode = emitLostVarExpr(node, 'glsl', lvRef, ref, hasLv, (c) => emitScalarFw(fwRef(c), c.type, 'glsl'), '_bl_dpRef');
+      const ln = `_lv${lvIdx++}`;
+      lines.push(`  float ${ln} = ${lvCode};`);
+      lvCache.set(node.key, ln);
+    }
   }
 
   const params = [];
@@ -658,7 +748,13 @@ export function emitGLSL(exprOrMaterial, opts = {}) {
   if (graph.isMaterial) {
     lines.push('  G4MaterialOut outMat;');
     for (const r of graph.rootEntries) {
-      lines.push(`  outMat.${r.name} = ${ref(r.expr)};`);
+      if (r.name === 'roughness' && useBl && blPlan.hasLostBump) {
+        lines.push(`  float _bl_r0 = ${ref(r.expr)};`);
+        lines.push(`  float _bl_lostR = min(${lvRef(graph.channels.height)} * ${fmtFloat(bumpScale * bumpScale)}, 0.72);`);
+        lines.push('  outMat.roughness = (_bl_lostR > 0.0) ? sqrt(clamp(_bl_r0 * _bl_r0 + _bl_lostR, 0.0, 0.9604)) : _bl_r0;');
+      } else {
+        lines.push(`  outMat.${r.name} = ${ref(r.expr)};`);
+      }
     }
     lines.push('  return outMat;');
     sections.push(`G4MaterialOut ${fnName}(${params.join(', ')}) {\n${lines.join('\n')}\n}`);

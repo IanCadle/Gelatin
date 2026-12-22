@@ -737,12 +737,15 @@ export const glFieldFs = (source, fields, extSpecs = null, opts = null) => {
   const worldN = opts?.normalSpace === 'world';
   const inBody = /\bstruct\s+G4FieldInput\s*\{([^}]*)\}/.exec(s)?.[1] ?? '';
   const outBody = /\bstruct\s+G4MaterialOut\s*\{([^}]*)\}/.exec(s)?.[1] ?? '';
+  const hasIn = (k) => new RegExp(`\\b${k}\\b`).test(inBody);
   const hasOut = (k) => new RegExp(`\\b${k}\\b`).test(outBody);
+  const needDpPos = hasIn('dpPos'), needDpUv = hasIn('dpUv'), needDpLocal = hasIn('dpLocalPos');
   const fiMap = {
     pos: '(wp+RTE.xyz)', normal: 'G', uv: 'uv0', time: 'TIME',
     curvature: 'at.x', cavity: 'at.y', thickness: 'at.w',
     viewDir: 'vDir(wp)', cameraPos: '(E[0].xyz+RTE.xyz)',
     tangent: 'wtF', worldTan: 'wtF', uv1: 'uv1', localPos: 'lpos', vertexScalar: '0.',
+    dpPos: 'sqrt(g4_dx*g4_dx+g4_dy*g4_dy)', dpUv: 'sqrt(g4_ux*g4_ux+g4_uy*g4_uy)', dpLocalPos: 'sqrt(g4_lx*g4_lx+g4_ly*g4_ly)',
   };
   let fiArgs;
   if (inBody) {
@@ -784,7 +787,7 @@ export const glFieldFs = (source, fields, extSpecs = null, opts = null) => {
   ].join('');
   return `uniform vec4 U[${Math.max(1, fields.length)}];${extDecls ? `\n${extDecls}` : ''}
 ${s}
-void main(){vec3 n0=normalize(wn);float fs=!gl_FrontFacing&&M[5].w>.5?-1.:1.;vec3 G=n0*fs;
+void main(){${needDpPos ? 'vec3 g4_dx=dFdx(wp),g4_dy=dFdy(wp);' : ''}${needDpUv ? 'vec2 g4_ux=dFdx(uv0),g4_uy=dFdy(uv0);' : ''}${needDpLocal ? 'vec3 g4_lx=dFdx(lpos),g4_ly=dFdy(lpos);' : ''}vec3 n0=normalize(wn);float fs=!gl_FrontFacing&&M[5].w>.5?-1.:1.;vec3 G=n0*fs;
 bool hasVT=dot(wt.xyz,wt.xyz)>.25;vec3 vT=vec3(1.,0.,0.),vB=vec3(0.,0.,1.);vec4 wtF=vec4(0.);
 if(hasVT){vec3 t0=wt.xyz-n0*dot(wt.xyz,n0);float tl=dot(t0,t0);if(tl>1e-8){vT=t0*inversesqrt(tl)*fs;float hs=wt.w<0.?-1.:1.;vB=cross(n0,vT)*hs;wtF=vec4(vT,hs);}else hasVT=false;}
 G4MaterialOut o=g4_eval_material(G4FieldInput(${fiArgs.join(',')})${fields.length ? `,G4FieldUniforms(${fields.map((f, i) => `U[${i}]${{ f32: '.x', bool: '.x>.5', vec2: '.xy', vec3: '.xyz' }[f.type] ?? ''}`).join()})` : ''});

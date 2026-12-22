@@ -3,6 +3,10 @@
 // forward-mode analytical AD height gradients, and static-hoist optimization report.
 
 import { analyzeFieldGraph, fmtFloat, tagComment, TYPE_WIDTH } from './ast.mjs';
+import {
+  BL_OPS, BL_HELPER_ORDER, planBandLimit, addBandLimitHelpers, emitBandLimitCall,
+  emitFwExpr, emitScalarFw, emitLostVarExpr, buildBandLimitHelper,
+} from './band-limit.mjs';
 
 export const WGSL_TYPE = /* @__PURE__ */ Object.freeze({
   f32: 'f32',
@@ -627,19 +631,31 @@ export function fmtWgslLiteral(type, val) {
 export function collectWgslHelpers(helperSet) {
   const names = [];
   const blocks = [];
+  const emitted = new Set();
   for (const hKey of WGSL_HELPER_ORDER) {
     if (helperSet.has(hKey)) {
       names.push(hKey);
       blocks.push(WGSL_HELPERS[hKey]);
+      emitted.add(hKey);
+    }
+  }
+  for (const hKey of BL_HELPER_ORDER) {
+    if (helperSet.has(hKey)) {
+      const code = buildBandLimitHelper(hKey, 'wgsl');
+      if (code) {
+        names.push(hKey);
+        blocks.push(code);
+        emitted.add(hKey);
+      }
     }
   }
   const dynKeys = [];
   for (const hKey of helperSet) {
-    if (!Object.hasOwn(WGSL_HELPERS, hKey)) dynKeys.push(hKey);
+    if (!emitted.has(hKey)) dynKeys.push(hKey);
   }
   dynKeys.sort();
   for (const hKey of dynKeys) {
-    const code = buildUnrolledFractalWgsl(hKey);
+    const code = buildUnrolledFractalWgsl(hKey) ?? buildBandLimitHelper(hKey, 'wgsl');
     if (code) {
       names.push(hKey);
       blocks.push(code);
@@ -812,12 +828,16 @@ function collectHeightSubgraph(heightExpr) {
   return { topo, dependsOnPos };
 }
 
-function buildHeightGradWgsl(heightExpr, fnName, params, helperSet, constExprKeys) {
+function buildHeightGradWgsl(heightExpr, fnName, params, helperSet, constExprKeys, blPlan = null) {
   const sub = collectHeightSubgraph(heightExpr);
   if (!sub) return null;
   const { topo, dependsOnPos } = sub;
 
   const vName = new Map();
+  const fwName = new Map();
+  const useBl = Boolean(blPlan?.hasAny);
+  const hasFw = (c) => Boolean(useBl && blPlan.hasFwKeys.has(c.key) && fwName.has(c.key));
+  const fwRef = (c) => fwName.get(c.key);
   // Per-component vec3<f32> derivative SSA bindings (`ad{i}` for f32, `ad{i}_{k}` for vec2/3/4).
   // Storing flat vec3<f32> components instead of mat{2,3,4}x3<f32> avoids indexing freshly composed
   // matrices (`m[k]`), which triggers a `naga` `process_overrides` `ExpressionAlreadyInScope` bug
@@ -855,9 +875,12 @@ function buildHeightGradWgsl(heightExpr, fnName, params, helperSet, constExprKey
       const a0 = node.args[0];
       const va0 = vName.get(a0.key);
       let call;
-      let is2 = false;
-      if (node.op === 'noise2D') {
-        is2 = true;
+      let is2 = node.op === 'noise2D' || node.op === 'fbm2D' || node.op === 'ridged2D';
+      if (useBl && blPlan.blNodeKeys.has(node.key) && hasFw(a0)) {
+        addBandLimitHelpers(helperSet, node, { isAd: true, hasLostVar: false });
+        const fwArg0 = fwRef(a0);
+        call = emitBandLimitCall(node, va0, fwArg0, emitScalarFw(fwArg0, a0.type, 'wgsl'), true);
+      } else if (node.op === 'noise2D') {
         helperSet.add('pcg2d'); helperSet.add('hash_lat2'); helperSet.add('grad2_vec'); helperSet.add('noise2d_d');
         call = `g4_noise2d_d(${va0})`;
       } else if (node.op === 'noise3D') {
@@ -868,7 +891,6 @@ function buildHeightGradWgsl(heightExpr, fnName, params, helperSet, constExprKey
         helperSet.add(`fbm_d_${node.value.octaves}`);
         call = `g4_fbm_d_${node.value.octaves}(${va0}, ${fmtFloat(node.value.lacunarity)}, ${fmtFloat(node.value.gain)})`;
       } else if (node.op === 'fbm2D') {
-        is2 = true;
         helperSet.add('pcg2d'); helperSet.add('hash_lat2'); helperSet.add('grad2_vec'); helperSet.add('noise2d_d');
         helperSet.add(`fbm2d_d_${node.value.octaves}`);
         call = `g4_fbm2d_d_${node.value.octaves}(${va0}, ${fmtFloat(node.value.lacunarity)}, ${fmtFloat(node.value.gain)})`;
@@ -877,7 +899,6 @@ function buildHeightGradWgsl(heightExpr, fnName, params, helperSet, constExprKey
         helperSet.add(`ridged_d_${node.value.octaves}`);
         call = `g4_ridged_d_${node.value.octaves}(${va0}, ${fmtFloat(node.value.lacunarity)}, ${fmtFloat(node.value.gain)})`;
       } else {
-        is2 = true;
         helperSet.add('pcg2d'); helperSet.add('hash_lat2'); helperSet.add('grad2_vec'); helperSet.add('noise2d_d');
         helperSet.add(`ridged2d_d_${node.value.octaves}`);
         call = `g4_ridged2d_d_${node.value.octaves}(${va0}, ${fmtFloat(node.value.lacunarity)}, ${fmtFloat(node.value.gain)})`;
@@ -890,6 +911,12 @@ function buildHeightGradWgsl(heightExpr, fnName, params, helperSet, constExprKey
       lines.push(`  let an_${i}: ${dType} = ${call};`);
       lines.push(`  let ${vn}: f32 = an_${i}.x;`);
       lines.push(`  let ${dn}: vec3<f32> = ${derDotVec(da0Comps, `an_${i}`, gSwiz)};`);
+      if (useBl && blPlan.hasFwKeys.has(node.key)) {
+        helperSet.add('bl_fade');
+        const fwc = emitFwExpr(node, 'wgsl', fwRef, refV, hasFw);
+        lines.push(`  let afw_${i}: ${WGSL_TYPE[node.type]} = ${fwc};`);
+        fwName.set(node.key, `afw_${i}`);
+      }
       continue;
     }
 
@@ -936,6 +963,15 @@ function buildHeightGradWgsl(heightExpr, fnName, params, helperSet, constExprKey
     // Standard primal evaluation
     const primalExpr = emitNodeExprWgsl(node, refV, 'struct', isCE);
     lines.push(`  let ${vn}: ${WGSL_TYPE[node.type]} = ${primalExpr};`);
+    if (useBl && blPlan.hasFwKeys.has(node.key)) {
+      const fwc = emitFwExpr(node, 'wgsl', fwRef, refV, hasFw);
+      if (node.op === 'input') {
+        fwName.set(node.key, fwc);
+      } else {
+        lines.push(`  let afw_${i}: ${WGSL_TYPE[node.type]} = ${fwc};`);
+        fwName.set(node.key, `afw_${i}`);
+      }
+    }
     if (!hasD) continue;
 
     // Forward-mode derivative rules (always yields `w` per-component `vec3<f32>` expressions)
@@ -1183,9 +1219,13 @@ export function emitWGSL(exprOrMaterial, opts = {}) {
   const includeStructs = opts.includeStructs !== false;
   const debugComments = opts.release ? false : (opts.debugComments !== false);
   const fnName = opts.fnName ?? (graph.isMaterial ? 'g4_eval_material' : 'g4_eval_field');
+  const bandLimit = Boolean(opts.bandLimit);
+  const bumpScale = opts.bumpScale !== undefined ? Math.max(0, Number(opts.bumpScale) || 0) : 0.35;
+  const blPlan = bandLimit ? planBandLimit(graph, { bumpScale }) : null;
+  const useBl = Boolean(blPlan?.hasAny);
 
   // posOnly mode is valid only when single-expr and only `pos` input (or none) is used
-  const canPosOnly = !graph.isMaterial &&
+  const canPosOnly = !graph.isMaterial && !useBl &&
     Array.from(graph.usedInputs).every((inp) => inp === 'pos');
   const inputMode = (opts.inputMode === 'posOnly' && canPosOnly) ? 'posOnly' : 'struct';
 
@@ -1193,11 +1233,28 @@ export function emitWGSL(exprOrMaterial, opts = {}) {
   params.push(inputMode === 'posOnly' ? 'p: vec3<f32>' : 'inp: G4FieldInput');
   if (graph.usedUniforms.size > 0) params.push('u: G4FieldUniforms');
 
-  // Build helper set (including any AD helpers needed for analytical height gradients)
+  // Build helper set (including any AD / band-limit helpers)
   const helperSet = new Set(graph.usedHelpers);
+  if (useBl) {
+    const keepUnfiltered = new Set();
+    for (const node of graph.topoNodes) {
+      if (blPlan.blNodeKeys.has(node.key)) {
+        addBandLimitHelpers(helperSet, node, { isAd: false, hasLostVar: blPlan.heightVarKeys.has(node.key) });
+      } else if (BL_OPS.has(node.op)) {
+        if (node.op === 'checker') keepUnfiltered.add('checker');
+        else if (node.op === 'fbm' || node.op === 'fbm2D' || node.op === 'ridged' || node.op === 'ridged2D') {
+          keepUnfiltered.add(`${node.op === 'fbm2D' ? 'fbm2d' : node.op === 'ridged2D' ? 'ridged2d' : node.op}_${node.value.octaves}`);
+        }
+      }
+      if (blPlan.hasFwKeys.has(node.key) && BL_OPS.has(node.op)) helperSet.add('bl_fade');
+    }
+    for (const h of [...helperSet]) {
+      if ((h === 'checker' || /^(fbm2d|ridged2d|fbm|ridged)_\d+$/.test(h)) && !keepUnfiltered.has(h)) helperSet.delete(h);
+    }
+  }
   let heightGradCode = null;
   if (graph.isMaterial && opts.analyticalHeightGrad !== false) {
-    heightGradCode = buildHeightGradWgsl(graph.channels.height, fnName, params, helperSet, graph.constExprKeys);
+    heightGradCode = buildHeightGradWgsl(graph.channels.height, fnName, params, helperSet, graph.constExprKeys, blPlan);
   }
   const hasAnalyticalHeightGrad = heightGradCode !== null;
 
@@ -1209,6 +1266,11 @@ export function emitWGSL(exprOrMaterial, opts = {}) {
       let extraIn = '';
       for (const [k, wt] of [['tangent', 'vec4<f32>'], ['uv1', 'vec2<f32>'], ['localPos', 'vec3<f32>'], ['vertexScalar', 'f32']]) {
         if (graph.usedInputs.has(k)) extraIn += `  ${k}: ${wt},\n`;
+      }
+      if (useBl) {
+        if (blPlan.needDpPos) extraIn += '  dpPos: vec3<f32>,\n';
+        if (blPlan.needDpUv) extraIn += '  dpUv: vec2<f32>,\n';
+        if (blPlan.needDpLocalPos) extraIn += '  dpLocalPos: vec3<f32>,\n';
       }
       sections.push(extraIn ? FIELD_INPUT_STRUCT_WGSL.replace('};', `${extraIn}};`) : FIELD_INPUT_STRUCT_WGSL);
     }
@@ -1249,9 +1311,39 @@ export function emitWGSL(exprOrMaterial, opts = {}) {
   }
 
   const lines = [];
+  const fwCache = new Map();
+  const lvCache = new Map();
+  let fwIdx = 0;
+  let lvIdx = 0;
+  if (useBl && blPlan.hasLostBump) {
+    const dpP = blPlan.needDpPos ? 'max(inp.dpPos.x, max(inp.dpPos.y, inp.dpPos.z))' : '0.0';
+    const dpU = blPlan.needDpUv ? 'max(inp.dpUv.x, inp.dpUv.y)' : '0.0';
+    const dpL = blPlan.needDpLocalPos ? 'max(inp.dpLocalPos.x, max(inp.dpLocalPos.y, inp.dpLocalPos.z))' : '0.0';
+    lines.push(`  let _bl_dpP: f32 = ${dpP};`);
+    let refExpr = '_bl_dpP';
+    if (blPlan.needDpUv || blPlan.needDpLocalPos) {
+      const fb = blPlan.needDpUv && blPlan.needDpLocalPos
+        ? `select(${dpL}, ${dpU}, ${dpU} > 1e-6)`
+        : (blPlan.needDpUv ? dpU : dpL);
+      refExpr = `select(${fb}, _bl_dpP, _bl_dpP > 1e-6)`;
+    }
+    lines.push(`  let _bl_dpRef: f32 = ${refExpr};`);
+  }
+  const hasFw = (c) => Boolean(useBl && blPlan.hasFwKeys.has(c.key) && fwCache.has(c.key));
+  const fwRef = (c) => fwCache.get(c.key);
+  const hasLv = (c) => Boolean(useBl && blPlan.heightVarKeys.has(c.key) && lvCache.has(c.key));
+  const lvRef = (c) => lvCache.get(c.key);
+
   for (const node of graph.topoNodes) {
     const isConstExpr = graph.constExprKeys ? graph.constExprKeys.has(node.key) : false;
-    const code = emitNodeExprWgsl(node, ref, inputMode, isConstExpr);
+    let code;
+    if (useBl && blPlan.blNodeKeys.has(node.key)) {
+      const a0 = node.args[0];
+      const fwArg0 = fwRef(a0);
+      code = emitBandLimitCall(node, ref(a0), fwArg0, emitScalarFw(fwArg0, a0.type, 'wgsl'), false);
+    } else {
+      code = emitNodeExprWgsl(node, ref, inputMode, isConstExpr);
+    }
     const varName = graph.boundVars.get(node.key);
     if (varName) {
       if (debugComments) {
@@ -1267,12 +1359,34 @@ export function emitWGSL(exprOrMaterial, opts = {}) {
     } else {
       exprCache.set(node.key, code);
     }
+    if (useBl && blPlan.hasFwKeys.has(node.key)) {
+      const fwCode = emitFwExpr(node, 'wgsl', fwRef, ref, hasFw);
+      if (node.op === 'input') {
+        fwCache.set(node.key, fwCode);
+      } else {
+        const fn = `_fw${fwIdx++}`;
+        lines.push(`  let ${fn}: ${WGSL_TYPE[node.type]} = ${fwCode};`);
+        fwCache.set(node.key, fn);
+      }
+    }
+    if (useBl && blPlan.heightVarKeys.has(node.key)) {
+      const lvCode = emitLostVarExpr(node, 'wgsl', lvRef, ref, hasLv, (c) => emitScalarFw(fwRef(c), c.type, 'wgsl'), '_bl_dpRef');
+      const ln = `_lv${lvIdx++}`;
+      lines.push(`  let ${ln}: f32 = ${lvCode};`);
+      lvCache.set(node.key, ln);
+    }
   }
 
   if (graph.isMaterial) {
     lines.push('  var outMat: G4MaterialOut;');
     for (const r of graph.rootEntries) {
-      lines.push(`  outMat.${r.name} = ${ref(r.expr)};`);
+      if (r.name === 'roughness' && useBl && blPlan.hasLostBump) {
+        lines.push(`  let _bl_r0: f32 = ${ref(r.expr)};`);
+        lines.push(`  let _bl_lostR: f32 = min(${lvRef(graph.channels.height)} * ${fmtFloat(bumpScale * bumpScale)}, 0.72);`);
+        lines.push('  outMat.roughness = select(_bl_r0, sqrt(clamp(_bl_r0 * _bl_r0 + _bl_lostR, 0.0, 0.9604)), _bl_lostR > 0.0);');
+      } else {
+        lines.push(`  outMat.${r.name} = ${ref(r.expr)};`);
+      }
     }
     lines.push('  return outMat;');
     sections.push(`fn ${fnName}(${params.join(', ')}) -> G4MaterialOut {\n${lines.join('\n')}\n}`);

@@ -43,6 +43,10 @@ import {
   emitNodeExprGlsl,
 } from './emit-glsl.mjs';
 import { FIELD_JS_RUNTIME } from './emit-js.mjs';
+import {
+  BL_OPS, addBandLimitHelpers, emitBandLimitCall, emitFwExpr, emitScalarFw, emitLostVarExpr,
+  normDpVec, maxCompCpu, zeroFwCpu, evalNodeFwCpu, evalNodeLvCpu, applyLostBumpRoughnessCpu,
+} from './band-limit.mjs';
 
 export const MAX_LOOP_ITERATIONS = 256;
 
@@ -1112,8 +1116,12 @@ function emitExprWithAd(expr, target, indent, lines, ctx, wantAd, sharedVName = 
   const v3Zero = `${v3T}(0.0)`;
   const decl = (name, typeStr, rhs) => (isWgsl ? `${indent}let ${name} : ${typeStr} = ${rhs};` : `${indent}${typeStr} ${name} = ${rhs};`);
   const sel = (fVal, tVal, cond) => (isWgsl ? `select(${fVal}, ${tVal}, ${cond})` : `((${cond}) ? (${tVal}) : (${fVal}))`);
+  const useBl = Boolean(ctx.bandLimit && !wantAd);
+  const trackLv = Boolean(useBl && ctx.trackLostVar);
 
   const vName = (!wantAd && sharedVName) ? sharedVName : new Map();
+  const fwName = useBl ? (ctx.sharedFwName ?? new Map()) : null;
+  const lvName = trackLv ? (ctx.sharedLvName ?? new Map()) : null;
   if (!wantAd && !sharedVName && ctx.preBound && ctx.preBound.size > 0) {
     for (const [k, v] of ctx.preBound) vName.set(k, v);
   }
@@ -1128,6 +1136,10 @@ function emitExprWithAd(expr, target, indent, lines, ctx, wantAd, sharedVName = 
   }
 
   const refV = (c) => vName.get(c.key);
+  const hasFw = (c) => Boolean(useBl && fwName.has(c.key));
+  const fwRef = (c) => fwName.get(c.key);
+  const hasLv = (c) => Boolean(trackLv && lvName.has(c.key));
+  const lvRef = (c) => lvName.get(c.key);
   const valComp = (node, k) => {
     const v = vName.get(node.key);
     return (node.type === 'f32' || node.type === 'i32' || node.type === 'bool') ? v : `${v}.${COMP[k]}`;
@@ -1153,6 +1165,11 @@ function emitExprWithAd(expr, target, indent, lines, ctx, wantAd, sharedVName = 
     // Fast-path leaves without binding redundant temps
     if (node.op === 'const' || node.op === 'input' || node.op === 'vinput' || node.op === 'uniform' || node.op === 'loopIndex') {
       vName.set(node.key, emitExprSingleTarget(node, refV, target, ctx));
+      if (useBl && node.op === 'input') {
+        if (node.value === 'pos' && ctx.extraInputs?.has('dpPos')) fwName.set(node.key, '_ex_dpPos');
+        else if (node.value === 'uv' && ctx.extraInputs?.has('dpUv')) fwName.set(node.key, '_ex_dpUv');
+        else if (node.value === 'localPos' && ctx.extraInputs?.has('dpLocalPos')) fwName.set(node.key, '_ex_dpLocalPos');
+      }
       if (hasD && node.op === 'input' && node.value === 'pos') {
         dComps.set(node.key, [`${v3T}(1.0, 0.0, 0.0)`, `${v3T}(0.0, 1.0, 0.0)`, `${v3T}(0.0, 0.0, 1.0)`]);
       }
@@ -1160,6 +1177,10 @@ function emitExprWithAd(expr, target, indent, lines, ctx, wantAd, sharedVName = 
     }
     if (node.op === 'varRef') {
       vName.set(node.key, node.value.varId);
+      if (useBl && node.type !== 'bool' && node.type !== 'i32') {
+        fwName.set(node.key, `fw_${node.value.varId}`);
+        if (trackLv) lvName.set(node.key, `lv_${node.value.varId}`);
+      }
       if (hasD) {
         dComps.set(node.key, Array.from({ length: w }, (_, k) => `d_${node.value.varId}_${k}`));
       }
@@ -1181,10 +1202,44 @@ function emitExprWithAd(expr, target, indent, lines, ctx, wantAd, sharedVName = 
       continue;
     }
 
-    // Standard primal evaluation
-    const primalCode = emitExprSingleTarget(node, refV, target, ctx);
+    // Standard (or band-limited) primal evaluation
+    const isBlCall = useBl && BL_OPS.has(node.op) && node.args[0] && hasFw(node.args[0]);
+    const primalCode = isBlCall
+      ? emitBandLimitCall(node, refV(node.args[0]), fwRef(node.args[0]), emitScalarFw(fwRef(node.args[0]), node.args[0].type, target), false)
+      : emitExprSingleTarget(node, refV, target, ctx);
     lines.push(decl(vn, typeStr, primalCode));
     vName.set(node.key, vn);
+    if (useBl && node.type !== 'bool' && node.type !== 'i32') {
+      const zeroDeriv = node.op === 'floor' || node.op === 'ceil' || node.op === 'round' || node.op === 'sign' || node.op === 'step';
+      const anyChildFw = !zeroDeriv && (
+        node.op === 'select'
+          ? (hasFw(node.args[1]) || hasFw(node.args[2]))
+          : (node.op === 'repeat' || node.op === 'mod' || node.op === 'fract' || node.op === 'clamp' || node.op === 'saturate')
+            ? hasFw(node.args[0])
+            : node.args.some(hasFw)
+      );
+      if (anyChildFw) {
+        const fwCode = emitFwExpr(node, target, fwRef, refV, hasFw, '_ex_');
+        lines.push(decl(`_fw${id}`, typeStr, fwCode));
+        fwName.set(node.key, `_fw${id}`);
+      }
+      if (trackLv) {
+        const anyChildLv = isBlCall || (!zeroDeriv && (
+          node.op === 'select'
+            ? (hasLv(node.args[1]) || hasLv(node.args[2]))
+            : node.op === 'smoothstep'
+              ? hasLv(node.args[2])
+              : (node.op === 'clamp' || node.op === 'saturate' || node.op === 'pow')
+                ? hasLv(node.args[0])
+                : node.args.some(hasLv)
+        ));
+        if (anyChildLv) {
+          const lvCode = emitLostVarExpr(node, target, lvRef, refV, hasLv, (c) => emitScalarFw(fwRef(c), c.type, target), '_bl_dpRef');
+          lines.push(decl(`_lv${id}`, isWgsl ? 'f32' : 'float', lvCode));
+          lvName.set(node.key, `_lv${id}`);
+        }
+      }
+    }
     if (!hasD) continue;
 
     let derExprs;
@@ -1308,22 +1363,68 @@ function emitExprWithAd(expr, target, indent, lines, ctx, wantAd, sharedVName = 
   return {
     valRef: vName.get(expr.key),
     derComps: Array.from({ length: rootW }, (_, k) => derComp(expr, k)),
+    hasFw: Boolean(useBl && fwName.has(expr.key)),
+    fwRef: useBl ? (fwName.get(expr.key) ?? zeroLiteralFor(expr.type, isWgsl)) : null,
+    hasLv: Boolean(trackLv && lvName.has(expr.key)),
+    lvRef: trackLv ? (lvName.get(expr.key) ?? '0.0') : null,
   };
 }
 
 function emitBlockTarget(block, target, indent, lines, ctx, wantAd) {
-  const isWgsl = target === 'wgsl', v3T = isWgsl ? 'vec3<f32>' : 'vec3';
+  const isWgsl = target === 'wgsl', v3T = isWgsl ? 'vec3<f32>' : 'vec3', fT = isWgsl ? 'f32' : 'float';
   const vDecl = (n, t, rhs) => lines.push(isWgsl ? `${indent}var ${n} : ${t} = ${rhs};` : `${indent}${t} ${n} = ${rhs};`);
+  const useBl = Boolean(ctx.bandLimit && !wantAd);
+  const trackLv = Boolean(useBl && ctx.trackLostVar);
+  const sqExpr = (v, ty) => (ty === 'f32' ? `(${v} * ${v})` : `(dot(${v}, ${v}) * ${fmtFloat(1 / (TYPE_WIDTH[ty] || 1))})`);
 
   for (const st of block.statements) {
     if (st.kind === 'varDecl') {
       const res = emitExprWithAd(st.init, target, indent, lines, ctx, wantAd);
-      vDecl(st.varId, isWgsl ? WGSL_TYPE[st.type] : GLSL_TYPE[st.type], res.valRef);
+      const tStr = isWgsl ? WGSL_TYPE[st.type] : GLSL_TYPE[st.type];
+      vDecl(st.varId, tStr, res.valRef);
+      if (useBl && st.type !== 'bool' && st.type !== 'i32') {
+        vDecl(`fw_${st.varId}`, tStr, res.fwRef);
+        if (trackLv) vDecl(`lv_${st.varId}`, fT, res.lvRef);
+      }
       if (wantAd) for (let k = 0; k < (TYPE_WIDTH[st.type] ?? 1); k++) vDecl(`d_${st.varId}_${k}`, v3T, res.derComps[k]);
     } else if (st.kind === 'varAssign') {
       const res = emitExprWithAd(st.expr, target, indent, lines, ctx, wantAd);
       const w = TYPE_WIDTH[st.type] ?? 1, rhsW = TYPE_WIDTH[st.expr.type] ?? 1;
       const sel = (fV, tV, cond) => (isWgsl ? `select(${fV}, ${tV}, ${cond})` : `((${cond}) ? (${tV}) : (${fV}))`);
+      if (useBl && st.type !== 'bool' && st.type !== 'i32') {
+        const fwV = `fw_${st.varId}`, rFw = res.fwRef, rVal = res.valRef;
+        const splatFw = (st.type !== 'f32' && st.expr.type === 'f32') ? `${isWgsl ? WGSL_TYPE[st.type] : GLSL_TYPE[st.type]}(${rFw})` : rFw;
+        if (st.op === '=') {
+          lines.push(`${indent}${fwV} = ${splatFw};`);
+        } else if (st.op === '+=' || st.op === '-=') {
+          if (res.hasFw) lines.push(`${indent}${fwV} = ${fwV} + ${splatFw};`);
+        } else if (st.op === '*=') {
+          lines.push(res.hasFw
+            ? `${indent}${fwV} = ${fwV} * abs(${rVal}) + abs(${st.varId}) * ${rFw};`
+            : `${indent}${fwV} = ${fwV} * abs(${rVal});`);
+        } else {
+          const e1 = st.expr.type === 'f32' ? '1e-6' : `${isWgsl ? WGSL_TYPE[st.expr.type] : GLSL_TYPE[st.expr.type]}(1e-6)`;
+          const e2 = st.expr.type === 'f32' ? '1e-12' : `${isWgsl ? WGSL_TYPE[st.expr.type] : GLSL_TYPE[st.expr.type]}(1e-12)`;
+          lines.push(res.hasFw
+            ? `${indent}${fwV} = (${fwV} / max(abs(${rVal}), ${e1})) + ((abs(${st.varId}) * ${rFw}) / max(${rVal} * ${rVal}, ${e2}));`
+            : `${indent}${fwV} = ${fwV} / max(abs(${rVal}), ${e1});`);
+        }
+        if (trackLv) {
+          const lvV = `lv_${st.varId}`, rLv = res.lvRef;
+          if (st.op === '=') lines.push(`${indent}${lvV} = ${rLv};`);
+          else if (st.op === '+=' || st.op === '-=') { if (res.hasLv) lines.push(`${indent}${lvV} = ${lvV} + ${rLv};`); }
+          else if (st.op === '*=') {
+            lines.push(res.hasLv
+              ? `${indent}${lvV} = ${lvV} * ${sqExpr(rVal, st.expr.type)} + ${sqExpr(st.varId, st.type)} * ${rLv};`
+              : `${indent}${lvV} = ${lvV} * ${sqExpr(rVal, st.expr.type)};`);
+          } else {
+            const b2 = `max(${sqExpr(rVal, st.expr.type)}, 1e-12)`;
+            lines.push(res.hasLv
+              ? `${indent}${lvV} = (${lvV} / ${b2}) + (${rLv} * ${sqExpr(st.varId, st.type)}) / (${b2} * ${b2});`
+              : `${indent}${lvV} = ${lvV} / ${b2};`);
+          }
+        }
+      }
       if (wantAd) {
         for (let k = 0; k < w; k++) {
           const rk = Math.min(k, rhsW - 1), vc = w === 1 ? st.varId : `${st.varId}.${COMP[k]}`, rc = rhsW === 1 ? res.valRef : `${res.valRef}.${COMP[rk]}`;
@@ -1401,6 +1502,8 @@ function cloneDual(r) {
   return {
     v: Array.isArray(r.v) ? [...r.v] : r.v,
     g: r.g.map((row) => [...row]),
+    fw: Array.isArray(r.fw) ? [...r.fw] : r.fw,
+    lv: r.lv ?? 0,
   };
 }
 
@@ -1418,35 +1521,40 @@ function evalExprCpuDualUncached(expr, env, wantAd, memo) {
   const rt = FIELD_JS_RUNTIME;
   const w = TYPE_WIDTH[expr.type] ?? 1;
   const isScalar = w === 1;
+  const useBl = Boolean(env.bandLimit && !wantAd);
+  const zFw = useBl ? zeroFwCpu(expr.type) : undefined;
 
   switch (expr.op) {
     case 'const':
-      return { v: Array.isArray(expr.value) ? [...expr.value] : expr.value, g: makeZeroGrad(w) };
+      return { v: Array.isArray(expr.value) ? [...expr.value] : expr.value, g: makeZeroGrad(w), fw: zFw, lv: 0 };
     case 'input':
     case 'vinput': {
       const name = expr.value;
       const v = name === 'time' ? env.evalTime : env.inputs[name];
+      const fw = useBl
+        ? (name === 'pos' ? [...env.dpPos] : name === 'uv' ? [...env.dpUv] : name === 'localPos' ? [...env.dpLocalPos] : zFw)
+        : undefined;
       if (wantAd && name === 'pos') {
-        return { v: [...v], g: [[1, 0, 0], [0, 1, 0], [0, 0, 1]] };
+        return { v: [...v], g: [[1, 0, 0], [0, 1, 0], [0, 0, 1]], fw, lv: 0 };
       }
-      return { v: Array.isArray(v) ? [...v] : v, g: makeZeroGrad(w) };
+      return { v: Array.isArray(v) ? [...v] : v, g: makeZeroGrad(w), fw, lv: 0 };
     }
     case 'uniform': {
       const uName = expr.value.name;
       let v;
       if (env.uniforms && env.uniforms[uName] !== undefined) v = env.uniforms[uName];
       else v = expr.value.defaultValue;
-      return { v: Array.isArray(v) ? [...v] : v, g: makeZeroGrad(w) };
+      return { v: Array.isArray(v) ? [...v] : v, g: makeZeroGrad(w), fw: zFw, lv: 0 };
     }
     case 'varRef': {
       const rec = env.vars.get(expr.value.varId);
       return cloneDual(rec);
     }
     case 'loopIndex':
-      return { v: env.loops.get(expr.value.indexName) ?? 0, g: [[0, 0, 0]] };
+      return { v: env.loops.get(expr.value.indexName) ?? 0, g: [[0, 0, 0]], fw: 0, lv: 0 };
     case 'toFloat': {
       const a = evalExprCpuDual(expr.args[0], env, false, memo);
-      return { v: typeof a.v === 'boolean' ? (a.v ? 1 : 0) : Number(a.v), g: [[0, 0, 0]] };
+      return { v: typeof a.v === 'boolean' ? (a.v ? 1 : 0) : Number(a.v), g: [[0, 0, 0]], fw: 0, lv: 0 };
     }
     case 'texSample': {
       const uvR = evalExprCpuDual(expr.args[0], env, false, memo);
@@ -1505,34 +1613,52 @@ function evalExprCpuDualUncached(expr, env, wantAd, memo) {
       return {
         v: Array.from({ length: w }, () => a.v),
         g: Array.from({ length: w }, () => [...a.g[0]]),
+        fw: useBl ? Array.from({ length: w }, () => a.fw ?? 0) : undefined,
+        lv: a.lv ?? 0,
       };
     }
     case 'construct': {
       const v = [];
       const g = [];
+      const fw = useBl ? [] : undefined;
+      let lvS = 0, lvC = 0;
       for (const arg of expr.args) {
         const r = evalExprCpuDual(arg, env, wantAd, memo);
-        if (arg.type === 'f32') { v.push(r.v); g.push(r.g[0]); }
-        else { v.push(...r.v); g.push(...r.g); }
+        if (arg.type === 'f32') { v.push(r.v); g.push(r.g[0]); if (useBl) fw.push(r.fw ?? 0); }
+        else { v.push(...r.v); g.push(...r.g); if (useBl) fw.push(...(r.fw ?? zeroFwCpu(arg.type))); }
+        if (r.lv > 0) { lvS += r.lv; lvC++; }
       }
-      return { v, g };
+      return { v, g, fw, lv: lvC ? lvS / lvC : 0 };
     }
     case 'swizzle': {
       const r = evalExprCpuDual(expr.args[0], env, wantAd, memo);
       const mask = expr.value;
+      const srcFw = useBl ? (r.fw ?? zeroFwCpu(expr.args[0].type)) : null;
       if (mask.length === 1) {
         const idx = SWIZ_IDX[mask[0]];
-        return { v: r.v[idx], g: [[...r.g[idx]]] };
+        return { v: r.v[idx], g: [[...r.g[idx]]], fw: useBl ? srcFw[idx] : undefined, lv: r.lv ?? 0 };
       }
       return {
         v: Array.from(mask).map((ch) => r.v[SWIZ_IDX[ch]]),
         g: Array.from(mask).map((ch) => [...r.g[SWIZ_IDX[ch]]]),
+        fw: useBl ? Array.from(mask).map((ch) => srcFw[SWIZ_IDX[ch]]) : undefined,
+        lv: r.lv ?? 0,
       };
     }
     default: break;
   }
 
   const args = expr.args.map((a) => evalExprCpuDual(a, env, wantAd, memo));
+  const withBl = (res) => {
+    if (!useBl) return res;
+    const fwArgs = args.map((a, idx) => (a.fw !== undefined ? a.fw : zeroFwCpu(expr.args[idx].type)));
+    const valArgs = args.map((a) => a.v);
+    const lvArgs = args.map((a) => a.lv ?? 0);
+    const fwS0 = args[0] ? maxCompCpu(fwArgs[0]) : 0;
+    res.fw = evalNodeFwCpu(expr, fwArgs, valArgs, res.v);
+    res.lv = evalNodeLvCpu(expr, lvArgs, valArgs, fwS0, env.dpRef);
+    return res;
+  };
   const [a0, a1, a2] = args;
   const vAt = (arg, k) => (Array.isArray(arg.v) ? arg.v[Math.min(k, arg.v.length - 1)] : arg.v);
   const gAt = (arg, k) => arg.g[Math.min(k, arg.g.length - 1)];
@@ -1540,10 +1666,10 @@ function evalExprCpuDualUncached(expr, env, wantAd, memo) {
   const g0 = (k) => gAt(a0, k), g1 = (k) => gAt(a1, k), g2 = (k) => gAt(a2, k);
   const zFn = () => [0, 0, 0];
   const mapComp = (fnVal, fnGrad) => {
-    if (isScalar) { const v = fnVal(0); return { v, g: [wantAd ? fnGrad(0, v) : [0, 0, 0]] }; }
+    if (isScalar) { const v = fnVal(0); return withBl({ v, g: [wantAd ? fnGrad(0, v) : [0, 0, 0]] }); }
     const v = new Array(w), g = new Array(w);
     for (let k = 0; k < w; k++) { v[k] = fnVal(k); g[k] = wantAd ? fnGrad(k, v[k]) : [0, 0, 0]; }
-    return { v, g };
+    return withBl({ v, g });
   };
 
   const mapU = (fV, fD) => mapComp((k) => fV(v0(k)), (k, vr) => scaleG(g0(k), fD(v0(k), vr)));
@@ -1592,7 +1718,7 @@ function evalExprCpuDualUncached(expr, env, wantAd, memo) {
     }
     case 'select': {
       const picked = (expr.args[0].type === 'bool' ? a0.v : a0.v > 0) ? a1 : a2;
-      return { v: Array.isArray(picked.v) ? [...picked.v] : picked.v, g: picked.g.map((r) => [...r]) };
+      return { v: Array.isArray(picked.v) ? [...picked.v] : picked.v, g: picked.g.map((r) => [...r]), fw: Array.isArray(picked.fw) ? [...picked.fw] : picked.fw, lv: picked.lv ?? 0 };
     }
     case 'dot': {
       const aw = TYPE_WIDTH[expr.args[0].type] ?? 1;
@@ -1602,17 +1728,17 @@ function evalExprCpuDualUncached(expr, env, wantAd, memo) {
         v += a * b;
         if (wantAd) g = addG(g, addG(scaleG(g0(k), b), scaleG(g1(k), a)));
       }
-      return { v, g: [g] };
+      return withBl({ v, g: [g] });
     }
     case 'cross': {
       const a = a0.v, b = a1.v, v = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
-      if (!wantAd) return { v, g: makeZeroGrad(3) };
+      if (!wantAd) return withBl({ v, g: makeZeroGrad(3) });
       const ga = a0.g, gb = a1.g;
       return { v, g: [[1, 2], [2, 0], [0, 1]].map(([i0, i1]) => subG(addG(scaleG(ga[i0], b[i1]), scaleG(gb[i1], a[i0])), addG(scaleG(ga[i1], b[i0]), scaleG(gb[i0], a[i1])))) };
     }
     case 'length': {
       const aw = TYPE_WIDTH[expr.args[0].type] ?? 1, v = rt.length(a0.v);
-      if (!wantAd) return { v, g: [[0, 0, 0]] };
+      if (!wantAd) return withBl({ v, g: [[0, 0, 0]] });
       if (aw === 1) return { v, g: [scaleG(g0(0), Math.sign(a0.v))] };
       if (v <= 1e-8) return { v, g: [[0, 0, 0]] };
       let g = [0, 0, 0];
@@ -1621,20 +1747,30 @@ function evalExprCpuDualUncached(expr, env, wantAd, memo) {
     }
     case 'distance': {
       const aw = TYPE_WIDTH[expr.args[0].type] ?? 1, v = rt.distance(a0.v, a1.v);
-      if (!wantAd || v <= 1e-8) return { v, g: [[0, 0, 0]] };
+      if (!wantAd || v <= 1e-8) return withBl({ v, g: [[0, 0, 0]] });
       let g = [0, 0, 0];
       for (let k = 0; k < aw; k++) g = addG(g, scaleG(subG(g0(k), g1(k)), v0(k) - v1(k)));
       return { v, g: [scaleG(g, 1 / v)] };
     }
     case 'normalize': {
       const aw = TYPE_WIDTH[expr.args[0].type] ?? 1, len = rt.length(a0.v), v = rt.normalize(a0.v);
-      if (!wantAd || len <= 1e-8) return { v, g: makeZeroGrad(aw) };
+      if (!wantAd || len <= 1e-8) return withBl({ v, g: makeZeroGrad(aw) });
       let proj = [0, 0, 0];
       for (let k = 0; k < aw; k++) proj = addG(proj, scaleG(g0(k), v[k]));
       return { v, g: Array.from({ length: aw }, (_, k) => scaleG(subG(g0(k), scaleG(proj, v[k])), 1 / len)) };
     }
     case 'noise2D': case 'noise3D': case 'fbm': case 'fbm2D': case 'ridged': case 'ridged2D': {
       const p = a0.v, is2 = expr.op.endsWith('2D'), { octaves, lacunarity, gain } = expr.value ?? {};
+      if (useBl) {
+        const fwS = maxCompCpu(a0.fw ?? zeroFwCpu(expr.args[0].type));
+        const v = expr.op === 'noise2D' ? rt.noise2dBl(p, fwS)
+          : expr.op === 'noise3D' ? rt.noise3dBl(p, fwS)
+          : expr.op === 'fbm' ? rt.fbmBl(p, octaves, lacunarity, gain, fwS)
+          : expr.op === 'fbm2D' ? rt.fbm2dBl(p, octaves, lacunarity, gain, fwS)
+          : expr.op === 'ridged' ? rt.ridgedBl(p, octaves, lacunarity, gain, fwS)
+          : rt.ridged2dBl(p, octaves, lacunarity, gain, fwS);
+        return withBl({ v, g: [[0, 0, 0]] });
+      }
       const fn = expr.op === 'noise2D' ? rt.noise2d : expr.op === 'noise3D' ? rt.noise3d
         : expr.op === 'fbm' ? (q) => rt.fbm(q, octaves, lacunarity, gain)
         : expr.op === 'fbm2D' ? (q) => rt.fbm2d(q, octaves, lacunarity, gain)
@@ -1649,7 +1785,7 @@ function evalExprCpuDualUncached(expr, env, wantAd, memo) {
     }
     case 'sdfSphere': {
       const v = rt.sdfSphere(a0.v, a1.v);
-      if (!wantAd) return { v, g: [[0, 0, 0]] };
+      if (!wantAd) return withBl({ v, g: [[0, 0, 0]] });
       const len = rt.length(a0.v);
       let g = [0, 0, 0];
       if (len > 1e-8) for (let k = 0; k < 3; k++) g = addG(g, scaleG(g0(k), v0(k) / len));
@@ -1657,7 +1793,7 @@ function evalExprCpuDualUncached(expr, env, wantAd, memo) {
     }
     case 'sdfBox': {
       const v = rt.sdfBox(a0.v, a1.v);
-      if (!wantAd) return { v, g: [[0, 0, 0]] };
+      if (!wantAd) return withBl({ v, g: [[0, 0, 0]] });
       const q = [0, 1, 2].map((k) => Math.abs(v0(k)) - v1(k)), m = q.map((x) => Math.max(x, 0));
       const dq = [0, 1, 2].map((k) => subG(scaleG(g0(k), Math.sign(v0(k))), g1(k)));
       const l = Math.hypot(m[0], m[1], m[2]);
@@ -1665,10 +1801,26 @@ function evalExprCpuDualUncached(expr, env, wantAd, memo) {
       const ax = q[0] >= q[1] && q[0] >= q[2] ? 0 : q[1] >= q[2] ? 1 : 2;
       return { v, g: [[...dq[ax]]] };
     }
-    case 'voronoi': case 'voronoi2D': case 'checker': case 'sdfCylinder': case 'sdfTorus': case 'sdfCapsule': case 'smoothUnion': case 'smoothSubtract': case 'smoothIntersect':
-      return { v: rt[expr.op === 'voronoi2D' ? 'voronoi2d' : expr.op](...args.map((a) => a.v)), g: [[0, 0, 0]] };
-    case 'voronoi3Ext': case 'voronoi2Ext': return { v: rt[expr.op](a0.v), g: makeZeroGrad(expr.op === 'voronoi3Ext' ? 4 : 3) };
-    case 'repeat': return { v: rt.repeat(a0.v, a1.v), g: a0.g.map((r) => [...r]) };
+    case 'voronoi': case 'voronoi2D': case 'checker': {
+      if (useBl) {
+        const fw0 = a0.fw ?? zeroFwCpu(expr.args[0].type);
+        const v = expr.op === 'checker' ? rt.checkerBl(a0.v, fw0)
+          : expr.op === 'voronoi2D' ? rt.voronoi2dBl(a0.v, maxCompCpu(fw0))
+          : rt.voronoiBl(a0.v, maxCompCpu(fw0));
+        return withBl({ v, g: [[0, 0, 0]] });
+      }
+      return { v: rt[expr.op === 'voronoi2D' ? 'voronoi2d' : expr.op](a0.v), g: [[0, 0, 0]] };
+    }
+    case 'sdfCylinder': case 'sdfTorus': case 'sdfCapsule': case 'smoothUnion': case 'smoothSubtract': case 'smoothIntersect':
+      return withBl({ v: rt[expr.op](...args.map((a) => a.v)), g: [[0, 0, 0]] });
+    case 'voronoi3Ext': case 'voronoi2Ext': {
+      if (useBl) {
+        const fwS = maxCompCpu(a0.fw ?? zeroFwCpu(expr.args[0].type));
+        return withBl({ v: expr.op === 'voronoi3Ext' ? rt.voronoi3ExtBl(a0.v, fwS) : rt.voronoi2ExtBl(a0.v, fwS), g: makeZeroGrad(3) });
+      }
+      return { v: rt[expr.op](a0.v), g: makeZeroGrad(expr.op === 'voronoi3Ext' ? 4 : 3) };
+    }
+    case 'repeat': return withBl({ v: rt.repeat(a0.v, a1.v), g: a0.g.map((r) => [...r]) });
     default:
       throw new Error(`Unsupported CPU op '${expr.op}'`);
   }
@@ -1683,9 +1835,26 @@ function execBlockCpuDual(block, env, wantAd) {
       if (st.op === '=') { env.vars.set(st.varId, cloneDual(rhs)); continue; }
       const w = TYPE_WIDTH[st.type] ?? 1, rhsW = TYPE_WIDTH[st.expr.type] ?? 1;
       const nextV = w === 1 ? 0 : new Array(w), nextG = new Array(w);
+      const useBl = Boolean(env.bandLimit && !wantAd);
+      const nextFw = useBl ? (w === 1 ? 0 : new Array(w)) : undefined;
+      const sqV = (v) => { if (!Array.isArray(v)) return v * v; let s = 0; for (let j = 0; j < v.length; j++) s += v[j] * v[j]; return s / (v.length || 1); };
+      if (useBl) {
+        const prevSq = sqV(cur.v), rhsSq = sqV(rhs.v), lA = cur.lv ?? 0, lB = rhs.lv ?? 0;
+        if (st.op === '+=' || st.op === '-=') cur.lv = lA + lB;
+        else if (st.op === '*=') cur.lv = lA * rhsSq + prevSq * lB;
+        else { const b2 = Math.max(rhsSq, 1e-12); cur.lv = lA / b2 + (lB * prevSq) / (b2 * b2); }
+      }
       for (let k = 0; k < w; k++) {
         const rk = Math.min(k, rhsW - 1);
         const a = w === 1 ? cur.v : cur.v[k], b = rhsW === 1 ? rhs.v : rhs.v[rk], ga = cur.g[k], gb = rhs.g[rk];
+        if (useBl) {
+          const fa = w === 1 ? (cur.fw ?? 0) : (cur.fw?.[k] ?? 0);
+          const fb = rhsW === 1 ? (rhs.fw ?? 0) : (rhs.fw?.[rk] ?? 0);
+          const nfw = (st.op === '+=' || st.op === '-=') ? (fa + fb)
+            : st.op === '*=' ? (fa * Math.abs(b) + Math.abs(a) * fb)
+            : (fa / Math.max(Math.abs(b), 1e-6) + (Math.abs(a) * fb) / Math.max(b * b, 1e-12));
+          if (w === 1) cur.fw = nfw; else nextFw[k] = nfw;
+        }
         const nv = st.op === '+=' ? a + b : st.op === '-=' ? a - b : st.op === '*=' ? a * b : a / b;
         const ng = !wantAd ? [0, 0, 0]
           : st.op === '+=' ? addG(ga, gb) : st.op === '-=' ? subG(ga, gb) : st.op === '*=' ? addG(scaleG(ga, b), scaleG(gb, a))
@@ -1693,7 +1862,7 @@ function execBlockCpuDual(block, env, wantAd) {
         if (w === 1) cur.v = nv; else nextV[k] = nv;
         nextG[k] = ng;
       }
-      if (w > 1) cur.v = nextV;
+      if (w > 1) { cur.v = nextV; if (useBl) cur.fw = nextFw; }
       cur.g = nextG;
     } else if (st.kind === 'if') {
       let taken = false;
@@ -1823,6 +1992,8 @@ export function compileVertexField(builderFn, opts = {}) {
   const vertexNormalExpr = hasExplicitNormal ? coerceToType(rawOut.vertexNormal, 'vec3') : null;
 
   const normalSpace = (opts?.normalSpace ?? rawOut.normalSpace) === 'world' ? 'world' : 'tangent';
+  const bandLimit = Boolean(opts?.bandLimit ?? rawOut.bandLimit ?? false);
+  const bumpScale = opts?.bumpScale !== undefined ? Math.max(0, Number(opts.bumpScale) || 0) : 0.35;
   const surfaceChannelNames = [
     'color', 'roughness', 'metallic', 'emissive', 'ao', 'opacity', 'height', 'clearcoat',
     'clearcoatRoughness', 'clearcoatIor', 'clearcoatNormal', 'thickness', 'sheen', 'transmission',
@@ -1837,6 +2008,9 @@ export function compileVertexField(builderFn, opts = {}) {
           ? color(rawOut[ch])
           : coerceToType(rawOut[ch], ch === 'normalOffset' ? 'vec3' : 'f32');
     }
+  }
+  if (bandLimit && surfaceChannels.height && !surfaceChannels.roughness) {
+    surfaceChannels.roughness = float(0.5);
   }
   const hasSurfaceChannels = Object.keys(surfaceChannels).length > 0;
 
@@ -1863,6 +2037,7 @@ export function compileVertexField(builderFn, opts = {}) {
   const zeroedDerivKeys = new Set();
   let usesTime = false;
   let hasControlFlow = false;
+  let surfHasBl = false;
 
   const needVtxBody = hasPositionOffset || hasExplicitNormal;
   const vertexExprs = needVtxBody ? [positionOffsetExpr, ...(vertexNormalExpr ? [vertexNormalExpr] : [])] : [];
@@ -1910,6 +2085,14 @@ export function compileVertexField(builderFn, opts = {}) {
     }
     // Collect both primal helpers (for non-AD / surface / branches) and AD helpers (when AD enabled)
     collectHelpersForOp(n, wgslHelperSet, false);
+    if (bandLimit && isSurf && BL_OPS.has(n.op)) {
+      surfHasBl = true;
+      const hasLv = Boolean(surfaceChannels.height && bumpScale > 0);
+      addBandLimitHelpers(wgslHelperSet, n, { isAd: false, hasLostVar: hasLv });
+      addBandLimitHelpers(glslHelperSet, n, { isAd: false, hasLostVar: hasLv });
+      wgslHelperSet.add('bl_fade');
+      glslHelperSet.add('bl_fade');
+    }
     if (canAnalyticalAd) collectHelpersForOp(n, wgslHelperSet, true);
     if (inVertexStage) {
       collectHelpersForOp(n, wgslVertexHelperSet, false);
@@ -2055,8 +2238,15 @@ export function compileVertexField(builderFn, opts = {}) {
     sections.push(`${isWgsl ? 'fn ' : 'G4FieldVertexOut '}g4_eval_vertex(${pMain})${isWgsl ? ' -> G4FieldVertexOut' : ''} {\n  ${sDecl}currS = g4_eval_vertex_at(${cCurr});\n${prevLine}\n  return G4FieldVertexOut(currS.offset, currS.normal, prevOff, ${fmtFloat(shaderMaxDisp)});\n}`);
 
     // Optional surface function with automatic non-uniform textureSample -> hoisted dpdx/dpdy + textureSampleGrad!
-    const SURF_EXTRA_TYPES = { uv1: 'vec2', localPos: 'vec3', vertexScalar: 'f32', curvature: 'f32', cavity: 'f32', thickness: 'f32', viewDir: 'vec3', cameraPos: 'vec3' };
-    const surfExtraInputs = Object.keys(SURF_EXTRA_TYPES).filter((k) => usedInputs.has(k));
+    const SURF_EXTRA_TYPES = { uv1: 'vec2', localPos: 'vec3', vertexScalar: 'f32', curvature: 'f32', cavity: 'f32', thickness: 'f32', viewDir: 'vec3', cameraPos: 'vec3', dpPos: 'vec3', dpUv: 'vec2', dpLocalPos: 'vec3' };
+    const useSurfBl = Boolean(bandLimit && surfHasBl);
+    const trackLostVar = Boolean(useSurfBl && surfaceChannels.height && bumpScale > 0);
+    const surfExtraInputs = Object.keys(SURF_EXTRA_TYPES).filter((k) => {
+      if (k === 'dpPos') return useSurfBl && (usedInputs.has('pos') || trackLostVar);
+      if (k === 'dpUv') return useSurfBl && usedInputs.has('uv');
+      if (k === 'dpLocalPos') return useSurfBl && usedInputs.has('localPos');
+      return usedInputs.has(k);
+    });
     const hoistedTexIds = [];
     if (emitSurface) {
       let sTmp = 0;
@@ -2067,6 +2257,8 @@ export function compileVertexField(builderFn, opts = {}) {
         stage: 'fragment',
         timeVar: 'inp.time',
         extraInputs: new Set(surfExtraInputs),
+        bandLimit: useSurfBl,
+        trackLostVar,
         hoistedGrads,
         preBound,
         nonUniformDepth: 0,
@@ -2076,6 +2268,23 @@ export function compileVertexField(builderFn, opts = {}) {
         fallbackDdy3Var: '_g4_base_ddy3',
         nextTmp: () => sTmp++,
       };
+      if (trackLostVar) {
+        const hasP = surfExtraInputs.includes('dpPos'), hasU = surfExtraInputs.includes('dpUv'), hasL = surfExtraInputs.includes('dpLocalPos');
+        const dpP = hasP ? 'max(_ex_dpPos.x, max(_ex_dpPos.y, _ex_dpPos.z))' : '0.0';
+        const dpU = hasU ? 'max(_ex_dpUv.x, _ex_dpUv.y)' : '0.0';
+        const dpL = hasL ? 'max(_ex_dpLocalPos.x, max(_ex_dpLocalPos.y, _ex_dpLocalPos.z))' : '0.0';
+        const fT = isWgsl ? 'f32' : 'float';
+        const declS = (nm, rhs) => (isWgsl ? `  let ${nm} : ${fT} = ${rhs};` : `  ${fT} ${nm} = ${rhs};`);
+        sLines.push(declS('_bl_dpP', dpP));
+        let refExpr = '_bl_dpP';
+        if (hasU || hasL) {
+          const fb = hasU && hasL
+            ? (isWgsl ? `select(${dpL}, ${dpU}, ${dpU} > 1e-6)` : `((${dpU} > 1e-6) ? (${dpU}) : (${dpL}))`)
+            : (hasU ? dpU : dpL);
+          refExpr = isWgsl ? `select(${fb}, _bl_dpP, _bl_dpP > 1e-6)` : `((_bl_dpP > 1e-6) ? _bl_dpP : (${fb}))`;
+        }
+        sLines.push(declS('_bl_dpRef', refExpr));
+      }
 
       // Hoist uniform-control-flow partial derivatives BEFORE any If/Loop!
       if (nonUniformTexSamples.length > 0) {
@@ -2123,8 +2332,20 @@ export function compileVertexField(builderFn, opts = {}) {
       emitBlockTarget(scope.rootBlock, target, '  ', sLines, sCtx, false);
       sLines.push(isWgsl ? '  var outSurf : G4SurfaceOut;' : '  G4SurfaceOut outSurf;');
       const surfSharedVName = new Map(preBound);
+      if (useSurfBl) { sCtx.sharedFwName = new Map(); sCtx.sharedLvName = new Map(); }
+      const chResults = {};
       for (const [name, chExpr] of Object.entries(surfaceChannels)) {
-        sLines.push(`  outSurf.${name} = ${emitExprWithAd(chExpr, target, '  ', sLines, sCtx, false, surfSharedVName).valRef};`);
+        chResults[name] = emitExprWithAd(chExpr, target, '  ', sLines, sCtx, false, surfSharedVName);
+      }
+      for (const [name, res] of Object.entries(chResults)) {
+        if (name === 'roughness' && trackLostVar && chResults.height) {
+          const fT = isWgsl ? 'f32' : 'float';
+          sLines.push(isWgsl
+            ? `  let _bl_r0 : f32 = ${res.valRef};\n  let _bl_lostR : f32 = min(${chResults.height.lvRef} * ${fmtFloat(bumpScale * bumpScale)}, 0.72);\n  outSurf.roughness = select(_bl_r0, sqrt(clamp(_bl_r0 * _bl_r0 + _bl_lostR, 0.0, 0.9604)), _bl_lostR > 0.0);`
+            : `  ${fT} _bl_r0 = ${res.valRef};\n  ${fT} _bl_lostR = min(${chResults.height.lvRef} * ${fmtFloat(bumpScale * bumpScale)}, 0.72);\n  outSurf.roughness = (_bl_lostR > 0.0) ? sqrt(clamp(_bl_r0 * _bl_r0 + _bl_lostR, 0.0, 0.9604)) : _bl_r0;`);
+        } else {
+          sLines.push(`  outSurf.${name} = ${res.valRef};`);
+        }
       }
       sLines.push('  return outSurf;');
       const extraParamStr = surfExtraInputs.map((k) => (isWgsl ? `, _ex_${k} : ${WGSL_TYPE[SURF_EXTRA_TYPES[k]]}` : `, ${GLSL_TYPE[SURF_EXTRA_TYPES[k]]} _ex_${k}`)).join('');
@@ -2143,15 +2364,27 @@ export function compileVertexField(builderFn, opts = {}) {
   const glslRes = emitTargetModule('glsl', { includeSurface: true });
 
   // --- Float64 CPU Evaluator Closure ---
-  const buildCpuEnv = (inputCtx, evalTimeOverride) => {
+  const buildCpuEnv = (inputCtx, evalTimeOverride, enableBl = false) => {
     const c = inputCtx || {};
     const t = evalTimeOverride !== undefined ? evalTimeOverride : (c.time ?? 0);
+    const useBlCpu = Boolean(enableBl && bandLimit && surfHasBl);
+    const dpPos = useBlCpu ? normDpVec(c.dpPos, 3) : null;
+    const dpUv = useBlCpu ? normDpVec(c.dpUv, 2) : null;
+    const dpLocalPos = useBlCpu ? normDpVec(c.dpLocalPos, 3) : null;
+    const dpRef = useBlCpu
+      ? (maxCompCpu(dpPos) > 1e-6 ? maxCompCpu(dpPos) : (maxCompCpu(dpUv) > 1e-6 ? maxCompCpu(dpUv) : maxCompCpu(dpLocalPos)))
+      : 0;
     return {
       evalTime: t,
       uniforms: c.uniforms ?? null,
       sampleTexture: c.sampleTexture ?? null,
       loadTexture: c.loadTexture ?? null,
       derivativeFootprint: c.derivativeFootprint ?? null,
+      bandLimit: useBlCpu,
+      dpPos,
+      dpUv,
+      dpLocalPos,
+      dpRef,
       vars: new Map(),
       loops: new Map(),
       inputs: {
@@ -2219,13 +2452,18 @@ export function compileVertexField(builderFn, opts = {}) {
   };
 
   const evalSurfaceCpu = (inputCtx = {}) => {
-    const env = buildCpuEnv(inputCtx, inputCtx.time ?? 0);
+    const env = buildCpuEnv(inputCtx, inputCtx.time ?? 0, true);
     execBlockCpuDual(scope.rootBlock, env, false);
     const surfMemo = new Map();
     const out = {};
+    let heightLv = 0;
     for (const [name, chExpr] of Object.entries(surfaceChannels)) {
-      const v = evalExprCpuDual(chExpr, env, false, surfMemo).v;
-      out[name] = Array.isArray(v) ? [...v] : v;
+      const r = evalExprCpuDual(chExpr, env, false, surfMemo);
+      out[name] = Array.isArray(r.v) ? [...r.v] : r.v;
+      if (name === 'height') heightLv = r.lv ?? 0;
+    }
+    if (env.bandLimit && surfaceChannels.height && bumpScale > 0 && typeof out.roughness === 'number') {
+      out.roughness = applyLostBumpRoughnessCpu(out.roughness, heightLv, bumpScale);
     }
     return out;
   };

@@ -81,12 +81,18 @@ export function buildDisplacedVertexWgsl(compiledOrMat, { pass = 'pbr', includeF
     ...texBindings,
   ].join('\n');
 
+  const extraList = compiled.surfExtraInputs ?? [];
+  const needDpPos = extraList.includes('dpPos') || extraList.includes('dpLocalPos');
+  const needDpUv = extraList.includes('dpUv');
   const SURF_EXTRA_DEFAULTS = {
     uv1: 'in.uv', localPos: 'in.worldPos', vertexScalar: '0.0',
     curvature: '0.0', cavity: '1.0', thickness: '1.0',
     viewDir: 'vec3<f32>(0.0, 0.0, 1.0)', cameraPos: 'vec3<f32>(0.0, 0.0, 3.0)',
+    dpPos: 'sqrt(g4_dx * g4_dx + g4_dy * g4_dy)',
+    dpUv: 'sqrt(g4_ux * g4_ux + g4_uy * g4_uy)',
+    dpLocalPos: 'sqrt(g4_dx * g4_dx + g4_dy * g4_dy)',
   };
-  const extraSurfArgs = (compiled.surfExtraInputs ?? []).map((k) => `, ${SURF_EXTRA_DEFAULTS[k] ?? '0.0'}`).join('');
+  const extraSurfArgs = extraList.map((k) => `, ${SURF_EXTRA_DEFAULTS[k] ?? '0.0'}`).join('');
   const evalCall = hasUniforms ? 'g4_eval_vertex(fvIn, u_field)' : 'g4_eval_vertex(fvIn)';
   const surfCall = `g4_eval_surface(fvIn${hasUniforms ? ', u_field' : ''}${extraSurfArgs})`;
 
@@ -189,8 +195,9 @@ fn fs_visbuf_displaced(in : G4VisOut) -> G4VisFragOut {
   }
 
   // Default: 'pbr' Forward PBR + Motion Vector + Optional Surface Evaluation
+  const dpHoist = `${needDpPos ? '\n  let g4_dx = dpdx(in.worldPos);\n  let g4_dy = dpdy(in.worldPos);' : ''}${needDpUv ? '\n  let g4_ux = dpdx(in.uv);\n  let g4_uy = dpdy(in.uv);' : ''}`;
   const fragBody = compiled.hasSurfaceStage
-    ? `
+    ? `${dpHoist}
   let fvIn = G4FieldVertexIn(in.worldPos, normalize(in.worldNormal), vec4<f32>(1.0, 0.0, 0.0, 1.0), in.uv, u_pass.timePrevPad.x, u_pass.timePrevPad.y, 0.0, vec4<f32>(1.0));
   let surf = ${surfCall};
   let col = ${compiled.wgsl.includes('color : vec3<f32>') ? 'surf.color' : 'vec3<f32>(0.5)'};

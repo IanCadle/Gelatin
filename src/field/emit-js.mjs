@@ -5,6 +5,10 @@
 import { analyzeFieldGraph, invokeBuilder, TYPE_WIDTH, INPUT_TYPES } from './ast.mjs';
 import { emitWGSL } from './emit-wgsl.mjs';
 import { emitGLSL } from './emit-glsl.mjs';
+import {
+  planBandLimit, makeBlCpuRuntime, normDpVec, maxCompCpu, zeroFwCpu,
+  evalNodeFwCpu, evalNodeLvCpu, applyLostBumpRoughnessCpu,
+} from './band-limit.mjs';
 
 // --- 1:1 Deterministic Runtime Matching WGSL & GLSL 300 es (PCG3D/2D + Quilez Voronoi) ---
 const pcgScratch = /* @__PURE__ */ new Uint32Array(3);
@@ -505,7 +509,7 @@ function mapVec3(a, b, c, fn) {
   return out;
 }
 
-export const FIELD_JS_RUNTIME = /* @__PURE__ */ Object.freeze({
+const FIELD_JS_RUNTIME_BASE = {
   // Scalar helpers
   mod: s_mod,
   pow: s_pow,
@@ -639,6 +643,16 @@ export const FIELD_JS_RUNTIME = /* @__PURE__ */ Object.freeze({
   smoothSubtract: g4_smooth_subtract,
   smoothIntersect: g4_smooth_intersect,
   repeat: g4_repeat,
+  normDpVec,
+  maxComp: maxCompCpu,
+  applyLostBumpRoughness: applyLostBumpRoughnessCpu,
+  evalNodeFwCpu,
+  evalNodeLvCpu,
+};
+
+export const FIELD_JS_RUNTIME = /* @__PURE__ */ Object.freeze({
+  ...FIELD_JS_RUNTIME_BASE,
+  .../* @__PURE__ */ makeBlCpuRuntime(FIELD_JS_RUNTIME_BASE),
 });
 
 const SWIZ_IDX = { x: 0, y: 1, z: 2, w: 3, r: 0, g: 1, b: 2, a: 3 };
@@ -777,9 +791,89 @@ function emitJsNode(node, ref, mode) {
   }
 }
 
+function emitJsBlCall(node, a0, fwVecExpr, fwScalarExpr) {
+  switch (node.op) {
+    case 'checker': return `rt.checkerBl(${a0}, ${fwVecExpr})`;
+    case 'noise2D': return `rt.noise2dBl(${a0}, ${fwScalarExpr})`;
+    case 'noise3D': return `rt.noise3dBl(${a0}, ${fwScalarExpr})`;
+    case 'fbm': return `rt.fbmBl(${a0}, ${node.value.octaves}, ${jsNum(node.value.lacunarity)}, ${jsNum(node.value.gain)}, ${fwScalarExpr})`;
+    case 'fbm2D': return `rt.fbm2dBl(${a0}, ${node.value.octaves}, ${jsNum(node.value.lacunarity)}, ${jsNum(node.value.gain)}, ${fwScalarExpr})`;
+    case 'ridged': return `rt.ridgedBl(${a0}, ${node.value.octaves}, ${jsNum(node.value.lacunarity)}, ${jsNum(node.value.gain)}, ${fwScalarExpr})`;
+    case 'ridged2D': return `rt.ridged2dBl(${a0}, ${node.value.octaves}, ${jsNum(node.value.lacunarity)}, ${jsNum(node.value.gain)}, ${fwScalarExpr})`;
+    case 'voronoi': return `rt.voronoiBl(${a0}, ${fwScalarExpr})`;
+    case 'voronoi2D': return `rt.voronoi2dBl(${a0}, ${fwScalarExpr})`;
+    case 'voronoi3Ext': return `rt.voronoi3ExtBl(${a0}, ${fwScalarExpr})`;
+    case 'voronoi2Ext': return `rt.voronoi2ExtBl(${a0}, ${fwScalarExpr})`;
+    default: return null;
+  }
+}
+
+function jsZeroFw(type) {
+  const w = TYPE_WIDTH[type] ?? 1;
+  return w === 1 ? '0' : `[${new Array(w).fill('0').join(', ')}]`;
+}
+
+function emitJsFwExpr(node, fwRef, valRef, hasFw, nodeIdx) {
+  const isS = node.type === 'f32';
+  const a = node.args;
+  switch (node.op) {
+    case 'input':
+      if (node.value === 'pos') return '_dpPos';
+      if (node.value === 'uv') return '_dpUv';
+      if (node.value === 'localPos') return '_dpLocalPos';
+      return jsZeroFw(node.type);
+    case 'swizzle': {
+      const m = node.value, src = fwRef(a[0]);
+      if (m.length === 1) return `${src}[${SWIZ_IDX[m[0]]}]`;
+      return `[${Array.from(m, (ch) => `${src}[${SWIZ_IDX[ch]}]`).join(', ')}]`;
+    }
+    case 'splat': {
+      const w = TYPE_WIDTH[node.type];
+      return `rt.splat${w}(${fwRef(a[0])})`;
+    }
+    case 'construct': {
+      const parts = a.map((c) => {
+        const fc = hasFw(c) ? fwRef(c) : jsZeroFw(c.type);
+        return c.type === 'f32' ? fc : `...${fc}`;
+      });
+      return `[${parts.join(', ')}]`;
+    }
+    case 'neg': case 'abs': case 'sin': case 'cos':
+    case 'repeat': case 'mod': case 'fract': case 'clamp': case 'saturate':
+      return fwRef(a[0]);
+    case 'add': case 'sub': {
+      const h0 = hasFw(a[0]), h1 = hasFw(a[1]);
+      if (h0 && h1) return isS ? `(${fwRef(a[0])} + ${fwRef(a[1])})` : `rt.vadd(${fwRef(a[0])}, ${fwRef(a[1])})`;
+      return h0 ? fwRef(a[0]) : fwRef(a[1]);
+    }
+    case 'mul': {
+      const h0 = hasFw(a[0]), h1 = hasFw(a[1]);
+      const mTerm = (fExpr, fType, vExpr, vType) => {
+        if (isS) return `(${fExpr} * Math.abs(${vExpr}))`;
+        if (fType === 'f32') return `rt.vmuls(rt.vabs(${vExpr}), ${fExpr})`;
+        if (vType === 'f32') return `rt.vmuls(${fExpr}, Math.abs(${vExpr}))`;
+        return `rt.vmul(${fExpr}, rt.vabs(${vExpr}))`;
+      };
+      const t0 = h0 ? mTerm(fwRef(a[0]), a[0].type, valRef(a[1]), a[1].type) : '';
+      const t1 = h1 ? mTerm(fwRef(a[1]), a[1].type, valRef(a[0]), a[0].type) : '';
+      if (h0 && h1) return isS ? `(${t0} + ${t1})` : `rt.vadd(${t0}, ${t1})`;
+      return t0 || t1;
+    }
+    default: {
+      const fArgs = `[${a.map((c) => (hasFw(c) ? fwRef(c) : jsZeroFw(c.type))).join(', ')}]`;
+      const vArgs = `[${a.map((c) => valRef(c)).join(', ')}]`;
+      return `rt.evalNodeFwCpu(_blNodes[${nodeIdx}], ${fArgs}, ${vArgs}, ${valRef(node)})`;
+    }
+  }
+}
+
 export function emitJS(exprOrMaterial, opts = {}) {
   const graph = opts._graph ?? analyzeFieldGraph(exprOrMaterial, opts);
   const mode = opts.mode ?? 'ctx'; // 'ctx' | 'xyz'
+  const bandLimit = Boolean(opts.bandLimit);
+  const bumpScale = opts.bumpScale !== undefined ? Math.max(0, Number(opts.bumpScale) || 0) : 0.35;
+  const blPlan = bandLimit && mode === 'ctx' ? planBandLimit(graph, { bumpScale }) : null;
+  const useBl = Boolean(blPlan?.hasAny);
 
   const lines = [];
   if (mode === 'xyz') {
@@ -819,17 +913,45 @@ export function emitJS(exprOrMaterial, opts = {}) {
       lines.push('const _um = c.uniforms || null;');
       lines.push('const _u = c;');
     }
+    if (useBl) {
+      if (blPlan.needDpPos) lines.push('const _dpPos = rt.normDpVec(c.dpPos, 3);');
+      if (blPlan.needDpUv) lines.push('const _dpUv = rt.normDpVec(c.dpUv, 2);');
+      if (blPlan.needDpLocalPos) lines.push('const _dpLocalPos = rt.normDpVec(c.dpLocalPos, 3);');
+      if (blPlan.hasLostBump) {
+        const dpP = blPlan.needDpPos ? 'rt.maxComp(_dpPos)' : '0';
+        const dpU = blPlan.needDpUv ? 'rt.maxComp(_dpUv)' : '0';
+        const dpL = blPlan.needDpLocalPos ? 'rt.maxComp(_dpLocalPos)' : '0';
+        lines.push(`const _bl_dpP = ${dpP}; const _bl_dpU = ${dpU}; const _bl_dpL = ${dpL};`);
+        lines.push('const _bl_dpRef = _bl_dpP > 1e-6 ? _bl_dpP : (_bl_dpU > 1e-6 ? _bl_dpU : _bl_dpL);');
+      }
+    }
   }
 
   const exprCache = new Map();
+  const fwCache = new Map();
+  const lvCache = new Map();
+  const blNodes = [];
+  let fwIdx = 0;
+  let lvIdx = 0;
   const ref = (child) => {
     const bound = graph.boundVars.get(child.key);
     if (bound) return bound;
     return exprCache.get(child.key);
   };
+  const hasFw = (c) => Boolean(useBl && blPlan.hasFwKeys.has(c.key) && fwCache.has(c.key));
+  const fwRef = (c) => fwCache.get(c.key);
+  const hasLv = (c) => Boolean(useBl && blPlan.heightVarKeys.has(c.key) && lvCache.has(c.key));
+  const lvRef = (c) => lvCache.get(c.key);
 
   for (const node of graph.topoNodes) {
-    const code = emitJsNode(node, ref, mode);
+    let code;
+    if (useBl && blPlan.blNodeKeys.has(node.key)) {
+      const a0 = node.args[0];
+      const fwArg0 = fwRef(a0);
+      code = emitJsBlCall(node, ref(a0), fwArg0, `rt.maxComp(${fwArg0})`);
+    } else {
+      code = emitJsNode(node, ref, mode);
+    }
     const varName = graph.boundVars.get(node.key);
     if (varName) {
       lines.push(`const ${varName} = ${code};`);
@@ -837,10 +959,37 @@ export function emitJS(exprOrMaterial, opts = {}) {
     } else {
       exprCache.set(node.key, code);
     }
+    if (useBl && blPlan.hasFwKeys.has(node.key)) {
+      const ni = blNodes.length;
+      blNodes.push(node);
+      const fwCode = emitJsFwExpr(node, fwRef, ref, hasFw, ni);
+      if (node.op === 'input') {
+        fwCache.set(node.key, fwCode);
+      } else {
+        const fn = `_fw${fwIdx++}`;
+        lines.push(`const ${fn} = ${fwCode};`);
+        fwCache.set(node.key, fn);
+      }
+    }
+    if (useBl && blPlan.heightVarKeys.has(node.key)) {
+      const ni = blNodes.length;
+      blNodes.push(node);
+      const lArgs = `[${node.args.map((c) => (hasLv(c) ? lvRef(c) : '0')).join(', ')}]`;
+      const vArgs = `[${node.args.map((c) => ref(c)).join(', ')}]`;
+      const fwS0 = node.args[0] && hasFw(node.args[0]) ? `rt.maxComp(${fwRef(node.args[0])})` : '0';
+      const ln = `_lv${lvIdx++}`;
+      lines.push(`const ${ln} = rt.evalNodeLvCpu(_blNodes[${ni}], ${lArgs}, ${vArgs}, ${fwS0}, _bl_dpRef);`);
+      lvCache.set(node.key, ln);
+    }
   }
 
   if (graph.isMaterial) {
-    const fields = graph.rootEntries.map((r) => `  ${r.name}: ${ref(r.expr)},`).join('\n');
+    const fields = graph.rootEntries.map((r) => {
+      if (r.name === 'roughness' && useBl && blPlan.hasLostBump) {
+        return `  roughness: rt.applyLostBumpRoughness(${ref(r.expr)}, ${lvRef(graph.channels.height)}, ${jsNum(bumpScale)}),`;
+      }
+      return `  ${r.name}: ${ref(r.expr)},`;
+    }).join('\n');
     lines.push(`return {\n${fields}\n};`);
   } else {
     lines.push(`return ${ref(graph.rootEntries[0].expr)};`);
@@ -852,27 +1001,28 @@ export function emitJS(exprOrMaterial, opts = {}) {
   // and transparently falls back to the CSP-safe AST interpreter if `unsafe-eval` is disallowed.
   let compiledFn = null;
   let useInterpreter = false;
+  const evalOpts = useBl ? { bandLimit: true, bumpScale, _blPlan: blPlan } : null;
   const fn = mode === 'xyz'
     ? function g4_eval_xyz_lazy(x, y, z, t) {
         if (!compiledFn && !useInterpreter) {
           try {
-            compiledFn = new Function('rt', `return function g4_eval_xyz(x, y, z, t) {\n${body}\n};`)(FIELD_JS_RUNTIME);
+            compiledFn = new Function('rt', '_blNodes', `return function g4_eval_xyz(x, y, z, t) {\n${body}\n};`)(FIELD_JS_RUNTIME, blNodes);
           } catch {
             useInterpreter = true;
           }
         }
-        if (useInterpreter) return evalGraphCpu(graph, { pos: [x, y, z], time: t || 0 });
+        if (useInterpreter) return evalGraphCpu(graph, { pos: [x, y, z], time: t || 0 }, evalOpts);
         return compiledFn(x, y, z, t);
       }
     : function g4_eval_field_lazy(ctx) {
         if (!compiledFn && !useInterpreter) {
           try {
-            compiledFn = new Function('rt', `return function g4_eval_field(ctx) {\n${body}\n};`)(FIELD_JS_RUNTIME);
+            compiledFn = new Function('rt', '_blNodes', `return function g4_eval_field(ctx) {\n${body}\n};`)(FIELD_JS_RUNTIME, blNodes);
           } catch {
             useInterpreter = true;
           }
         }
-        if (useInterpreter) return evalGraphCpu(graph, ctx);
+        if (useInterpreter) return evalGraphCpu(graph, ctx, evalOpts);
         return compiledFn(ctx);
       };
 
@@ -887,10 +1037,20 @@ export function emitJS(exprOrMaterial, opts = {}) {
 }
 
 // --- CSP-safe direct AST interpreter (zero `new Function` / `eval`) ---
-export function evalGraphCpu(graph, ctx) {
+export function evalGraphCpu(graph, ctx, opts = null) {
   const c = ctx || {};
   const rt = FIELD_JS_RUNTIME;
   const um = c.uniforms || null;
+  const bandLimit = Boolean(opts?.bandLimit);
+  const bumpScale = opts?.bumpScale !== undefined ? Math.max(0, Number(opts.bumpScale) || 0) : 0.35;
+  const blPlan = bandLimit ? (opts?._blPlan ?? planBandLimit(graph, { bumpScale })) : null;
+  const useBl = Boolean(blPlan?.hasAny);
+  const dpPos = useBl ? normDpVec(c.dpPos, 3) : null;
+  const dpUv = useBl ? normDpVec(c.dpUv, 2) : null;
+  const dpLocalPos = useBl ? normDpVec(c.dpLocalPos, 3) : null;
+  const dpRef = useBl && blPlan.hasLostBump
+    ? (maxCompCpu(dpPos) > 1e-6 ? maxCompCpu(dpPos) : (maxCompCpu(dpUv) > 1e-6 ? maxCompCpu(dpUv) : maxCompCpu(dpLocalPos)))
+    : 0;
   const inputs = {
     pos: c.pos || c.position || [0, 0, 0],
     normal: c.normal || [0, 1, 0],
@@ -908,12 +1068,33 @@ export function evalGraphCpu(graph, ctx) {
   };
 
   const vals = new Map();
+  const fws = useBl ? new Map() : null;
+  const lvs = useBl && blPlan.hasLostBump ? new Map() : null;
   for (const node of graph.topoNodes) {
     const isScalar = node.type === 'f32' || node.type === 'bool';
     const w = TYPE_WIDTH[node.type];
     const args = node.args;
+    const isBl = useBl && blPlan.blNodeKeys.has(node.key);
     let v;
-    switch (node.op) {
+    if (isBl) {
+      const a0 = vals.get(args[0].key);
+      const fw0 = fws.get(args[0].key);
+      const fwS = maxCompCpu(fw0);
+      switch (node.op) {
+        case 'noise2D': v = rt.noise2dBl(a0, fwS); break;
+        case 'noise3D': v = rt.noise3dBl(a0, fwS); break;
+        case 'fbm': v = rt.fbmBl(a0, node.value.octaves, node.value.lacunarity, node.value.gain, fwS); break;
+        case 'fbm2D': v = rt.fbm2dBl(a0, node.value.octaves, node.value.lacunarity, node.value.gain, fwS); break;
+        case 'ridged': v = rt.ridgedBl(a0, node.value.octaves, node.value.lacunarity, node.value.gain, fwS); break;
+        case 'ridged2D': v = rt.ridged2dBl(a0, node.value.octaves, node.value.lacunarity, node.value.gain, fwS); break;
+        case 'voronoi': v = rt.voronoiBl(a0, fwS); break;
+        case 'voronoi2D': v = rt.voronoi2dBl(a0, fwS); break;
+        case 'voronoi3Ext': v = rt.voronoi3ExtBl(a0, fwS); break;
+        case 'voronoi2Ext': v = rt.voronoi2ExtBl(a0, fwS); break;
+        case 'checker': v = rt.checkerBl(a0, fw0); break;
+        default: throw new Error(`Unsupported band-limited CPU AST op: '${node.op}'`);
+      }
+    } else switch (node.op) {
       case 'const':
         v = Array.isArray(node.value) ? [...node.value] : node.value;
         break;
@@ -1046,11 +1227,29 @@ export function evalGraphCpu(graph, ctx) {
         throw new Error(`Unsupported CPU AST op: '${node.op}'`);
     }
     vals.set(node.key, v);
+    if (useBl && blPlan.hasFwKeys.has(node.key)) {
+      if (node.op === 'input') {
+        fws.set(node.key, node.value === 'pos' ? dpPos : node.value === 'uv' ? dpUv : node.value === 'localPos' ? dpLocalPos : zeroFwCpu(node.type));
+      } else {
+        const fwArgs = args.map((ch) => (fws.has(ch.key) ? fws.get(ch.key) : zeroFwCpu(ch.type)));
+        const valArgs = args.map((ch) => vals.get(ch.key));
+        fws.set(node.key, evalNodeFwCpu(node, fwArgs, valArgs, v));
+      }
+    }
+    if (lvs && blPlan.heightVarKeys.has(node.key)) {
+      const lvArgs = args.map((ch) => lvs.get(ch.key) ?? 0);
+      const valArgs = args.map((ch) => vals.get(ch.key));
+      const fwS0 = args[0] && fws.has(args[0].key) ? maxCompCpu(fws.get(args[0].key)) : 0;
+      lvs.set(node.key, evalNodeLvCpu(node, lvArgs, valArgs, fwS0, dpRef));
+    }
   }
 
   if (graph.isMaterial) {
     const out = {};
     for (const r of graph.rootEntries) out[r.name] = vals.get(r.expr.key);
+    if (lvs && blPlan.hasLostBump) {
+      out.roughness = applyLostBumpRoughnessCpu(out.roughness, lvs.get(graph.channels.height.key) ?? 0, bumpScale);
+    }
     return out;
   }
   return vals.get(graph.rootEntries[0].expr.key);
