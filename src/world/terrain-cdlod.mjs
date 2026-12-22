@@ -233,6 +233,8 @@ function tileKey(tx, tz, lod) {
   return `${lod}:${tx},${tz}`;
 }
 
+const ZERO_ORIGIN64 = new Float64Array(3);
+
 function unwrapRenderer(viewerOrRenderer) {
   if (!viewerOrRenderer || typeof viewerOrRenderer !== 'object') return { viewer: null, renderer: null };
   if ('renderer' in viewerOrRenderer && viewerOrRenderer.renderer) {
@@ -279,10 +281,13 @@ export class CdlodTerrain {
     this.materialOpts = opts.material ?? {};
 
     this._source = normalizeHeightSource(opts.heightSource, this.worldSize, this.originX, this.originZ);
+    const rendererOrigin = renderer?.getFloatingOrigin?.() ?? viewer?.getFloatingOrigin?.() ?? null;
     this.floatingOrigin = opts.floatingOrigin
-      ?? renderer?.getFloatingOrigin?.()
-      ?? viewer?.getFloatingOrigin?.()
+      ?? rendererOrigin
       ?? new FloatingOrigin64({ sectorSize: opts.sectorSize ?? 256 });
+    this._rendererOwnsOrigin = Boolean(renderer && typeof renderer.render === 'function' && rendererOrigin && this.floatingOrigin === rendererOrigin);
+    this._uploadedOrigin64 = new Float64Array(3);
+    this._hasUploadedOrigin = false;
 
     // Persistent sculpt brush list so unloaded/streamed tiles and `getHeightAt` always stay 1:1 with live edits.
     this._brushes = [];
@@ -321,6 +326,7 @@ export class CdlodTerrain {
           heightScale: this.heightScale,
           castShadow: this.castShadow,
           material: this.materialOpts,
+          onBeforeRender: (origin64) => this._syncOriginToGpu(origin64),
         });
         for (const tile of this._tiles.values()) {
           this._gpuPass.uploadHeightTile(tile.layer, tile.heights);
@@ -633,12 +639,37 @@ export class CdlodTerrain {
     return { tile, uMin: 0, vMin: 0, uSpan: 1, vSpan: 1 };
   }
 
-  _uploadLastPatchesToGpu() {
+  _activeOrigin64() {
+    if (this._rendererOwnsOrigin) {
+      const liveOrigin = this.renderer?.getFloatingOrigin?.();
+      if (liveOrigin) this.floatingOrigin = liveOrigin;
+      if (this._gpuPass) return this._gpuPass.getActiveOrigin64();
+      return ZERO_ORIGIN64;
+    }
+    return this.floatingOrigin?.rteOrigin64 ?? ZERO_ORIGIN64;
+  }
+
+  _syncOriginToGpu(origin64) {
+    if (this._disposed || !this._gpuPass || this._lastPatches.length === 0) return;
+    const ox = Number(origin64?.[0] ?? 0);
+    const oy = Number(origin64?.[1] ?? 0);
+    const oz = Number(origin64?.[2] ?? 0);
+    if (this._hasUploadedOrigin && ox === this._uploadedOrigin64[0] && oy === this._uploadedOrigin64[1] && oz === this._uploadedOrigin64[2]) {
+      return;
+    }
+    this._uploadLastPatchesToGpu(origin64);
+  }
+
+  _uploadLastPatchesToGpu(origin64 = null) {
     if (!this._gpuPass) return;
-    const rte = this.floatingOrigin.rteOrigin64;
+    const rte = origin64 ?? this._activeOrigin64();
     const ox = Number(rte[0] ?? 0);
     const oy = Number(rte[1] ?? 0);
     const oz = Number(rte[2] ?? 0);
+    this._uploadedOrigin64[0] = ox;
+    this._uploadedOrigin64[1] = oy;
+    this._uploadedOrigin64[2] = oz;
+    this._hasUploadedOrigin = true;
     const out = this._patchScratch;
     const list = this._lastPatches;
     const count = Math.min(list.length, this.maxPatches);
@@ -701,7 +732,7 @@ export class CdlodTerrain {
    * and upload the compact patch instance buffer in `FloatingOrigin64` RTE space.
    */
   update(camPos64 = [0, 20, 0], opts = {}) {
-    if (this._disposed) return { patchCount: 0, visiblePatches: [], lodCounts: [], residentTiles: 0, rteOrigin64: this.floatingOrigin.rteOrigin64 };
+    if (this._disposed) return { patchCount: 0, visiblePatches: [], lodCounts: [], residentTiles: 0, rteOrigin64: this._activeOrigin64() };
     const cx = Number(camPos64[0] ?? 0);
     const cy = Number(camPos64[1] ?? 0);
     const cz = Number(camPos64[2] ?? 0);
@@ -709,9 +740,10 @@ export class CdlodTerrain {
     this._lastCam64[1] = cy;
     this._lastCam64[2] = cz;
 
-    if (opts.updateOrigin !== false && typeof this.floatingOrigin?.update === 'function') {
+    if (!this._rendererOwnsOrigin && opts.updateOrigin !== false && typeof this.floatingOrigin?.update === 'function') {
       this.floatingOrigin.update(this._lastCam64);
     }
+    const activeOrigin = this._activeOrigin64();
 
     const sel = selectCdlodPatches({
       camPos64: this._lastCam64,
@@ -725,7 +757,7 @@ export class CdlodTerrain {
       minHeight: this.minHeight,
       maxHeight: this.maxHeight,
       frustumPlanes: opts.frustumPlanes ?? null,
-      frustumOrigin64: opts.frustumOrigin64 ?? this.floatingOrigin.rteOrigin64,
+      frustumOrigin64: opts.frustumOrigin64 ?? activeOrigin,
       maxPatches: this.maxPatches,
     });
 
@@ -744,7 +776,7 @@ export class CdlodTerrain {
     }
     this._lastPatches = patches;
 
-    this._uploadLastPatchesToGpu();
+    this._uploadLastPatchesToGpu(activeOrigin);
     this._updateFallbackMesh(this._lastCam64);
 
     return {
@@ -752,7 +784,7 @@ export class CdlodTerrain {
       visiblePatches: patches,
       lodCounts: Array.from(this._lastLodCounts),
       residentTiles: this._tiles.size,
-      rteOrigin64: this.floatingOrigin.rteOrigin64,
+      rteOrigin64: activeOrigin,
     };
   }
 

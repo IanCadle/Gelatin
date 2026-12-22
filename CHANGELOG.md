@@ -27,6 +27,7 @@
 - Fixed opaque Z-prepass (`hdr-frame.mjs` and `cull-instances.mjs`) to skip objects hidden by `layerMask` / mirror `excludeIds` or using `depthWrite: false` / `depthTest: false`, clip objects using clip-aware depth shaders (`zPre*Clip` / `fs_depth_culled_clip`), and cache `r._bundles.zPre` per `layerMask` and clip-plane state.
 - Fixed back-to-front sorting of glass, alpha-blended, and ordered overlay objects far from the world origin (`> 256 m` RTE floating origin) by passing the unshifted world eye position (`r._eye64`) to `sortedItems()` in `hdr-frame.mjs`.
 - **Scene Switch Isolation (`setScene`):** Tracked scene-owned `areaLights`, `decals`, and `style` on `WebGpuCinemaRenderer` so `setScene()` clears only what the previous scene set and restores start-up options, leaving start-up options, imperative settings, and `reflectionProbes` intact across scene switches.
+- Fixed streaming CDLOD terrain (`createCdlodTerrain`) separating 256 m from scene objects in negative quadrants or on floating-origin sector crossings: when the floating origin belongs to a renderer, `terrain.update()` no longer mutates it, reads the renderer's active RTE origin, and re-uploads patch origins inside the render pass whenever the active origin changes.
 
 ## v1.7.4 — Full Safari 26 / iOS 26 WebGPU Compatibility & Engine Hardening
 
