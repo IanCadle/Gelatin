@@ -481,6 +481,7 @@ struct MeshletState {
     in_normals: Vec<f32>,
     in_uvs: Vec<f32>,
     in_indices: Vec<u32>,
+    in_locked: Vec<u8>,
     in_attrs: Vec<f32>,
     out_attrs: Vec<f32>,
     quant_verts: Vec<u32>,
@@ -502,6 +503,7 @@ impl MeshletState {
             in_normals: Vec::new(),
             in_uvs: Vec::new(),
             in_indices: Vec::new(),
+            in_locked: Vec::new(),
             in_attrs: Vec::new(),
             out_attrs: Vec::new(),
             quant_verts: Vec::new(),
@@ -560,6 +562,18 @@ pub extern "C" fn reserve_uvs(len: usize) -> *mut f32 {
 #[no_mangle]
 pub extern "C" fn reserve_indices(len: usize) -> *mut u32 {
     unsafe { resize_staging(&mut STATE.get_mut().in_indices, len, 128_000_000, 0) }
+}
+
+#[no_mangle]
+pub extern "C" fn reserve_locked_verts(len: usize) -> *mut u8 {
+    unsafe {
+        let st = STATE.get_mut();
+        if len == 0 {
+            st.in_locked.clear();
+            return core::ptr::null_mut();
+        }
+        resize_staging(&mut st.in_locked, len, 64_000_000, 0)
+    }
 }
 
 #[no_mangle]
@@ -647,6 +661,7 @@ pub extern "C" fn shrink_meshlet_arena() {
         shrink_vec(&mut st.in_normals);
         shrink_vec(&mut st.in_uvs);
         shrink_vec(&mut st.in_indices);
+        shrink_vec(&mut st.in_locked);
         shrink_vec(&mut st.in_attrs);
         shrink_vec(&mut st.out_attrs);
         shrink_vec(&mut st.quant_verts);
@@ -1978,7 +1993,7 @@ fn weld_poles_and_pair_seams(sc: &mut GlobalScratch, lv_cnt: usize, lt_cnt: usiz
         let mut any_welded = false;
         for i in 0..lv_cnt {
             let vi = *vcur.add(i) as usize;
-            if *bflag.add(vi) != 0 {
+            if *bflag.add(vi) != 0 || *locked.add(vi) != 0 {
                 continue;
             }
             let ki = *mkeys.add(i);
@@ -1990,6 +2005,7 @@ fn weld_poles_and_pair_seams(sc: &mut GlobalScratch, lv_cnt: usize, lt_cnt: usiz
             while j < lv_cnt && *mkeys.add(j) - ki <= 100_000 {
                 let vj = *vcur.add(j) as usize;
                 if *bflag.add(vj) == 0
+                    && *locked.add(vj) == 0
                     && dist2_3(pi, *lpos.add(vj)) <= 1e-8
                     && dot3(ni, *lnrm.add(vj)) > 0.999
                 {
@@ -2039,6 +2055,7 @@ fn simplify_group_simd(
     positions: &[f32],
     normals: &[f32],
     uvs: &[f32],
+    pinned: &[u8],
     attr_weight: f32,
     relax_open_borders: bool,
     target_reduction: f32,
@@ -2127,7 +2144,8 @@ fn simplify_group_simd(
                 ];
                 *lnrm_s.get_unchecked_mut(i) = [*nrm_p.add(o), *nrm_p.add(o + 1), *nrm_p.add(o + 2)];
                 *luv_s.get_unchecked_mut(i) = [*uv_p.add(uo), *uv_p.add(uo + 1)];
-                *locked_s.get_unchecked_mut(i) = *glock_s.get_unchecked(gu);
+                let pin = if gu < pinned.len() && *pinned.get_unchecked(gu) != 0 { 3 } else { 0 };
+                *locked_s.get_unchecked_mut(i) = *glock_s.get_unchecked(gu) | pin;
             }
         }
     }
@@ -2316,7 +2334,7 @@ fn simplify_group_simd(
     if !preserve_borders {
         for v in 0..lv_cnt {
             if sc.border_flag[v] != 0 {
-                sc.locked[v] = 1;
+                sc.locked[v] |= 1;
             }
         }
     } else if use_crease_tangents {
@@ -2365,17 +2383,17 @@ fn simplify_group_simd(
                     } else if *deg_p == 2 {
                         let d0 = *bdir_s.get_unchecked(idx);
                         if dot3(d0, t_d) > corner_dot_max {
-                            *locked_s.get_unchecked_mut(idx) = 1;
+                            *locked_s.get_unchecked_mut(idx) |= 1;
                         }
                     } else {
-                        *locked_s.get_unchecked_mut(idx) = 1;
+                        *locked_s.get_unchecked_mut(idx) |= 1;
                     }
                 }
             }
         }
         for v in 0..lv_cnt {
             if bdeg_s[v] == 1 {
-                locked_s[v] = 1;
+                locked_s[v] |= 1;
             }
         }
     }
@@ -2734,6 +2752,34 @@ fn simplify_group_simd(
                             *v_t_off_s.get_unchecked(s_u + 1) as usize,
                         )
                     };
+                    let dst_pin = unsafe { (*locked_s.get_unchecked(d_u) & 2) != 0 };
+                    let mut opp0 = u32::MAX;
+                    let mut opp1 = u32::MAX;
+                    let mut opp0_surv = false;
+                    let mut opp1_surv = false;
+                    if dst_pin {
+                        for k in s_off..e_off {
+                            let ti = unsafe { *v_t_adj_s.get_unchecked(k) } as usize;
+                            if unsafe { *tri_dead_s.get_unchecked(ti) } != 0 {
+                                continue;
+                            }
+                            let t = unsafe { *l_tris_s.get_unchecked(ti) };
+                            let a = find_rep(remap_s, t[0]);
+                            let b = find_rep(remap_s, t[1]);
+                            let cv = find_rep(remap_s, t[2]);
+                            if a == b || b == cv || cv == a {
+                                continue;
+                            }
+                            if a == d_v || b == d_v || cv == d_v {
+                                let opp = if a != s_v && a != d_v { a } else if b != s_v && b != d_v { b } else { cv };
+                                if opp0 == u32::MAX {
+                                    opp0 = opp;
+                                } else if opp1 == u32::MAX && opp != opp0 {
+                                    opp1 = opp;
+                                }
+                            }
+                        }
+                    }
                     let mut side_surv = 0u32;
                     let mut side_dead = 0u32;
 
@@ -2763,6 +2809,16 @@ fn simplify_group_simd(
                         } else {
                             continue;
                         };
+                        if dst_pin {
+                            if (unsafe { (*locked_s.get_unchecked(p1 as usize) & 2) != 0 } && p1 != opp0 && p1 != opp1)
+                                || (unsafe { (*locked_s.get_unchecked(p2 as usize) & 2) != 0 } && p2 != opp0 && p2 != opp1)
+                            {
+                                flips = true;
+                                break;
+                            }
+                            if p1 == opp0 || p2 == opp0 { opp0_surv = true; }
+                            if p1 == opp1 || p2 == opp1 { opp1_surv = true; }
+                        }
                         side_surv += 1;
                         let (o1, o2, n1, n2) = unsafe {
                             (
@@ -2813,6 +2869,13 @@ fn simplify_group_simd(
                                 break;
                             }
                         }
+                    }
+                    if dst_pin
+                        && ((opp0 != u32::MAX && unsafe { (*locked_s.get_unchecked(opp0 as usize) & 2) != 0 } && !opp0_surv)
+                            || (opp1 != u32::MAX && unsafe { (*locked_s.get_unchecked(opp1 as usize) & 2) != 0 } && !opp1_surv))
+                    {
+                        flips = true;
+                        break;
                     }
                     if flips || side_surv == 0 || (n_sides == 2 && side_dead == 0) {
                         flips = true;
@@ -3101,6 +3164,10 @@ pub extern "C" fn build_meshlet_dag(
         let extent = (mx[0] - mn[0]).max(mx[1] - mn[1]).max(mx[2] - mn[2]).max(1e-6);
         let inv_ext = 1.0 / extent;
 
+        let pinned_ptr = st.in_locked.as_ptr();
+        let pinned_len = if st.in_locked.len() >= v_count { v_count } else { 0 };
+        let pinned = core::slice::from_raw_parts(pinned_ptr, pinned_len);
+
         let sc = &mut st.scratch;
         let pools = &mut st.pools;
         pools.clear();
@@ -3248,7 +3315,7 @@ pub extern "C" fn build_meshlet_dag(
                 };
                 let orig_tris = sc.g_tris.len();
 
-                let qem_err = simplify_group_simd(positions, normals, uvs, aw, relax_open, st.target_reduction, sc);
+                let qem_err = simplify_group_simd(positions, normals, uvs, pinned, aw, relax_open, st.target_reduction, sc);
                 let simp_len = sc.simp_out.len();
                 if simp_len < orig_tris {
                     level_reduced = true;
@@ -3511,6 +3578,7 @@ pub extern "C" fn build_meshlet_dag(
             0.0,
         ];
 
+        st.in_locked.clear();
         total_clusters as u32
     }
 }

@@ -501,7 +501,7 @@ function partitionClustersJs(clusters, levelIndices, vCount, targetGroupSize) {
   return groups;
 }
 
-function simplifyGroupJs(positions, normals, uvs, groupTris, globalLocked, attrWeight, relaxOpenBorders = false, creaseState = null, targetReduction = 0.5) {
+function simplifyGroupJs(positions, normals, uvs, groupTris, globalLocked, attrWeight, relaxOpenBorders = false, creaseState = null, targetReduction = 0.5, pinnedVerts = null) {
   const tCnt = groupTris.length;
   if (tCnt <= 4) return { tris: groupTris.slice(), error: 0 };
   const retain = Math.max(0.25, Math.min(0.75, 1 - (Number.isFinite(targetReduction) ? targetReduction : 0.5)));
@@ -539,6 +539,7 @@ function simplifyGroupJs(positions, normals, uvs, groupTris, globalLocked, attrW
   const lnrm = new Float32Array(lvCnt * 3);
   const luv = new Float32Array(lvCnt * 2);
   const locked = new Uint8Array(lvCnt);
+  const pinnedLocal = pinnedVerts ? new Uint8Array(lvCnt) : null;
   for (let i = 0; i < lvCnt; i++) {
     const g = l2g[i], o3 = g * 3, o2 = g * 2;
     lpos[i * 3] = (positions[o3] - mn[0]) * invExt;
@@ -546,7 +547,8 @@ function simplifyGroupJs(positions, normals, uvs, groupTris, globalLocked, attrW
     lpos[i * 3 + 2] = (positions[o3 + 2] - mn[2]) * invExt;
     lnrm[i * 3] = normals[o3]; lnrm[i * 3 + 1] = normals[o3 + 1]; lnrm[i * 3 + 2] = normals[o3 + 2];
     luv[i * 2] = uvs[o2]; luv[i * 2 + 1] = uvs[o2 + 1];
-    if (globalLocked[g]) locked[i] = 1;
+    if (pinnedVerts && pinnedVerts[g]) { locked[i] = 1; pinnedLocal[i] = 1; }
+    else if (globalLocked[g]) locked[i] = 1;
   }
 
   const seamTwin = new Int32Array(lvCnt);
@@ -562,7 +564,7 @@ function simplifyGroupJs(positions, normals, uvs, groupTris, globalLocked, attrW
     let anyWelded = false;
     for (let i = 0; i < lvCnt; i++) {
       const vi = vOrd[i];
-      if (vis[vi]) continue;
+      if (vis[vi] || locked[vi]) continue;
       const oi = vi * 3;
       const pix = lpos[oi], piy = lpos[oi + 1], piz = lpos[oi + 2];
       const nix = lnrm[oi], niy = lnrm[oi + 1], niz = lnrm[oi + 2];
@@ -570,7 +572,7 @@ function simplifyGroupJs(positions, normals, uvs, groupTris, globalLocked, attrW
       for (let j = i + 1; j < lvCnt; j++) {
         const vj = vOrd[j], oj = vj * 3;
         if (lpos[oj] - pix > 1e-4) break;
-        if (vis[vj]) continue;
+        if (vis[vj] || locked[vj]) continue;
         const dx = lpos[oj] - pix, dy = lpos[oj + 1] - piy, dz = lpos[oj + 2] - piz;
         if (dx * dx + dy * dy + dz * dz <= 1e-8 && nix * lnrm[oj] + niy * lnrm[oj + 1] + niz * lnrm[oj + 2] > 0.999) {
           grp.push(vj);
@@ -841,12 +843,33 @@ function simplifyGroupJs(positions, normals, uvs, groupTris, globalLocked, attrW
       for (let si = 0; si < sides.length; si++) {
         const sV = sides[si][0], dV = sides[si][1];
         const od = dV * 3, os = sV * 3;
+        const dstPin = pinnedLocal !== null && pinnedLocal[dV] !== 0;
+        let opp0 = -1, opp1 = -1, opp0Surv = false, opp1Surv = false;
+        if (dstPin) {
+          for (const ti of vAdj[sV]) {
+            if (triDead[ti]) continue;
+            const a = findRep(lTris[ti][0]), b = findRep(lTris[ti][1]), cv = findRep(lTris[ti][2]);
+            if (a === b || b === cv || cv === a) continue;
+            if (a === dV || b === dV || cv === dV) {
+              const opp = a !== sV && a !== dV ? a : b !== sV && b !== dV ? b : cv;
+              if (opp0 < 0) opp0 = opp; else if (opp1 < 0 && opp !== opp0) opp1 = opp;
+            }
+          }
+        }
         let sideSurv = 0, sideDead = 0;
         for (const ti of vAdj[sV]) {
           if (triDead[ti]) continue;
           const a = findRep(lTris[ti][0]), b = findRep(lTris[ti][1]), cv = findRep(lTris[ti][2]);
           if (a === b || b === cv || cv === a || a === dV || b === dV || cv === dV) { sideDead++; continue; }
           const [p1, p2] = a === sV ? [b, cv] : b === sV ? [cv, a] : [a, b];
+          if (dstPin) {
+            if ((pinnedLocal[p1] && p1 !== opp0 && p1 !== opp1) || (pinnedLocal[p2] && p2 !== opp0 && p2 !== opp1)) {
+              flips = true;
+              break;
+            }
+            if (p1 === opp0 || p2 === opp0) opp0Surv = true;
+            if (p1 === opp1 || p2 === opp1) opp1Surv = true;
+          }
           sideSurv++;
           const o1 = p1 * 3, o2 = p2 * 3;
           const bx = lpos[o2] - lpos[o1], by = lpos[o2 + 1] - lpos[o1 + 1], bz = lpos[o2 + 2] - lpos[o1 + 2];
@@ -873,6 +896,7 @@ function simplifyGroupJs(positions, normals, uvs, groupTris, globalLocked, attrW
             }
           }
         }
+        if (dstPin && ((opp0 >= 0 && pinnedLocal[opp0] && !opp0Surv) || (opp1 >= 0 && pinnedLocal[opp1] && !opp1Surv))) { flips = true; break; }
         if (flips || sideSurv === 0 || (sides.length === 2 && sideDead === 0)) { flips = true; break; }
       }
       if (flips) continue;
@@ -969,6 +993,7 @@ export function buildMeshletDagJs(positions, normalsIn, uvsIn, indices, opts = {
   const coneWeight = opts.coneWeight ?? 0.5;
   const attrWeight = opts.attrWeight ?? 0.5;
   const targetReduction = Math.max(0.25, Math.min(0.75, opts.targetReduction ?? 0.5));
+  const pinnedVerts = opts.lockedVerts?.length >= vCount ? opts.lockedVerts : null;
 
   let normals = normalsIn;
   if (!normals || normals.length < vCount * 3) {
@@ -1063,7 +1088,7 @@ export function buildMeshletDagJs(positions, normalsIn, uvsIn, indices, opts = {
       }
       gSpheres.push(gSphere);
       const bvhSphere = mergeSpheres(gSpheres);
-      const { tris: simpTris, error: qemErr } = simplifyGroupJs(positions, normals, uvs, gTris, globalLocked, attrWeight, relaxOpen, creaseState, targetReduction);
+      const { tris: simpTris, error: qemErr } = simplifyGroupJs(positions, normals, uvs, gTris, globalLocked, attrWeight, relaxOpen, creaseState, targetReduction, pinnedVerts);
       if (simpTris.length < gTris.length) levelReduced = true;
       const parentErr = Math.max(maxChildErr + extent * 1e-5, Math.hypot(maxChildErr, qemErr));
       const madeProgress = (simpTris.length >= 2 && simpTris.length < gTris.length && (simpTris.length * 10 <= gTris.length * 9 || parts.length === 1))

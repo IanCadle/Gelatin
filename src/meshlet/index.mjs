@@ -1137,33 +1137,60 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
 // Terrain / Large Mesh Tiling Helper (`splitMeshIntoTiles`, `buildTiledMeshletAssets`)
 // ============================================================================
 
-const TILE_SETTINGS = /* @__PURE__ */ (() => ({ tiles: numberFrom(1), tilesX: numberFrom(1), tilesZ: numberFrom(1) }))();
+const TILE_SETTINGS = /* @__PURE__ */ (() => ({ tiles: numberFrom(1), tilesX: numberFrom(1), tilesZ: numberFrom(1), lockBorders: [(v) => typeof v === 'boolean', 'true or false'] }))();
 
 export function splitMeshIntoTiles(mesh, settings = {}) {
   const o = readOptions(settings, TILE_SETTINGS, 'splitMeshIntoTiles'), pos = mesh?.positions;
-  const txN = (o.tilesX ?? o.tiles ?? 4) | 0, tzN = (o.tilesZ ?? o.tiles ?? 4) | 0;
+  const txN = (o.tilesX ?? o.tiles ?? 4) | 0, tzN = (o.tilesZ ?? o.tiles ?? 4) | 0, lock = o.lockBorders !== false;
   if (!pos || pos.length < 9) throw new Error('splitMeshIntoTiles requires mesh.positions.');
   const vc = (pos.length / 3) | 0, idx = mesh.indices?.length ? mesh.indices : Uint32Array.from({ length: vc }, (_, i) => i);
-  const pick = (a, k) => (a?.length >= vc * k ? a : null), nrm = pick(mesh.normals, 3), uvs = pick(mesh.uvs, 2), attrs = pick(mesh.attrs ?? mesh.attributes, 4);
-  let x0 = Infinity, x1 = -Infinity, z0 = Infinity, z1 = -Infinity;
-  for (let v = 0; v < vc * 3; v += 3) { x0 = Math.min(x0, pos[v]); x1 = Math.max(x1, pos[v]); z0 = Math.min(z0, pos[v + 2]); z1 = Math.max(z1, pos[v + 2]); }
+  const pick = (a, k) => (a?.length >= vc * k ? a : null), nrm = pick(mesh.normals, 3) ?? computeSmoothNormals(pos, idx, vc), uvs = pick(mesh.uvs, 2), attrs = pick(mesh.attrs ?? mesh.attributes, 4);
+  let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity, z0 = Infinity, z1 = -Infinity;
+  for (let v = 0; v < vc * 3; v += 3) {
+    const x = pos[v], y = pos[v + 1], z = pos[v + 2];
+    if (x < x0) x0 = x; if (x > x1) x1 = x;
+    if (y < y0) y0 = y; if (y > y1) y1 = y;
+    if (z < z0) z0 = z; if (z > z1) z1 = z;
+  }
   const ix = txN / Math.max(x1 - x0, 1e-6), iz = tzN / Math.max(z1 - z0, 1e-6), bks = Array.from({ length: txN * tzN }, () => []);
   for (let i = 0; i + 2 < idx.length; i += 3) {
     const a = idx[i], b = idx[i + 1], c = idx[i + 2];
     if (a < vc && b < vc && c < vc) bks[clamp((((pos[a * 3 + 2] + pos[b * 3 + 2] + pos[c * 3 + 2]) / 3 - z0) * iz) | 0, 0, tzN - 1) * txN + clamp((((pos[a * 3] + pos[b * 3] + pos[c * 3]) / 3 - x0) * ix) | 0, 0, txN - 1)].push(a, b, c);
   }
-  return bks.filter((t) => t.length >= 3).map((tris) => {
+  const nonEmpty = bks.filter((t) => t.length >= 3);
+  const vOwner = lock && nonEmpty.length > 1 ? new Int32Array(vc).fill(-1) : null;
+  const posOwner = vOwner ? new Map() : null;
+  const invExt = 131071 / Math.max(x1 - x0, y1 - y0, z1 - z0, 1e-6);
+  const pKey = (ov) => {
+    const o3 = ov * 3;
+    return (Math.round((pos[o3] - x0) * invExt) * 131072 + Math.round((pos[o3 + 1] - y0) * invExt)) * 131072 + Math.round((pos[o3 + 2] - z0) * invExt);
+  };
+  if (vOwner) {
+    for (let ti = 0; ti < nonEmpty.length; ti++) {
+      const tris = nonEmpty[ti];
+      for (let k = 0; k < tris.length; k++) {
+        const ov = tris[k], cur = vOwner[ov];
+        if (cur === -1) vOwner[ov] = ti;
+        else if (cur !== ti) vOwner[ov] = -2;
+        const pk = pKey(ov), pc = posOwner.get(pk);
+        if (pc === undefined) posOwner.set(pk, ti);
+        else if (pc !== ti && pc !== -2) posOwner.set(pk, -2);
+      }
+    }
+  }
+  return nonEmpty.map((tris) => {
     const rm = new Map(), li = new Uint32Array(tris.length);
     for (let k = 0; k < tris.length; k++) { let l = rm.get(tris[k]); if (l === undefined) rm.set(tris[k], l = rm.size); li[k] = l; }
     const nv = rm.size, cp = (s, st) => { if (!s) return null; const a = new Float32Array(nv * st); for (const [ov, lv] of rm) for (let c = 0; c < st; c++) a[lv * st + c] = s[ov * st + c]; return a; };
-    const lp = cp(pos, 3), la = cp(attrs, 4);
-    return { positions: lp, normals: cp(nrm, 3) ?? computeSmoothNormals(lp, li, nv), uvs: cp(uvs, 2), attrs: la, attributes: la, indices: li, vertexCount: nv, indexCount: li.length };
+    const lp = cp(pos, 3), la = cp(attrs, 4), lockedVerts = vOwner ? new Uint8Array(nv) : null;
+    if (lockedVerts) for (const [ov, lv] of rm) if (vOwner[ov] === -2 || posOwner.get(pKey(ov)) === -2) lockedVerts[lv] = 1;
+    return { positions: lp, normals: cp(nrm, 3), uvs: cp(uvs, 2), attrs: la, attributes: la, indices: li, lockedVerts, vertexCount: nv, indexCount: li.length };
   });
 }
 
 export function buildTiledMeshletAssets(mesh, opts = {}) {
-  const { tiles, tilesX, tilesZ, ...buildOpts } = opts ?? {};
-  const assets = splitMeshIntoTiles(mesh, { tiles, tilesX, tilesZ }).map((tile) => buildClodHierarchy(tile, buildOpts));
+  const { tiles, tilesX, tilesZ, lockBorders, ...buildOpts } = opts ?? {};
+  const assets = splitMeshIntoTiles(mesh, { tiles, tilesX, tilesZ, lockBorders }).map((tile) => buildClodHierarchy(tile, buildOpts));
   const instances = assets.map((_, assetIndex) => ({ assetIndex }));
   return { assets, instances, tileCount: assets.length };
 }

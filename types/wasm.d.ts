@@ -122,6 +122,8 @@ export interface BuildMeshletDagOptions {
   attrWeight?: number;
   /** Target fraction of triangles removed per LOD step (`0.25..0.75`, default `0.5`). */
   targetReduction?: number;
+  /** Optional per-vertex lock mask (`1` = pinned across all LOD simplification levels). */
+  lockedVerts?: Uint8Array | ArrayLike<number> | null;
   /** Use the pure-JS fallback even when `meshlet.wasm` is loaded. */
   forceJs?: boolean;
 }

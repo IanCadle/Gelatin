@@ -55,6 +55,7 @@ const BUILD_SETTINGS = /* @__PURE__ */ (() => ({
   targetReduction: numberFrom(0.25, 0.75),
   coneWeight: numberFrom(0, 2),
   attrWeight: numberFrom(0, 4),
+  lockedVerts: [(v) => v == null || typeof v.length === 'number', 'a Uint8Array or array-like vertex lock mask'],
   forceJs: [(v) => typeof v === 'boolean', 'true or false'],
 }))();
 
@@ -145,6 +146,8 @@ export function computeMeshContentHash(mesh, opts = {}) {
   feedArr(asF32(nrm));
   feedArr(asF32(uvs));
   feedArr(asF32(attrs));
+  const lv = opts.lockedVerts !== undefined ? opts.lockedVerts : (mesh?.lockedVerts ?? null);
+  feedArr(lv?.length ? (lv instanceof Uint8Array ? lv : Uint8Array.from(lv, (x) => (x ? 1 : 0))) : null);
   feedU32((opts.maxTrisPerMeshlet ?? 64) | 0);
   feedU32((opts.maxVertsPerMeshlet ?? 64) | 0);
   feedU32((opts.maxLodLevels ?? (opts.autoLodLevels === false ? 6 : 16)) | 0);
@@ -652,12 +655,13 @@ export function finalizeClodAsset(dag, sanitized, opts, contentHash, buildMs) {
   return asset;
 }
 
-const dagOptsFrom = (o) => ({
+const dagOptsFrom = (o, mesh = null) => ({
   maxVerts: (o.maxVertsPerMeshlet ?? 64) | 0,
   maxTris: (o.maxTrisPerMeshlet ?? 64) | 0,
   coneWeight: o.coneWeight ?? 0.5,
   attrWeight: o.attrWeight ?? 0.5,
   targetReduction: o.targetReduction ?? 0.5,
+  lockedVerts: o.lockedVerts !== undefined ? o.lockedVerts : (mesh?.lockedVerts ?? null),
 });
 
 /**
@@ -667,7 +671,7 @@ const dagOptsFrom = (o) => ({
 export function buildClodHierarchy(mesh, settings = {}) {
   const t0 = performance.now();
   const opts = readOptions(settings, BUILD_SETTINGS, 'buildMeshletHierarchy');
-  const dagOpts = dagOptsFrom(opts);
+  const dagOpts = dagOptsFrom(opts, mesh);
   const sanitized = sanitizeMeshInputs(mesh);
   const wasmBuild = opts.forceJs
     ? null
@@ -709,7 +713,7 @@ export async function buildMeshletHierarchyAsync(mesh, settings = {}) {
   delete cleanSettings.cache;
   delete cleanSettings.cacheAdapter;
   const opts = readOptions(cleanSettings, BUILD_SETTINGS, 'buildMeshletHierarchyAsync');
-  const dagOpts = dagOptsFrom(opts);
+  const dagOpts = dagOptsFrom(opts, mesh);
   const sanitized = sanitizeMeshInputs(mesh);
   let wasmMod = null;
   let backendKey = 'js';
