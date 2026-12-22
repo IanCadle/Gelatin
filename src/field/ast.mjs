@@ -1001,7 +1001,7 @@ export function guardNormalExpr(v, normalSpace = 'tangent') {
 export function normalizeMaterialChannels(raw, opts = {}) {
   const normalSpace = opts?.normalSpace === 'world' ? 'world' : 'tangent';
   for (const key of Object.keys(raw)) {
-    if (key === 'normalSpace' || Object.hasOwn(MATERIAL_CHANNELS, key) || Object.hasOwn(OPTIONAL_MATERIAL_CHANNELS, key) || MATERIAL_KEYS.has(key)) continue;
+    if (key === 'normalSpace' || key === 'bandLimit' || Object.hasOwn(MATERIAL_CHANNELS, key) || Object.hasOwn(OPTIONAL_MATERIAL_CHANNELS, key) || MATERIAL_KEYS.has(key)) continue;
     const old = CHANNEL_SUGGESTIONS[key] ?? REMOVED_MATERIAL_KEYS[key];
     const hint = old ? (old.includes(' ') ? ` ${old}` : ` Use "${old}".`) : didYouMean(key, [...Object.keys(MATERIAL_CHANNELS), ...Object.keys(OPTIONAL_MATERIAL_CHANNELS), ...MATERIAL_KEYS]);
     throw new TypeError(`Unknown material channel "${key}".${hint} Channels: ${Object.keys(MATERIAL_CHANNELS).join(', ')}.`);

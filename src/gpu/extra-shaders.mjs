@@ -315,7 +315,8 @@ export function buildCustomFieldPbrWgsl(fieldWgsl, mode = 'mesh', opts = {}) {
   const hCcNrm = Boolean(opts?.hasClearcoatNormal || hasOut('clearcoatNormal'));
   const worldNrm = opts?.normalSpace === 'world';
   const needTan = hasIn('tangent') || hasIn('worldTan') || (!worldNrm && (hNrm || hCcNrm));
-  const needLocal = hasIn('localPos');
+  const needDpLocal = hasIn('dpLocalPos');
+  const needLocal = hasIn('localPos') || needDpLocal;
   const needVScalar = hasIn('vertexScalar');
   const gradFn = opts?.heightGradFn || (s.match(/\bfn\s+([A-Za-z0-9_]+_height_grad)\s*\(/)?.[1] ?? null);
   const hasAnalyticGrad = Boolean(gradFn && new RegExp(`\\bfn\\s+${gradFn}\\b`).test(s));
@@ -401,6 +402,7 @@ export function buildCustomFieldPbrWgsl(fieldWgsl, mode = 'mesh', opts = {}) {
     viewDir: 'Vf', cameraPos: 'u_frame.camPosTime.xyz+u_frame.rteOrigin.xyz',
     tangent: 'wtF', worldTan: 'wtF', uv1: 'i.uv1', localPos: 'i.localPos',
     vertexScalar: 'i.vScalar',
+    dpPos: 'sqrt(dx*dx+dy*dy)', dpUv: 'sqrt(ux*ux+uy*uy)', dpLocalPos: 'sqrt(dlx*dlx+dly*dly)',
   };
   let fiArgs;
   if (!hIn) {
@@ -431,7 +433,7 @@ export function buildCustomFieldPbrWgsl(fieldWgsl, mode = 'mesh', opts = {}) {
   const ccNrmCode = hCcNrm ? (worldNrm ? 'g4_cc=vec4f(safeNormalize(fo.clearcoatNormal,Ng),g4_cc.w);' : 'let fCN0=safeNormalize(fo.clearcoatNormal,vec3f(0.0,0.0,1.0));g4_cc=vec4f(safeNormalize(fTbn*vec3f(fCN0.xy*mt.texMapping.w,max(fCN0.z,0.05)),Ng),g4_cc.w);') : '';
   return `${pbrInclude}${vsOutStruct}${g1}\n${extBindWgsl}${pre}${s}
 fn evalCfCore(i:MeshVsOut,ff:bool,isBlend:bool)->vec4f{
-let dx=dpdx(i.worldPos);let dy=dpdy(i.worldPos);let ux=dpdx(i.uv);let uy=dpdy(i.uv);var mt=materials[i.materialId];
+let dx=dpdx(i.worldPos);let dy=dpdy(i.worldPos);let ux=dpdx(i.uv);let uy=dpdy(i.uv);${needDpLocal ? 'let dlx=dpdx(i.localPos);let dly=dpdy(i.localPos);' : ''}var mt=materials[i.materialId];
 let n0=safeNormalize(i.worldNorm,vec3f(0.0,1.0,0.0));let xF=u32(round(max(mt.windFlags.z,0.0)));let fs=select(1.0,-1.0,!ff&&(xF&1u)!=0u);let Ng=n0*fs;let dnx=dpdx(Ng);let dny=dpdy(Ng);let gAa=select(min(0.25*max(dot(dnx,dnx),dot(dny,dny)),0.18),0.0,(xF&16u)!=0u);
 let Vf=safeNormalize(u_frame.camPosTime.xyz-i.worldPos,vec3f(0.0,0.0,1.0));
 var hasVT=false;var vT=vec3f(1.0,0.0,0.0);var vB=vec3f(0.0,0.0,1.0);var wtF=vec4f(0.0);

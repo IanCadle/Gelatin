@@ -510,6 +510,8 @@ export interface MaterialInput {
   spriteCenter?: Vec2Input;
   uniforms?: Record<string, unknown>;
   fieldGraph?: object;
+  /** Opt-in procedural pattern band-limiting set by `defineMaterial(..., { bandLimit: true })` (off by default in 1.x). */
+  bandLimit?: boolean;
   sourceTag?: SourceTag;
   extensions?: Record<string, unknown>;
   extras?: unknown;

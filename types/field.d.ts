@@ -457,6 +457,8 @@ export interface MaterialChannelsInput extends Omit<MaterialSettings, 'transmiss
   maxDisplacement?: number;
   /** Coordinate space for `positionOffset` (`'local'` default, or `'world'`). */
   displacementSpace?: DisplacementSpace;
+  /** Opt-in procedural pattern band-limiting for `noise`, `fbm`, `ridged`, `voronoi`, and `checker` (off by default in 1.x; measures pixel footprint once at the top of the fragment shader and folds lost `height` bump detail into `roughness`). */
+  bandLimit?: boolean;
 }
 
 export interface NormalizedMaterialChannels {
@@ -505,6 +507,12 @@ export interface FieldEvalInputs {
   loadTexture?: (texture: string, x: number, y: number, zOrLayer?: number, level?: number) => readonly number[];
   /** Optional CPU footprint value returned by `fwidth`/`dpdx`/`dpdy` (default `0` / zero vector). */
   derivativeFootprint?: number | readonly number[];
+  /** Optional per-component world-position pixel footprint `[dx, dy, dz]` used when `bandLimit: true` (computed automatically on WebGPU, WebGL 2, and `renderSoftware`). */
+  dpPos?: number | Vec3Input;
+  /** Optional per-component UV pixel footprint `[du, dv]` used when `bandLimit: true` (computed automatically on WebGPU, WebGL 2, and `renderSoftware`). */
+  dpUv?: number | Vec2Input;
+  /** Optional per-component model-space position pixel footprint `[dx, dy, dz]` used when `bandLimit: true` (computed automatically on WebGPU, WebGL 2, and `renderSoftware`). */
+  dpLocalPos?: number | Vec3Input;
 }
 
 export interface MaterialSample {
@@ -607,6 +615,10 @@ export interface CompileFieldOptions {
   fnName?: string;
   hoistThreshold?: number;
   inputMode?: 'struct' | 'posOnly';
+  /** Opt-in procedural pattern band-limiting (`false` by default in 1.x). */
+  bandLimit?: boolean;
+  /** World-space bump amplitude scale (`normalStrength * 0.35`) used when converting lost bump variance into `roughness`. */
+  bumpScale?: number;
 }
 
 export interface MaterialFieldGraph {
@@ -650,13 +662,15 @@ export interface MaterialFieldGraph {
   estimatedCost: number;
   hoistCandidates: HoistCandidate[];
   sourceTags: SourceTag[];
+  /** True when opt-in procedural pattern band-limiting (`bandLimit: true`) is active on this graph. */
+  bandLimit?: boolean;
   optimizationReport: FieldOptimizationReport | null;
   usedInputs: Array<FieldInputName | string>;
   usedHelpers: string[];
   hash: string;
 }
 
-export interface DefineMaterialOptions extends MaterialSettings, Pick<CompileFieldOptions, 'fnName' | 'hoistThreshold'> {
+export interface DefineMaterialOptions extends MaterialSettings, Pick<CompileFieldOptions, 'fnName' | 'hoistThreshold' | 'bandLimit'> {
   sourceTag?: string | SourceTag;
   file?: string | null;
   line?: number | null;
@@ -664,6 +678,8 @@ export interface DefineMaterialOptions extends MaterialSettings, Pick<CompileFie
   normalSpace?: 'tangent' | 'world';
   /** Clearcoat index of refraction (`1.0..3.0`, default `1.5`). */
   clearcoatIor?: number;
+  /** Opt-in frequency band-limiting for procedural `noise`, `fbm`, `ridged`, `voronoi`, and `checker` patterns (off by default in 1.x; measures pixel footprint once at the top of the fragment shader, preserves exact analytical AD bump, and transfers lost `height` bump detail to `roughness`). */
+  bandLimit?: boolean;
   /** Optional external 2D/3D/cube GPU textures bound in `@group(2)` alongside `u_g4f` uniforms (obeys WebGPU 1.0 `<= 16` sampled textures/stage). */
   textures?: Record<string, ExternalMaterialTextureDesc>;
 }
@@ -685,6 +701,8 @@ export interface MaterialDesc extends MaterialSettings {
   clearcoat: number;
   emissive: Vec3;
   uniforms: Record<string, number | number[] | boolean>;
+  /** True when opt-in procedural pattern band-limiting (`bandLimit: true`) is enabled on this material. */
+  bandLimit?: boolean;
   isDynamic: boolean;
   estimatedCost: number;
   sourceTag: SourceTag;
@@ -757,7 +775,7 @@ export declare function defineMaterial(name: string, builderFn: FieldPosBuilderF
 /** Compile a programmable vertex + Region-SSA control-flow FieldGraph to WGSL, GLSL 300 es, and Float64 CPU JS. */
 export declare function compileVertexField(
   builderFn: FieldBuilderFn<MaterialChannelsInput>,
-  opts?: { maxLoopIterations?: number; clampLoops?: boolean },
+  opts?: { maxLoopIterations?: number; clampLoops?: boolean; bandLimit?: boolean; bumpScale?: number },
 ): CompiledVertexField;
 
 /** Emit a standalone baseline WebGPU 1.0 + Naga WGSL geometry pass (`'pbr' | 'depth' | 'vsm' | 'shadow' | 'pick' | 'visbuffer'`) for a vertex-displaced FieldGraph. */

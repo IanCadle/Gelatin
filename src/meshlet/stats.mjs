@@ -95,6 +95,7 @@ export function compileMeshletFieldEval(fieldOrGraph, opts = {}, vars = {}) {
     curvature: `${attr}.x`, cavity: `${attr}.y`, thickness: `${attr}.w`,
     viewDir: 'Vf', cameraPos: wCam,
     tangent: 'vec4f(0.0)', worldTan: 'vec4f(0.0)', uv1: uv, localPos: wPos, vertexScalar: '0.0',
+    dpPos: 'sqrt(dx*dx+dy*dy)', dpUv: 'sqrt(ux*ux+uy*uy)', dpLocalPos: 'sqrt(dx*dx+dy*dy)',
   };
   let fiArgs;
   if (!hIn) {
