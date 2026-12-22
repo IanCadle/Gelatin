@@ -38,7 +38,7 @@ console.log('\n=== Whole entries, every export in use, without what they load la
 for (const [name, entry, limit] of [
   ['@gelatin/engine', 'index', 190], // v4.0 hygiene guardrail: geom, field, constraints, IR, 5-kernel WASM loader
   ['@gelatin/engine/viewer', 'viewer/index', 24],
-  ['@gelatin/engine/gpu', 'gpu/index', 75], // v4.0: lazy code-split Phase 3/4A passes keep core GPU lean without golfing
+  ['@gelatin/engine/gpu', 'gpu/index', 77], // v4.0: lazy code-split Phase 3/4A passes; raised 75->77 KB in 0.4a (measured 75.09 KB + ~2 KB per Section 1.6)
   ['@gelatin/engine/gltf', 'gltf/index', 55], // v4.0: HDR KTX2, meshopt COLOR, variants, animation_pointer, node_visibility (BasisU/Zstd lazy)
   ['@gelatin/engine/anim', 'anim/index', 28], // v4.0: inertialization, additive layers, bone masks, root motion, DQS, FABRIK
   ['@gelatin/engine/fx', 'fx/index', 24], // v4.0: analytical curl + compaction + depth fade + Sabine/Eyring room reverb + HRTF budget + occlusion

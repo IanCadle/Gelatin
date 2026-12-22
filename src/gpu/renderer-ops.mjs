@@ -972,7 +972,7 @@ export function runUpdateScatter(w, id, packedSubArray, recordOffset = 0, warn =
     if (sc > s.size) s.size = sc;
     for (let c = 0; c < 3; c++) { const p = f[base + c]; if (p < s.low[c]) s.low[c] = p; if (p > s.high[c]) s.high[c] = p; }
   }
-  w.device.queue.writeBuffer(s.records, off * 32, words);
+  w.uploadScatter(s, words, off);
   w.scatterVersion++;
   if (s.castShadow) { w.boundsDirty = true; w.shadowVersion++; }
   return true;
@@ -3644,7 +3644,9 @@ export function writeFrameOp(r, cam, time, viewport) {
   r._trueAltitudeY64 = Number(eye[1] ?? 0);
   r._rteShifted = rteChanged;
   if (rteChanged) {
-    r._world.setRteOrigin(ox, oy, oz);
+    if (r._world.setRteOrigin(ox, oy, oz)) {
+      for (const sc of r._world._allScatter) r._uploadBytesFrame += sc.words.byteLength;
+    }
     r._world.instances.flush();
     r._lightsDirty = true;
     r._lightsVersion++;

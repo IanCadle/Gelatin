@@ -157,7 +157,7 @@ export class GpuScene extends LiveScene {
    * `fieldPipes(fieldGraph, mode, label)` describes the pipelines of a defineMaterial() shader, or returns null when it is broken;
    * `startPipes(names)` starts building the pipelines a new draw needs.
    */
-  constructor(scene, { device, layouts, baker, textures, fieldPipes, startPipes, onLinesNeeded = null, onPointsNeeded = null, useWboit = false }) {
+  constructor(scene, { device, layouts, baker, textures, fieldPipes, startPipes, onLinesNeeded = null, onPointsNeeded = null, useWboit = false, rteOrigin = null }) {
     super(scene);
     this.device = device; this.layouts = layouts; this.baker = baker;
     this.textures = textures; this.fieldPipes = fieldPipes; this.startPipes = startPipes;
@@ -206,7 +206,8 @@ export class GpuScene extends LiveScene {
     this.zeroMorphSlot = this.morphSlots.alloc(1); // slot 0 stays zeroed for crowd-instanced skinned batches
 
     this.instances = new Mirror(device, RENDER_INSTANCE_BYTES, this.storageUsage, Math.ceil(list.length * 1.5) + 64, 'scene-instances');
-    this.rteOrigin = new Float64Array(3);
+    this.rteOrigin = new Float64Array(rteOrigin ?? 3);
+    this._allScatter = [];
     this.groups = new Map(); this.skinned = []; this.crowdSkinGroup = null; this.lists = null; this.triangles = 0; this.opaqueInstanceCount = 0; this._nextSlot = 0; this._freeGroups = [];
     this._layoutVer = 0; this._posPlans = new WeakMap(); this._dirtyPosPlans = new Set(); this.scatterVersion = 0;
     this.texturesDirty = true; this.skinGroupsStale = false;
@@ -564,6 +565,12 @@ export class GpuScene extends LiveScene {
     if (this._dirtyPosPlans.size) this.flushPendingPositions();
     o[0] = ox; o[1] = oy; o[2] = oz;
     for (const r of this.records) if (r.slot >= 0) { this.writeTransform(r); this.instances.touch(r.slot); }
+    // An offscreen view can temporarily filter this.scatter. Rebase every
+    // layer so excluded and hidden records remain valid when shown again.
+    if (this._allScatter.length) {
+      for (const s of this._allScatter) this.uploadScatter(s);
+      this.scatterVersion++;
+    }
     return true;
   }
 
@@ -887,6 +894,36 @@ export class GpuScene extends LiveScene {
 
   // --- scatter layers ---
 
+  // Keep the original positions alongside the already resolved material/pick
+  // IDs. Deriving each upload from those positions avoids f32 precision loss
+  // when a distant camera returns to the original sector. The culler, draw,
+  // shadow and pick passes all read this same storage buffer.
+  uploadScatter(s, words = s.words, recordOffset = 0) {
+    if (words !== s.words) s.words.set(words, recordOffset * 8);
+    const origin = this.rteOrigin, ox = origin[0], oy = origin[1], oz = origin[2];
+    const q = this.device.queue, offset = recordOffset * 32;
+    if (ox === 0 && oy === 0 && oz === 0) {
+      q.writeBuffer(s.records, offset, words);
+      return;
+    }
+    // Limit scratch space to 1 MiB per scene, reused across layers and
+    // crossings. Copy as u32 to preserve arbitrary packed bit patterns.
+    const size = Math.min(words.length, 262144);
+    if (!this._scatterScratch || this._scatterScratch.length < size) {
+      this._scatterScratch = new Uint32Array(Math.max(1024, 2 ** Math.ceil(Math.log2(size))));
+      this._scatterFloats = new Float32Array(this._scatterScratch.buffer);
+    }
+    const scratch = this._scatterScratch, floats = this._scatterFloats;
+    for (let at = 0; at < words.length; at += scratch.length) {
+      const count = Math.min(words.length - at, scratch.length);
+      scratch.set(words.subarray(at, at + count));
+      for (let i = 0; i < count; i += 8) {
+        floats[i] -= ox; floats[i + 1] -= oy; floats[i + 2] -= oz;
+      }
+      q.writeBuffer(s.records, offset + at * 4, scratch.subarray(0, count));
+    }
+  }
+
   loadScatter(layers) {
     const made = super.loadScatter(layers);
     for (const s of made) for (let k = 6; k < s.words.length; k += 8) s.words[k] = (s.named.get(s.words[k] >>> 16).slot << 16) | (s.words[k] & 0xffff);
@@ -894,15 +931,17 @@ export class GpuScene extends LiveScene {
     const { STORAGE, INDIRECT, UNIFORM, COPY_DST, COPY_SRC, MAP_READ } = GPUBufferUsage;
     const group = (layout, ...buffers) => this.device.createBindGroup({ layout, entries: buffers.map((buffer, binding) => ({ binding, resource: { buffer } })) });
     for (const s of made) {
-      s.records = this.makeBuffer(s.words.byteLength, STORAGE | COPY_DST, s.words); s.visibleIndices = this.makeBuffer(s.count * 4, STORAGE);
+      s.records = this.makeBuffer(s.words.byteLength, STORAGE | COPY_DST);
+      this.uploadScatter(s);
+      s.visibleIndices = this.makeBuffer(s.count * 4, STORAGE);
       s.drawReset = this.makeBuffer(20, COPY_SRC | COPY_DST); s.draw = this.makeBuffer(20, INDIRECT | STORAGE | COPY_DST | COPY_SRC);
       s.readback = this.makeBuffer(20, MAP_READ | COPY_DST); s.cull = this.makeBuffer(CULL_UNIFORM_BYTES, UNIFORM | COPY_DST);
       s.cullGroup = group(this.layouts.cl, s.cull, s.records, s.visibleIndices, s.draw);
       s.drawGroup = group(this.layouts.sc, s.records, s.visibleIndices); s.shadowGroup = group(this.layouts.ss, s.records, s.cull);
-      s.words = null;
       this.writeScatterDraw(s);
     }
     this.scatterVersion++;
+    this._allScatter = made;
     return made;
   }
   closeScatter(s) { for (const b of scatterBuffers(s)) b.destroy(); }
@@ -1179,5 +1218,7 @@ export class GpuScene extends LiveScene {
     if (this._fieldExtFb) { for (const e of this._fieldExtFb.tex.values()) try { e.texture?.destroy(); } catch { /* gone */ } this._fieldExtFb = null; }
     for (const m of this.bySource.values()) { this.textures.detach(m); m.uniforms?.destroy(); }
     for (const b of this.buffers()) b.destroy();
+    for (const s of this._allScatter) s.words = null;
+    this._scatterScratch = this._scatterFloats = null;
   }
 }
