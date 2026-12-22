@@ -1757,7 +1757,7 @@ function texBytes(t) {
   const fmt = t.format || 'rgba8unorm';
   const layers = t.depthOrArrayLayers ?? t.layers ?? 1;
   const samples = t.sampleCount ?? 1;
-  const mips = t.mipLevelCount ?? 1;
+  const mips = t.mipLevelCount ?? t.d?.mipLevelCount ?? 1;
   const mipFactor = mips > 1 ? 1.334 : 1;
   if (fmt.startsWith('bc1') || fmt.startsWith('bc4') || fmt.startsWith('etc2-rgb8')) {
     return Math.ceil(t.width / 4) * Math.ceil(t.height / 4) * 8 * layers * mipFactor;
@@ -2156,6 +2156,7 @@ export async function upgradeStubTextures(r, device, baker, stub, pending, needs
     compactTextures: r.opts.compactTextures === true,
     maxExternalTextureSize: r.opts.maxExternalTextureSize,
     lazyBase: true,
+    onWarning: (code, msg) => r._reportWarning(code, msg),
     onReady: () => { if (r._world) { r._world.texturesDirty = true; r._sync(); } r._invalidateBundles(); r.opts.onNeedsFrame?.(); },
   });
   if (stub.errors.length) real.errors.push(...stub.errors);
