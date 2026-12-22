@@ -90,5 +90,25 @@ test('four still shadow-casting lamps with no sun shadow redraw 0 local shadows 
   assert.deepEqual(localShadowPassLabels(log.calls), [], 'frame after explicit invalidation reuses cached shadows');
   assert.equal(r._shadowStats.localDraws, 13);
 
+  // Enabling clip planes at night while shOClip compiles asynchronously must NOT falsely latch an empty cache!
+  r.setClipPlanes([[0, 1, 0, -1]]);
+  assert.equal(r._pipes.use('shOClip'), null, 'shOClip is not compiled yet before first clipped frame');
+  log.calls.length = 0;
+  r.render(cam, 0.5, { force: true });
+  assert.deepEqual(localShadowPassLabels(log.calls), [], 'first clipped frame skips casters while shOClip compiles async');
+  await r._pipes.idle();
+  assert.ok(r._pipes.use('shOClip'), 'shOClip finished async compile');
+
+  log.calls.length = 0;
+  r.render(cam, 0.516, { force: true });
+  assert.deepEqual(
+    localShadowPassLabels(log.calls),
+    ['local-shadow-0', 'local-shadow-1', 'local-shadow-2', 'local-shadow-3'],
+    'frame after shOClip compiles must redraw all 4 clipped local shadows',
+  );
+  log.calls.length = 0;
+  r.render(cam, 0.532, { force: true });
+  assert.deepEqual(localShadowPassLabels(log.calls), [], 'subsequent clipped night frames reuse cached shadows');
+
   r.dispose();
 });

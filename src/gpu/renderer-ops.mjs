@@ -232,6 +232,8 @@ export function filterShadowItemsOp(r, items, planes, out, layerMask = 0xfffffff
   return { allVisible: out.length === items.length, culled: items.length - out.length, hasDynamic };
 }
 
+const CLIP_SH_RE = /^shS?[OCD](CW)?$/;
+
 /** Per-face/spot frustum culling, layerMask filtering & static local shadow map caching (`P1-2`, `20.02`, `20.04`, Wave 6 B2). */
 export function renderLocalShadowsOp(r, enc, ctx) {
   const count = r._localShadows | 0;
@@ -277,7 +279,7 @@ export function renderLocalShadowsOp(r, enc, ctx) {
     calls += r._drawShadow(enc, 2 + k, r._localShadowSlices[k], ctx, entry.planes, r._shVisTmp, sliceMask);
     r._shadowStats.localDraws++;
     r._shadowStats.localCulled += culled;
-    const allReady = r._shVisTmp.every((it) => Boolean((r._preSkinActive && it.sk && r._preSkin?.outCur) || pipes.use(it.pipe)))
+    const allReady = r._shVisTmp.every((it) => Boolean((r._preSkinActive && it.sk && r._preSkin?.outCur) || pipes.use(r.hasClipPlanes && CLIP_SH_RE.test(it.pipe) ? `${it.pipe}Clip` : it.pipe)))
       && w.scatter.every((sc) => sc.hidden || !sc.shadow || Boolean(pipes.use(sc.shadow)));
     if (allReady && !r._aside) {
       entry.valid = true;
