@@ -296,33 +296,63 @@ test('3. PointCloudDrawer & SpriteDrawer execute all shapes/billboards/blends/pi
   const spDrawer = new SpriteDrawer(dev, mainBgl, { pickLayout: pickBgl });
 
   // Draw 80 distinct point items (> 64 initial slots) + all shapes + blends + stencil + depthTest:false in ONE command encoder
+  const sdrTex = dev.createTexture({ size: [16, 16], format: 'bgra8unorm', usage: GPUTextureUsage.RENDER_ATTACHMENT });
+  const hdrTex = dev.createTexture({ size: [16, 16], format: 'rgba16float', usage: GPUTextureUsage.RENDER_ATTACHMENT });
+  const pickTex = dev.createTexture({ size: [16, 16], format: 'r32uint', usage: GPUTextureUsage.RENDER_ATTACHMENT });
+  const depthTex = dev.createTexture({ size: [16, 16], format: 'depth32float', usage: GPUTextureUsage.RENDER_ATTACHMENT });
+  const depthStencilTex = dev.createTexture({ size: [16, 16], format: 'depth24plus-stencil8', usage: GPUTextureUsage.RENDER_ATTACHMENT });
+  const beginPass = (enc, colorTex, depth, stencil = false) => enc.beginRenderPass({
+    colorAttachments: [{ view: colorTex.createView(), loadOp: 'clear', storeOp: 'store' }],
+    depthStencilAttachment: {
+      view: depth.createView(), depthClearValue: 0, depthLoadOp: 'clear', depthStoreOp: 'store',
+      ...(stencil ? { stencilClearValue: 0, stencilLoadOp: 'clear', stencilStoreOp: 'store' } : {}),
+    },
+  });
+
   const enc = dev.createCommandEncoder();
-  const rp = enc.beginRenderPass({ colorAttachments: [], depthStencilAttachment: null });
-  rp.setBindGroup(0, mainBg);
   const shapes = ['disc', 'soft', 'square', 'ring'];
   const blends = Object.keys(BLEND_STATES);
-  for (let i = 0; i < 80; i++) {
-    const item = {
-      mesh: { baseVertex: i, vertices: 10, count: 10 },
-      first: 0,
-      n: 3,
-      r: { material: { look: {}, source: { pointSize: 4 + (i % 5), pointShape: shapes[i % 4], sizeAttenuation: (i & 1) === 1, blending: blends[i % blends.length], depthTest: i !== 79 } } },
-    };
-    const drawn = ptDrawer.drawItem(rp, item, i, world, i === 0, i === 0 ? 'bgra8unorm' : 'rgba16float', 1, i === 78 ? { depthFormat: 'depth24plus-stencil8', stencil: { compare: 'always', passOp: 'replace', reference: 3 } } : null);
-    assert.equal(drawn, 1);
+  const makePointItem = (i) => ({
+    mesh: { baseVertex: i, vertices: 10, count: 10 },
+    first: 0,
+    n: 3,
+    r: { material: { look: {}, source: { pointSize: 4 + (i % 5), pointShape: shapes[i % 4], sizeAttenuation: (i & 1) === 1, blending: blends[i % blends.length], depthTest: i !== 79 } } },
+  });
+
+  // i = 0 draws into bgra8unorm direct target
+  const rpSdr = beginPass(enc, sdrTex, depthTex);
+  rpSdr.setBindGroup(0, mainBg);
+  assert.equal(ptDrawer.drawItem(rpSdr, makePointItem(0), 0, world, true, 'bgra8unorm', 1, null), 1);
+  rpSdr.end();
+
+  // i = 1..77 and 79 draw into rgba16float + depth32float; i = 78 draws with depth24plus-stencil8
+  const rpHdr = beginPass(enc, hdrTex, depthTex);
+  rpHdr.setBindGroup(0, mainBg);
+  for (let i = 1; i < 80; i++) {
+    if (i === 78) continue;
+    assert.equal(ptDrawer.drawItem(rpHdr, makePointItem(i), i, world, false, 'rgba16float', 1, null), 1);
   }
+  rpHdr.end();
+
+  const rpStencil = beginPass(enc, hdrTex, depthStencilTex, true);
+  rpStencil.setBindGroup(0, mainBg);
+  assert.equal(ptDrawer.drawItem(rpStencil, makePointItem(78), 78, world, false, 'rgba16float', 1, { depthFormat: 'depth24plus-stencil8', stencil: { compare: 'always', passOp: 'replace', reference: 3 } }), 1);
+  rpStencil.end();
   assert.equal(ptDrawer.slots, 128, 'PointCloudDrawer paramBuf must dynamically double 64 -> 128 without wraparound');
 
   // Pick pass for points (r32uint must have NO blend state!)
-  rp.setBindGroup(0, pickBg);
-  assert.equal(ptDrawer.drawItem(rp, { mesh: { baseVertex: 0, vertices: 5 }, first: 0, n: 1, r: { material: { look: {}, source: {} } } }, 80, world, false, 'r32uint', 1, { pick: true }), 1);
+  const rpPick = beginPass(enc, pickTex, depthTex);
+  rpPick.setBindGroup(0, pickBg);
+  assert.equal(ptDrawer.drawItem(rpPick, { mesh: { baseVertex: 0, vertices: 5 }, first: 0, n: 1, r: { material: { look: {}, source: {} } } }, 80, world, false, 'r32uint', 1, { pick: true }), 1);
   const ptPickCall = log.calls.at(-1);
   assert.equal(ptPickCall.pipeline.d.fragment.targets[0].format, 'r32uint');
   assert.equal(ptPickCall.pipeline.d.fragment.targets[0].blend, undefined, 'r32uint pick pipeline must never set blend state');
   assert.deepEqual(ptPickCall.args, [30, 1, 0, 0], '5 points * 6 vertices = 30');
+  rpPick.end();
 
   // Draw 75 distinct sprites (spherical + cylindrical + rotation + center + custom blend) in the same encoder
-  rp.setBindGroup(0, mainBg);
+  const rpSp = beginPass(enc, hdrTex, depthTex);
+  rpSp.setBindGroup(0, mainBg);
   for (let i = 0; i < 75; i++) {
     const item = {
       mesh: { baseVertex: 0, vertices: 4 },
@@ -342,21 +372,23 @@ test('3. PointCloudDrawer & SpriteDrawer execute all shapes/billboards/blends/pi
         },
       },
     };
-    assert.equal(spDrawer.drawItem(rp, item, i, world, false, 'rgba16float', 1), 1);
+    assert.equal(spDrawer.drawItem(rpSp, item, i, world, false, 'rgba16float', 1), 1);
   }
   assert.equal(spDrawer.slots, 128, 'SpriteDrawer paramBuf must dynamically double 64 -> 128');
   const spDraw = log.calls.at(-1);
   assert.deepEqual(spDraw.args, [6, 5, 0, 74 % 4], 'SpriteDrawer must issue 6 vertices * instanceCount');
+  rpSp.end();
 
   // Pick pass for sprites
-  rp.setBindGroup(0, pickBg);
-  assert.equal(spDrawer.drawItem(rp, { mesh: {}, first: 0, n: 2, r: { material: { look: {}, source: { billboard: true } } } }, 75, world, false, 'r32uint', 1, { pick: true }), 1);
+  const rpSpPick = beginPass(enc, pickTex, depthTex);
+  rpSpPick.setBindGroup(0, pickBg);
+  assert.equal(spDrawer.drawItem(rpSpPick, { mesh: {}, first: 0, n: 2, r: { material: { look: {}, source: { billboard: true } } } }, 75, world, false, 'r32uint', 1, { pick: true }), 1);
   const spPick = log.calls.at(-1);
   assert.equal(spPick.pipeline.d.fragment.targets[0].format, 'r32uint');
   assert.equal(spPick.pipeline.d.fragment.targets[0].blend, undefined);
   assert.equal(spPick.pipeline.d.depthStencil.depthWriteEnabled, true, 'sprite pick pipeline must write depth when depthTest is true so closer sprites win over occluders');
 
-  rp.end();
+  rpSpPick.end();
   // Submitting proves deferred retirement kept old paramBufs alive during the encoder!
   dev.queue.submit([enc.finish()]);
   assert.deepEqual(log.errors, [], `zero WebGPU validation errors expected, got: ${log.errors.join('; ')}`);
@@ -366,6 +398,7 @@ test('3. PointCloudDrawer & SpriteDrawer execute all shapes/billboards/blends/pi
   spDrawer.beginFrame();
   ptDrawer.destroy();
   spDrawer.destroy();
+  sdrTex.destroy(); hdrTex.destroy(); pickTex.destroy(); depthTex.destroy(); depthStencilTex.destroy();
   assert.equal(resolveBlendState('custom', { color: { srcFactor: 'one', dstFactor: 'one', operation: 'add' } }).key.startsWith('c:one:one:add'), true);
 });
 
@@ -388,8 +421,14 @@ test('4. RibbonLineDrawer grows past 64 slots without wraparound, binds extraBuf
   const world = { instances: { buffer: instBuf }, vertexBuffer: vertBuf, indexBuffer: idxBuf, extraBuffer: extraBuf };
 
   const drawer = new RibbonLineDrawer(dev, mainBgl, { pickLayout: pickBgl });
+  const hdrTex = dev.createTexture({ size: [16, 16], format: 'rgba16float', usage: GPUTextureUsage.RENDER_ATTACHMENT });
+  const pickTex = dev.createTexture({ size: [16, 16], format: 'r32uint', usage: GPUTextureUsage.RENDER_ATTACHMENT });
+  const depthTex = dev.createTexture({ size: [16, 16], format: 'depth32float', usage: GPUTextureUsage.RENDER_ATTACHMENT });
   const enc = dev.createCommandEncoder();
-  const rp = enc.beginRenderPass({ colorAttachments: [], depthStencilAttachment: null });
+  const rp = enc.beginRenderPass({
+    colorAttachments: [{ view: hdrTex.createView(), loadOp: 'clear', storeOp: 'store' }],
+    depthStencilAttachment: { view: depthTex.createView(), depthClearValue: 0, depthLoadOp: 'clear', depthStoreOp: 'store' },
+  });
   rp.setBindGroup(0, mainBg);
 
   for (let i = 0; i < 80; i++) {
@@ -417,17 +456,24 @@ test('4. RibbonLineDrawer grows past 64 slots without wraparound, binds extraBuf
   // Wireframe index override + pickAt pass
   assert.equal(drawer.drawItem(rp, { pipe: 'pLine', wireframe: true, wireFirstIndex: 12, wireCount: 8, mesh: { firstIndex: 0, count: 6, baseVertex: 0 }, first: 0, n: 1 }, 80, world, false, 1.25, 'rgba16float', 1), 1);
   assert.deepEqual(log.calls.at(-1).args, [24, 1, 0, 0], 'wireframe 8 indices = 4 edges * 6 vertices = 24');
-  rp.setBindGroup(0, pickBg);
-  assert.equal(drawer.drawItem(rp, { pipe: 'pLine', mesh: { firstIndex: 0, count: 4, baseVertex: 0 }, first: 0, n: 1 }, 81, world, false, 2, 'r32uint', 1, { pick: true }), 1);
+  rp.end();
+
+  const rpPick = enc.beginRenderPass({
+    colorAttachments: [{ view: pickTex.createView(), loadOp: 'clear', storeOp: 'store' }],
+    depthStencilAttachment: { view: depthTex.createView(), depthClearValue: 0, depthLoadOp: 'clear', depthStoreOp: 'store' },
+  });
+  rpPick.setBindGroup(0, pickBg);
+  assert.equal(drawer.drawItem(rpPick, { pipe: 'pLine', mesh: { firstIndex: 0, count: 4, baseVertex: 0 }, first: 0, n: 1 }, 81, world, false, 2, 'r32uint', 1, { pick: true }), 1);
   assert.equal(log.calls.at(-1).pipeline.d.fragment.targets[0].format, 'r32uint');
   assert.equal(log.calls.at(-1).pipeline.d.fragment.targets[0].blend, undefined);
+  rpPick.end();
 
-  rp.end();
   dev.queue.submit([enc.finish()]);
   assert.deepEqual(log.errors, [], `zero WebGPU validation errors expected, got: ${log.errors.join('; ')}`);
 
   drawer.beginFrame();
   drawer.destroy();
+  hdrTex.destroy(); pickTex.destroy(); depthTex.destroy();
   instBuf.destroy(); vertBuf.destroy(); idxBuf.destroy(); extraBuf.destroy();
 });
 
