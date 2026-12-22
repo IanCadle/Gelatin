@@ -114,7 +114,7 @@ const LIGHTING_CONSTS = `const PI:f32=3.14159265;const INV_PI:f32=0.31830989;con
 const SAFE_NORM_FN = `fn safeNormalize(v:vec3f,fb:vec3f)->vec3f{let d=dot(v,v);return select(fb,v*inverseSqrt(d),d>1e-30);}`;
 export const SKY_STRUCTS = `${LIGHTING_CONSTS}
 struct PointLightGpu{posRange:vec4f,colorPower:vec4f,dirCos:vec4f,spotExtra:vec4f};
-struct FrameUniforms{viewProj:mat4x4f,invViewProj:mat4x4f,shadowViewProj:mat4x4f,camPosTime:vec4f,camRightNear:vec4f,camUpFar:vec4f,camFwdFov:vec4f,viewport:vec4f,sunDirPower:vec4f,sunColorAmb:vec4f,skyZenith:vec4f,skyHorizon:vec4f,groundFog:vec4f,waterWind:vec4f,renderParams:vec4f,modeParams:vec4u,studioBox0Pos:vec4f,studioBox0Col:vec4f,studioBox1Pos:vec4f,studioBox1Col:vec4f,studioBox2Pos:vec4f,studioBox2Col:vec4f,shadowParams:vec4f,lights:array<PointLightGpu,8>,shadowViewProj0:mat4x4f,shadowViewProj1:mat4x4f,shadowCascade:vec4f,ssaoParams:vec4f,prevViewProj:mat4x4f,hdriParams:vec4f,postParams:vec4f,timeInfo:vec4f,clipMeta:vec4u,clipPlanes:array<vec4f,6>};
+struct FrameUniforms{viewProj:mat4x4f,invViewProj:mat4x4f,shadowViewProj:mat4x4f,camPosTime:vec4f,camRightNear:vec4f,camUpFar:vec4f,camFwdFov:vec4f,viewport:vec4f,sunDirPower:vec4f,sunColorAmb:vec4f,skyZenith:vec4f,skyHorizon:vec4f,groundFog:vec4f,waterWind:vec4f,renderParams:vec4f,modeParams:vec4u,studioBox0Pos:vec4f,studioBox0Col:vec4f,studioBox1Pos:vec4f,studioBox1Col:vec4f,studioBox2Pos:vec4f,studioBox2Col:vec4f,shadowParams:vec4f,lights:array<PointLightGpu,8>,shadowViewProj0:mat4x4f,shadowViewProj1:mat4x4f,shadowCascade:vec4f,ssaoParams:vec4f,prevViewProj:mat4x4f,hdriParams:vec4f,postParams:vec4f,timeInfo:vec4f,clipMeta:vec4u,clipPlanes:array<vec4f,6>,rteOrigin:vec4f,shadowViewProj2:mat4x4f,shadowViewProj3:mat4x4f,shadowExtra:vec4f,shadowBiasExtra:vec4f,hazeParams0:vec4f,hazeParams1:vec4f,photoParams:vec4f,reserved0:vec4f,reserved1:vec4f};
 ${SAFE_NORM_FN}`;
 const MESH_STRUCTS = `${SKY_STRUCTS}
 struct RenderInstanceGpu{m0:vec4f,m1:vec4f,m2:vec4f,ids:vec4u};
@@ -278,8 +278,9 @@ ${hasFixedSun ? fixedSunWgsl(true) : 'fn evSh(wp:vec3f,N:vec3f,fc:vec2f)->f32{le
     : hasSky && !hasStudio
       ? `var di=vec3f(0.0);var spEnv=vec3f(0.0);${skyEnvAssign}`
       : `let inSt=${studioCheck};var di=vec3f(0.0);var spEnv=vec3f(0.16,0.18,0.22);if(inSt){di=mix(vec3f(0.07,0.08,0.1),vec3f(0.28,0.3,0.34),clamp(N.y*0.5+0.5,0.0,1.0));if(rg<0.72){spEnv=mix(evalStudio(R,u_frame,rg<0.36),spEnv,clamp(rg*rg*1.15,0.0,1.0));}}else{${skyEnvAssign}}`;
-  const hdrStructs = isScatter ? `${MESH_STRUCTS}\n${MESH_SWAY_WGSL}\n${SCATTER_WGSL}`
-    : simpleMat ? `${MESH_STRUCTS}\n${XFORM_BASE}` : `${MESH_STRUCTS}\n${MESH_SWAY_WGSL}`;
+  const leanStructs = MESH_STRUCTS.replace(/,ssaoParams:.*?\};/, '};');
+  const hdrStructs = isScatter ? `${leanStructs}\n${MESH_SWAY_WGSL}\n${SCATTER_WGSL}`
+    : simpleMat ? `${leanStructs}\n${XFORM_BASE}` : `${leanStructs}\n${MESH_SWAY_WGSL}`;
   const g1Bind = isScatter
     ? `@group(1)@binding(0)var<storage,read>scatterRecords:array<CompactScatterRecord>;@group(1)@binding(1)var<storage,read>visibleIndices:array<u32>;`
     : `@group(1)@binding(0)var<storage,read>instances:array<RenderInstanceGpu>;`;

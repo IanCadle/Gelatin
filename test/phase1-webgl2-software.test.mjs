@@ -203,7 +203,7 @@ test('webgl2: UBOs (FrameBlock + LightBlock) and WebGLSampler pool with anisotro
   assert.ok(solid, 'expected solid draw');
   assert.equal(solid.prog.blocks[0], 0, 'FrameBlock bound to binding 0');
   assert.equal(solid.prog.blocks[1], 1, 'LightBlock bound to binding 1');
-  assert.ok(solid.ubos[0]?.length === 104, 'FrameBlock holds E[16] + H[10] (104 floats)');
+  assert.ok(solid.ubos[0]?.length === 108, 'FrameBlock holds E[16] + H[10] + RTE (108 floats)');
   assert.equal(solid.ubos[1][0], 1, 'LightBlock header count === 1');
   assert.ok(Math.abs(solid.ubos[0][3] - 0.25) < 1e-6, 'FrameBlock E[0].w carries time');
 

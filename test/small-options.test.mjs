@@ -136,13 +136,13 @@ G4MaterialOut g4_eval_material(G4FieldInput i){return G4MaterialOut(vec3(float(i
   const meshletEv = compileMeshletFieldEval(fieldWgsl);
   const visWgsl = buildVisBufferFieldResolveWgsl(fieldWgsl, true, false);
   const glFs = glFieldFs(glslField, []);
-  assert.match(pbrWgsl, /let fi=G4FieldInput\(i\.worldPos,i\.materialId\);/);
+  assert.match(pbrWgsl, /let fi=G4FieldInput\(i\.worldPos\+u_frame\.rteOrigin\.xyz,i\.materialId\);/);
   assert.match(shortPbrWgsl, /,materialId:u32,vCol:vec4f\}/);
   assert.match(shortPbrWgsl, /,i\.materialId,i\.vCol\);/);
   assert.match(bakeWgsl, /let inp=G4FieldInput\(wp,u_bake\.layerId\);/);
-  assert.match(meshletEv.body, /let fi=G4FieldInput\(i\.worldPos,i\.mdata\.x\);/);
-  assert.match(visWgsl, /let fi=G4FieldInput\(wp,matId\);/);
-  assert.match(glFs, /G4FieldInput\(wp,0u\)/);
+  assert.match(meshletEv.body, /let fi=G4FieldInput\(i\.worldPos\+u_frame\.rteOrigin\.xyz,i\.mdata\.x\);/);
+  assert.match(visWgsl, /let fi=G4FieldInput\(wp\+u_frame\.rteOrigin\.xyz,matId\);/);
+  assert.match(glFs, /G4FieldInput\(\(wp\+RTE\.xyz\),0u\)/);
 
   const bridgePath = resolve(HERE, '../../gelatin-three-bridge/src/glsl-bridge-loader.mjs');
   if (!existsSync(bridgePath)) return;

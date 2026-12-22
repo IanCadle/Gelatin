@@ -88,16 +88,17 @@ export function compileMeshletFieldEval(fieldOrGraph, opts = {}, vars = {}) {
   const hasAnalyticGrad = Boolean(gradFn && new RegExp(`\\bfn\\s+${gradFn}\\b`).test(s));
 
   const { pos = 'i.worldPos', ng = 'Ng', uv = 'i.uv', attr = 'i.attr', mat = 'm', materialId = 'i.mdata.x' } = vars;
+  const wPos = `${pos}+u_frame.rteOrigin.xyz`, wCam = 'u_frame.camPosTime.xyz+u_frame.rteOrigin.xyz';
   const fiMap = {
-    pos, normal: ng, uv, time: 'u_frame.camPosTime.w',
+    pos: wPos, normal: ng, uv, time: 'u_frame.camPosTime.w',
     materialId,
     curvature: `${attr}.x`, cavity: `${attr}.y`, thickness: `${attr}.w`,
-    viewDir: 'Vf', cameraPos: 'u_frame.camPosTime.xyz',
-    tangent: 'vec4f(0.0)', worldTan: 'vec4f(0.0)', uv1: uv, localPos: pos, vertexScalar: '0.0',
+    viewDir: 'Vf', cameraPos: wCam,
+    tangent: 'vec4f(0.0)', worldTan: 'vec4f(0.0)', uv1: uv, localPos: wPos, vertexScalar: '0.0',
   };
   let fiArgs;
   if (!hIn) {
-    fiArgs = [pos, ng, uv, 'u_frame.camPosTime.w', `${attr}.x`, `${attr}.y`, `${attr}.w`, 'Vf', 'u_frame.camPosTime.xyz'];
+    fiArgs = [wPos, ng, uv, 'u_frame.camPosTime.w', `${attr}.x`, `${attr}.y`, `${attr}.w`, 'Vf', wCam];
   } else {
     fiArgs = [];
     for (const fm of inBody.matchAll(/([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([^,;]+)/g)) {

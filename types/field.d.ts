@@ -275,7 +275,9 @@ export declare const MAX_LOOP_ITERATIONS: 256;
 
 /** What the callbacks of `defineMaterial()`, `compileVertexField()`, and `compileSdfCpu()` get: the inputs of the surface/vertex, control flow, and every maths function. */
 export interface FieldBuilderContext {
+  /** World-space surface/vertex position (reconstructed across 256 m RTE origin shifts; Float32-accurate to ~10 km). */
   readonly pos: Expr;
+  /** Alias for `pos`. */
   readonly position: Expr;
   readonly normal: Expr;
   readonly uv: Expr;
@@ -284,6 +286,7 @@ export interface FieldBuilderContext {
   readonly cavity: Expr;
   readonly thickness: Expr;
   readonly viewDir: Expr;
+  /** World-space camera position (reconstructed across 256 m RTE origin shifts; Float32-accurate to ~10 km). */
   readonly cameraPos: Expr;
   readonly tangent: Expr;
   readonly worldTan: Expr;

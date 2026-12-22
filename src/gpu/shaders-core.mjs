@@ -1,7 +1,7 @@
 // @gelatin/engine/gpu/shaders-core — Lean Baseline WebGPU 1.0 Core Shaders (initial minimal bundle)
 export { ENV_MODES, MAX_CLUSTER_LIGHTS, AOV_MODES } from '../core/index.mjs';
 
-export const FRAME_UNIFORM_BYTES = 1280;
+export const FRAME_UNIFORM_BYTES = 1664;
 export const MATERIAL_GPU_BYTES = 160;
 export const CULL_UNIFORM_BYTES = 144;
 export const BLOOM_UNIFORM_BYTES = 32;
@@ -104,8 +104,9 @@ if(!ht||!G4_TRIPLANAR||tw<0.01){
   let w0=pow(abs(Ng),vec3f(6.0));let bw=w0/max(w0.x+w0.y+w0.z,1e-5);let sg=select(vec3f(-1.0),vec3f(1.0),Ng>=vec3f(0.0));
   var tra=vec4f(0.0);var tro=vec4f(0.0);var tnS=vec3f(0.0);
   var rt=array<vec3f,3>(vec3f(0.0,0.0,-sg.x),vec3f(1.0,0.0,0.0),vec3f(sg.z,0.0,0.0));var dn=array<vec3f,3>(vec3f(0.0,-1.0,0.0),vec3f(0.0,0.0,sg.y),vec3f(0.0,-1.0,0.0));
+  let twp=i.worldPos+u_frame.rteOrigin.xyz;
   for(var k=0u;k<3u;k++){let w=bw[k];if(w<=0.015){continue;}let R=rt[k];let D=dn[k];let gx=matUvD(vec2f(dot(dx,R),dot(dx,D)),us,i.materialId);let gy=matUvD(vec2f(dot(dy,R),dot(dy,D)),us,i.materialId);
-  let q=TexUv(matUv(vec2f(dot(i.worldPos,R),dot(i.worldPos,D)),us,i.materialId,max(max(abs(gx.x),abs(gx.y)),max(abs(gy.x),abs(gy.y)))),gx,gy);let sa=sampA(uExt,lu,q);let sno=sampNO(mf,lu,q,q,q);tra+=sa*w;tro+=sno.o*w;if(glows){tre+=glowMap(uExt,lu,q)*w;}
+  let q=TexUv(matUv(vec2f(dot(twp,R),dot(twp,D)),us,i.materialId,max(max(abs(gx.x),abs(gx.y)),max(abs(gy.x),abs(gy.y)))),gx,gy);let sa=sampA(uExt,lu,q);let sno=sampNO(mf,lu,q,q,q);tra+=sa*w;tro+=sno.o*w;if(glows){tre+=glowMap(uExt,lu,q)*w;}
   var f=Ng;f[k]*=abs(sno.n.z);tnS+=((R*sno.n.x-D*sno.n.y)*ns+f)*w;}let trN=safeNormalize(tnS,Ng);
   if(tw>0.99){ta=tra;to=tro;N=trN;}else{let tB=baseUv(i,us,d0,d1);var tN=tB;var tM=tB;var tO=tB;if(G4_KHR_EXT&&uvMask(i.materialId)!=0u){tN=slotUv(i,us,d0,d1,1u);tM=slotUv(i,us,d0,d1,2u);tO=slotUv(i,us,d0,d1,3u);}let pa=sampA(uExt,lu,tB);let pno=sampNO(mf,lu,tN,tM,tO);ta=mix(pa,tra,tw);to=mix(pno.o,tro,tw);var pN=Ng;if((mf&64u)==0u){var tbn:mat3x3f;if(G4_KHR_EXT&&hasVT){tbn=mat3x3f(vT,vB,Ng);}else{tbn=cotF(Ng,dx,dy,tN.gx,tN.gy);}pN=safeNormalize(tbn*vec3f(pno.n.xy*ns,max(pno.n.z,0.05)),Ng);}N=safeNormalize(mix(pN,trN,tw),Ng);}
   alpha=clamp(ta.a*op*i.vCol.a,0.0,1.0);

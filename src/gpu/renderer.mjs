@@ -137,7 +137,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     this._clusterMetaF = new Float32Array(this._clusterMetaBuf); this._clusterMetaU = new Uint32Array(this._clusterMetaBuf);
     this._clusterZBias = 0; this._clusterZFar = 0; this._clusterHasDir = 0;
     this._batchOrder = []; this._batchDists = [];
-    this._frameData = new ArrayBuffer(FRAME_UNIFORM_BYTES + 128);
+    this._frameData = new ArrayBuffer(FRAME_UNIFORM_BYTES);
     this._fF = new Float32Array(this._frameData); this._fU = new Uint32Array(this._frameData);
     this._cullData = new ArrayBuffer(CULL_UNIFORM_BYTES);
     this._cullF = new Float32Array(this._cullData); this._cullI = new Int32Array(this._cullData);
