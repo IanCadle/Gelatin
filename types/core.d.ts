@@ -357,6 +357,7 @@ export interface MaterialInput {
   /** Transparent ground shadow catcher (outputs premultiplied black shadow alpha modulated by `opacity`). */
   shadowCatcher?: boolean;
   color?: ColorInput;
+  /** Surface roughness in `[0, 1]`. On transmissive glass (`layer: 'glass'`), `0` stays sharp and higher values frost/blur the scene behind proportionally to roughness and `thickness` (also modulated by `metallicRoughnessTexture.g`). */
   roughness?: number;
   metallic?: number;
   clearcoat?: number;
@@ -373,7 +374,9 @@ export interface MaterialInput {
   emissive?: ColorInput;
   emissiveIntensity?: number;
   ior?: number;
+  /** KHR_materials_transmission factor in `[0, 1]`; values above `0.05` route to the transmissive `'glass'` layer (modulated by `transmissionTexture.r`). */
   transmission?: number;
+  /** Glass slab thickness in metres (default `0.05`); scales Beer-Lambert absorption, refraction offset, and frosted glass blur (modulated by `thicknessTexture.g`). */
   thickness?: number;
   dispersion?: number;
   /** Beer-Lambert absorption per metre. */
@@ -395,10 +398,13 @@ export interface MaterialInput {
   /** Built-in procedural texture, by name or layer index. `'none'` means no texture. */
   texture?: string | number;
   baseColorTexture?: TextureInput | null;
+  /** Tangent-space normal map (`rg8unorm` on WebGPU); supported on opaque, cutout, blended, and transmissive glass surfaces (perturbing both reflection and refraction). */
   normalTexture?: TextureInput | null;
+  /** glTF metallic-roughness texture (`G` = roughness, `B` = metallic); modulates both surface specular and frosted glass transmission blur. */
   metallicRoughnessTexture?: TextureInput | null;
   occlusionTexture?: TextureInput | null;
   emissiveTexture?: TextureInput | null;
+  /** glTF KHR_materials_transmission texture (`R` channel modulates `transmission` on WebGPU). */
   transmissionTexture?: TextureInput | null;
   anisotropyTexture?: TextureInput | null;
   thicknessTexture?: TextureInput | null;
@@ -958,6 +964,7 @@ export interface DecalDesc extends TransformInput {
   id?: string;
   color?: ColorInput;
   opacity?: number;
+  /** Surface roughness in `[0, 1]`. On transmissive glass (`layer: 'glass'`), `0` stays sharp and higher values frost/blur the scene behind proportionally to roughness and `thickness` (also modulated by `metallicRoughnessTexture.g`). */
   roughness?: number;
   metallic?: number;
   emissive?: ColorInput;
@@ -984,6 +991,7 @@ export interface DecalEntry {
   invMatrix: Float32Array;
   color: Vec3;
   opacity: number;
+  /** Surface roughness in `[0, 1]`. On transmissive glass (`layer: 'glass'`), `0` stays sharp and higher values frost/blur the scene behind proportionally to roughness and `thickness` (also modulated by `metallicRoughnessTexture.g`). */
   roughness?: number;
   metallic?: number;
   emissive?: Vec3;

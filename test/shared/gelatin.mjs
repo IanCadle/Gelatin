@@ -19,9 +19,9 @@ export async function make(stage, o = {}, backend = 'webgpu') {
   const tex = (i, srgb) => i && (i.url ?? { rgba: i.rgba, width: i.width, height: i.height, srgb });
   const mat = (m) => {
     const d = { color: m.color ?? [.8, .8, .8], roughness: m.rough ?? .8, metallic: m.metal ?? 0, emissive: m.emissive, emissiveIntensity: m.emissive ? 1 : undefined, doubleSided: m.doubleSided, alphaCutoff: m.alphaCutoff, uvScale: 1 };
-    if (m.map) d.baseColorTexture = tex(m.map, true); if (m.normalMap) d.normalTexture = tex(m.normalMap, false);
+    if (m.map) d.baseColorTexture = tex(m.map, true); if (m.normalMap) d.normalTexture = tex(m.normalMap, false); if (m.roughMap) d.metallicRoughnessTexture = tex(m.roughMap, false);
     if (m.opacity !== undefined) Object.assign(d, { opacity: m.opacity, layer: 'wboit' });
-    if (m.glass) Object.assign(d, { layer: 'glass', transmission: 1, ior: 1.01, thickness: .05, roughness: 0, color: [1, 1, 1] });
+    if (m.glass) Object.assign(d, { layer: 'glass', transmission: 1, ior: m.ior ?? 1.01, thickness: m.thickness ?? .05, roughness: m.rough ?? 0, color: m.color ?? [1, 1, 1] });
     for (const k in d) d[k] === undefined && delete d[k]; return d;
   };
   const trs = (x) => ({ pos: x.pos ?? [0, 0, 0], quat: x.quat ?? null, rot: [0, 0, 0], scale: x.scale ?? [1, 1, 1] });
