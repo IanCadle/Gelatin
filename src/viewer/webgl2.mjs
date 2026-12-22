@@ -584,9 +584,10 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     return o;
   }
 
-  _prog(name, mode, graph = null, normalSpace = null) {
+  _prog(name, mode, graph = null, normalSpace = null, heightUnits = null) {
     const ns = normalSpace ?? (graph?.normalSpace === 'world' ? 'world' : 'tangent');
-    const s = this._s, key = `${name}:${mode}:${ns}:${graph?.hash ?? graph?.glsl ?? ''}`;
+    const hu = heightUnits ?? (graph?.heightUnits === 'metres' ? 'metres' : 'normalized');
+    const s = this._s, key = `${name}:${mode}:${ns}:${hu}:${graph?.hash ?? graph?.glsl ?? ''}`;
     let p = s.prog.get(key);
     if (p !== undefined) return p;
     const gl = this.gl, fields = graph ? extractFieldUniforms(graph) : [], lt = Boolean(graph || name === 'plain');
@@ -598,7 +599,7 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
       warnOnce(`WebGL 2 field material uses ${extSpecs.length} external textures (${extSpecs.slice(extBudget).map((t) => `"${t.name}"`).join(', ')} exceed the ${extBudget} available external texture units); drawing plain colour instead of aliasing texture unit 0.`);
       s.prog.set(key, null); return null;
     }
-    const frag = graph ? TEX + SKY + LIGHT + SURFACE + glIoMod.glFieldFs(graph.glsl, fields, extSpecs, { normalSpace: ns }) : FRAGS[name]?.() ?? SKY + FS_SKY;
+    const frag = graph ? TEX + SKY + LIGHT + SURFACE + glIoMod.glFieldFs(graph.glsl, fields, extSpecs, { normalSpace: ns, heightUnits: hu }) : FRAGS[name]?.() ?? SKY + FS_SKY;
     const id = this._mk('Program'), sh = [[gl.VERTEX_SHADER, name === 'sky' ? VS_SKY : name === 'shadow' ? vsShadow(mode, s.ubo) : vs(mode, name === 'water', s.ubo)], [gl.FRAGMENT_SHADER, head(s.ubo, lt) + (mode === 'scatter' ? '#define G4_SCATTER\n' : '') + frag]].map(([t, src]) => {
       const o = gl.createShader(t); gl.shaderSource(o, src); gl.compileShader(o); gl.attachShader(id, o); return o;
     });
@@ -1184,7 +1185,8 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
   _draw(item, name, f, back = false) {
     const gl = this.gl, s = this._s, mode = item.instances ? 'scatter' : false;
     const ns = item.material?.normalSpace === 'world' || item.raw?.normalSpace === 'world' || item.graph?.normalSpace === 'world' ? 'world' : 'tangent';
-    const p = (name === 'plain' && item.graph && this._prog('field', mode, item.graph, ns)) || this._prog(name, mode), at = p.at;
+    const hu = (item.material?.heightUnits ?? item.raw?.heightUnits ?? item.graph?.heightUnits) === 'metres' ? 'metres' : 'normalized';
+    const p = (name === 'plain' && item.graph && this._prog('field', mode, item.graph, ns, hu)) || this._prog(name, mode), at = p.at;
     useProg(gl, s.st, p.id); this._setFrame(p, f); this._mat(item, p, back);
     if (at.pid) gl.uniform1ui(at.pid, item.pickId);
     if (at.PT && glPrimMod) glPrimMod.setGlPointUniform(gl, at.PT, item, f, this.height);

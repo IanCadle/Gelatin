@@ -414,7 +414,8 @@ export function renderSoftware(input, camera = null, opts = {}) {
         const noV = gx * vx + gy * vy + gz * vz;
         const hMin = fg.heightRange[0], hMax = fg.heightRange[1], hSpan = Math.max(hMax - hMin, 0);
         const pf0 = clamp((noV - 0.05) / 0.2, 0, 1), pomFade = pf0 * pf0 * (3 - 2 * pf0);
-        const pDepth = hSpan * Math.max(m.normalStrength * 0.35, 0) * pomFade;
+        const hUnitScale = (m.heightUnits ?? fg.heightUnits) === 'metres' ? 1 : 0.35;
+        const pDepth = hSpan * Math.max(m.normalStrength * hUnitScale, 0) * pomFade;
         if (pDepth > 1e-5 && hSpan > 1e-6) {
           const invNoV = 1 / Math.max(noV, 0.25), invSpan = 1 / hSpan;
           const fPx = -(vx - gx * noV) * invNoV * pDepth, fPy = -(vy - gy * noV) * invNoV * pDepth, fPz = -(vz - gz * noV) * invNoV * pDepth;
@@ -513,7 +514,7 @@ export function renderSoftware(input, camera = null, opts = {}) {
         const hB = hEval(fieldInput);
         fieldInput.pos[0] = hitPx; fieldInput.pos[1] = hitPy; fieldInput.pos[2] = hitPz; fieldInput.uv[0] = hitU; fieldInput.uv[1] = hitV;
         fieldInput.localPos[0] = hitLx; fieldInput.localPos[1] = hitLy; fieldInput.localPos[2] = hitLz;
-        const kH = m.normalStrength * 0.35, gT = (hT - f.height) / eps, gB = (hB - f.height) / eps;
+        const kH = m.normalStrength * ((m.heightUnits ?? fg.heightUnits) === 'metres' ? 1 : 0.35), gT = (hT - f.height) / eps, gB = (hB - f.height) / eps;
         [nx, ny, nz] = vec3.normalize([nx - (gT * tV[0] + gB * bV[0]) * kH, ny - (gT * tV[1] + gB * bV[1]) * kH, nz - (gT * tV[2] + gB * bV[2]) * kH]);
         nChanged = true;
       }

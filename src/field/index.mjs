@@ -749,7 +749,7 @@ const PAINT_KEYS = ['texture', 'baseColorTexture', 'normalTexture', 'metallicRou
 const REMOVED_SETTINGS = /* @__PURE__ */ (() => ({ ...REMOVED_MATERIAL_KEYS, ...Object.fromEntries(PAINT_KEYS.map((k) => [k, PAINTED])) }))();
 // Everything else a material accepts is passed on as given.
 const SETTING_KEYS = /* @__PURE__ */ (() => [...MATERIAL_KEYS].filter((k) => !Object.hasOwn(MATERIAL_CHANNELS, k) && !PAINT_KEYS.includes(k) && k !== 'sourceTag'))();
-const OPTION_KEYS = /* @__PURE__ */ (() => new Set([...SETTING_KEYS, 'sourceTag', 'file', 'line', 'fnName', 'hoistThreshold', 'textures', 'normalSpace', 'bandLimit', 'relief']))();
+const OPTION_KEYS = /* @__PURE__ */ (() => new Set([...SETTING_KEYS, 'sourceTag', 'file', 'line', 'fnName', 'hoistThreshold', 'textures', 'normalSpace', 'heightUnits', 'bandLimit', 'relief']))();
 
 function normalizeDefineTextures(rawTex) {
   if (!rawTex || typeof rawTex !== 'object') return null;
@@ -952,6 +952,7 @@ export function defineMaterial(builderOrName, maybeBuilderOrOpts = {}, maybeOpts
     ...Object.keys(OPTIONAL_MATERIAL_CHANNELS),
     ...VERTEX_RESULT_KEYS,
     'normalSpace',
+    'heightUnits',
     'bandLimit',
     'relief',
   ]);
@@ -965,6 +966,11 @@ export function defineMaterial(builderOrName, maybeBuilderOrOpts = {}, maybeOpts
     throw new RangeError(`defineMaterial: normalSpace must be 'tangent' or 'world', got ${JSON.stringify(normalSpaceRaw)}`);
   }
   const normalSpace = normalSpaceRaw;
+  const heightUnitsRaw = opts.heightUnits ?? raw.heightUnits ?? 'normalized';
+  if (heightUnitsRaw !== 'normalized' && heightUnitsRaw !== 'metres') {
+    throw new RangeError(`defineMaterial: heightUnits must be 'normalized' or 'metres', got ${JSON.stringify(heightUnitsRaw)}`);
+  }
+  const heightUnits = heightUnitsRaw;
   const reliefRaw = opts.relief ?? raw.relief ?? 'none';
   const relief = reliefRaw === false || reliefRaw == null ? 'none' : reliefRaw;
   if (relief !== 'none' && relief !== 'pom') {
@@ -972,7 +978,8 @@ export function defineMaterial(builderOrName, maybeBuilderOrOpts = {}, maybeOpts
   }
   const bandLimit = Boolean(opts.bandLimit ?? raw.bandLimit ?? (relief === 'pom'));
   const rawNs = opts.normalStrength ?? raw.normalStrength;
-  const bumpScale = typeof rawNs === 'number' && Number.isFinite(rawNs) ? Math.max(0, rawNs) * 0.35 : 0.35;
+  const hUnitScale = heightUnits === 'metres' ? 1.0 : 0.35;
+  const bumpScale = typeof rawNs === 'number' && Number.isFinite(rawNs) ? Math.max(0, rawNs) * hUnitScale : hUnitScale;
 
   const name = opts.name ?? raw.name ?? `material_${++materialSeq}`;
   const id = opts.id ?? raw.id ?? name;
@@ -994,7 +1001,7 @@ export function defineMaterial(builderOrName, maybeBuilderOrOpts = {}, maybeOpts
   const chFlags = (has) => ({
     extendedChannels: Object.keys(OPTIONAL_MATERIAL_CHANNELS).filter(has),
     hasThickness: has('thickness'), hasClearcoatIor: has('clearcoatIor'), hasClearcoatNormal: has('clearcoatNormal'),
-    hasNormal: has('normal'), hasSss: has('sss'), hasClearcoatRoughness: has('clearcoatRoughness'), normalSpace,
+    hasNormal: has('normal'), hasSss: has('sss'), hasClearcoatRoughness: has('clearcoatRoughness'), normalSpace, heightUnits,
   });
   let sample, usedUniforms, isDynamic, estimatedCost, hash, fg;
   if (vtxPreBuilt) {
@@ -1016,7 +1023,7 @@ export function defineMaterial(builderOrName, maybeBuilderOrOpts = {}, maybeOpts
     usedUniforms = cv.usedUniforms;
     const wgslMat = buildControlFlowMaterialCode(cv, sKeys, 'wgsl');
     const glslMat = buildControlFlowMaterialCode(cv, sKeys, 'glsl');
-    hash = hashWgslStr(wgslMat + cv.wgslVertex + extTexSig + normalSpace + (bandLimit ? `|bl:${bumpScale}` : '') + (relief === 'pom' ? '|pom' : ''));
+    hash = hashWgslStr(wgslMat + cv.wgslVertex + extTexSig + normalSpace + (heightUnits === 'metres' ? '|metres' : '') + (bandLimit ? `|bl:${bumpScale}` : '') + (relief === 'pom' ? '|pom' : ''));
     isDynamic = cv.usesTime || usedUniforms.length > 0;
     estimatedCost = 1;
     fg = {
@@ -1041,8 +1048,8 @@ export function defineMaterial(builderOrName, maybeBuilderOrOpts = {}, maybeOpts
     usedUniforms = compiled.uniforms;
     isDynamic = compiled.isDynamic;
     estimatedCost = compiled.estimatedCost;
-    hash = (extTexSig || normalSpace !== 'tangent' || bandLimit || relief === 'pom')
-      ? hashWgslStr(compiled.hash + extTexSig + (normalSpace === 'world' ? '|world' : '') + (bandLimit ? `|bl:${bumpScale}` : '') + (relief === 'pom' ? '|pom' : ''))
+    hash = (extTexSig || normalSpace !== 'tangent' || heightUnits !== 'normalized' || bandLimit || relief === 'pom')
+      ? hashWgslStr(compiled.hash + extTexSig + (normalSpace === 'world' ? '|world' : '') + (heightUnits === 'metres' ? '|metres' : '') + (bandLimit ? `|bl:${bumpScale}` : '') + (relief === 'pom' ? '|pom' : ''))
       : compiled.hash;
     fg = {
       ast: channels, wgsl: compiled.wgsl, glsl: compiled.glsl, cpu: compiled.cpu, heightCpu: compiled.heightCpu,
@@ -1069,7 +1076,7 @@ export function defineMaterial(builderOrName, maybeBuilderOrOpts = {}, maybeOpts
   }
 
   return {
-    kind: 'MaterialDesc', ...settings, id, name, normalSpace, ...(bandLimit ? { bandLimit: true } : null), ...(relief === 'pom' ? { relief: 'pom' } : null),
+    kind: 'MaterialDesc', ...settings, id, name, normalSpace, heightUnits, ...(bandLimit ? { bandLimit: true } : null), ...(relief === 'pom' ? { relief: 'pom' } : null),
     // One sample of the graph, for whatever needs a plain colour (linting, picking a draw order, baking).
     color: sample.color.map(unit), roughness: unit(sample.roughness), metallic: unit(sample.metallic),
     height: sample.height, clearcoat: unit(sample.clearcoat), emissive: sample.emissive.map((v) => Math.max(0, v)),

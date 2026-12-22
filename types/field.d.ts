@@ -431,7 +431,7 @@ export interface MaterialChannelsInput extends Omit<MaterialSettings, 'transmiss
   color?: ExprInput;
   roughness?: ExprInput;
   metallic?: ExprInput;
-  /** Bumps the shading normal, in metres. */
+  /** Bumps the shading normal. Uses legacy `0.35` slope strength by default (`heightUnits: 'normalized'`) in 1.x; set `heightUnits: 'metres'` for exact physical slope (`dh/dx = 1` tilts `45°`). */
   height?: ExprInput;
   emissive?: ExprInput;
   clearcoat?: ExprInput;
@@ -450,6 +450,8 @@ export interface MaterialChannelsInput extends Omit<MaterialSettings, 'transmiss
   normal?: ExprInput;
   /** Coordinate space for `normal` and `clearcoatNormal` channels (`'tangent'` default, or `'world'`). */
   normalSpace?: 'tangent' | 'world';
+  /** Units for `height` bump slope (`'normalized'` default applies legacy `0.35` slope strength in 1.x; `'metres'` applies exact physical slope where `dh/dx = 1` tilts `45°`). */
+  heightUnits?: 'normalized' | 'metres';
   ao?: ExprInput;
   sheen?: ExprInput;
   transmission?: ExprInput;
@@ -650,6 +652,8 @@ export interface MaterialFieldGraph {
   hasClearcoatRoughness?: boolean;
   /** Coordinate space of `normal` and `clearcoatNormal` outputs (`'tangent'` default, or `'world'`). */
   normalSpace?: 'tangent' | 'world';
+  /** Units for `height` bump slope (`'normalized'` default applies legacy `0.35` slope strength in 1.x; `'metres'` applies exact physical slope). */
+  heightUnits?: 'normalized' | 'metres';
   hasVertexStage?: boolean;
   hasSurfaceStage?: boolean;
   hasControlFlow?: boolean;
@@ -692,6 +696,8 @@ export interface DefineMaterialOptions extends MaterialSettings, Pick<CompileFie
   line?: number | null;
   /** Coordinate space for `normal` and `clearcoatNormal` field outputs (`'tangent'` default, or `'world'`). */
   normalSpace?: 'tangent' | 'world';
+  /** Units for `height` bump slope (`'normalized'` default applies legacy `0.35` slope strength in 1.x; `'metres'` applies exact physical slope where `dh/dx = 1` tilts `45°`). */
+  heightUnits?: 'normalized' | 'metres';
   /** Clearcoat index of refraction (`1.0..3.0`, default `1.5`). */
   clearcoatIor?: number;
   /** Opt-in frequency band-limiting for procedural `noise`, `fbm`, `ridged`, `voronoi`, and `checker` patterns (off by default in 1.x; measures pixel footprint once at the top of the fragment shader, preserves exact analytical AD bump, and transfers lost `height` bump detail to `roughness`). */
@@ -709,6 +715,8 @@ export interface MaterialDesc extends MaterialSettings {
   name: string;
   /** Coordinate space for `normal` and `clearcoatNormal` field outputs (`'tangent'` default, or `'world'`). */
   normalSpace?: 'tangent' | 'world';
+  /** Units for `height` bump slope (`'normalized'` default applies legacy `0.35` slope strength in 1.x; `'metres'` applies exact physical slope). */
+  heightUnits?: 'normalized' | 'metres';
   /** Clearcoat index of refraction (`1.0..3.0`, default `1.5`). */
   clearcoatIor?: number;
   /** The channels below are one sample of the graph, for whatever needs a plain value. The shader runs the graph itself. */
