@@ -642,7 +642,8 @@ import {
   createRuntimeVirtualTextureSystem, createWorldStreamer, VirtualShadowMapSystem,
 } from '@gelatin/engine/world';
 
-const origin = createFloatingOrigin({ sectorSize: 256, initialEye64: [10_000_000, 120, 0] });
+const eye64 = [10_000_000, 120, 0];
+const origin = createFloatingOrigin({ sectorSize: 256, initialEye64: eye64 });
 const vsm = new VirtualShadowMapSystem(null, { levels: 6 });
 const rvt = createRuntimeVirtualTextureSystem(null, { mipCount: 10 });
 const atmo = createPlanetaryAtmosphereSystem(null);
@@ -665,7 +666,7 @@ const foliage = defineMaterial(({ pos, normal, time, Var, Loop, sin, color }) =>
 const worldScene = createScene({ preset: 'outdoor' });
 worldScene.addMaterial(foliage);
 const worldViewer = await mountViewer('#stage', worldScene, {
-  camera: { eye: [24, 18, 36], target: [0, 4, 0], fovDeg: 50 },
+  camera: { eye: eye64, target: [eye64[0], 116, eye64[2] - 36], fovDeg: 50 },
 });
 const streamer = createWorldStreamer(worldViewer, {
   chunkSize: 64,
@@ -673,22 +674,25 @@ const streamer = createWorldStreamer(worldViewer, {
   vsm,
   rvt,
   rings: [{ lod: 0, radiusChunks: 1, collider: true }],
-  generateChunk({ cx, cz, sizeMeters }) {
+  maxRetries: 3,
+  onChunkError({ key, message }) { console.warn(`chunk ${key} failed: ${message}`); },
+  generateChunk({ origin64, sizeMeters }) {
     const mesh = grid(8, 8, (u, v) => {
       const lx = u * sizeMeters, lz = v * sizeMeters;
-      return [lx, Math.sin((lx + cx * sizeMeters) * 0.04) * Math.cos((lz + cz * sizeMeters) * 0.04) * 3, lz];
+      return [lx, Math.sin((origin64[0] + lx) * 0.04) * Math.cos((origin64[2] + lz) * 0.04) * 3, lz];
     });
     return { mesh, byteLength: mesh.positions.byteLength };
   },
-  onCommitChunk({ key, payload, relOrigin32 }) {
-    worldViewer.add({ id: key, mesh: payload.mesh, material: 'wind-foliage', transform: { pos: [relOrigin32[0], 0, relOrigin32[2]] } });
+  onCommitChunk({ key, payload, bounds }) {
+    // Pass true Float64 world position so the renderer's own floating-origin RTE rebases chunks across 256 m sectors.
+    worldViewer.add({ id: key, mesh: payload.mesh, material: 'wind-foliage', transform: { pos: [bounds.origin64[0], 0, bounds.origin64[2]] } });
     return key;
   },
   onEvictChunk({ handles }) { worldViewer.remove(String(handles)); },
 });
-streamer.update([10_000_000, 120, 0], [0, 0, -1]);
+streamer.update(eye64, [0, 0, -1]);
 await streamer.flushInFlight();
-streamer.update([10_000_000, 120, 0], [0, 0, -1]);
+streamer.update(eye64, [0, 0, -1]);
 vsm.update(origin.eye64, [0.4, 0.7, 0.5], origin.rteOrigin64);
 rvt.updateCamera(origin.eye64, origin.rteOrigin64);
 atmo.updatePlanetFrame({ eye64: origin.eye64, sunDir: [0.4, 0.7, 0.5] });
