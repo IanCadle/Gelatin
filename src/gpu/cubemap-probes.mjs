@@ -339,8 +339,8 @@ function saveAsideState(r, excludeIds) {
     savedSunDirty: r._sunShadowDirty,
     savedTaaReset: r._taaReset,
     savedTaaIndex: r._taaIndex,
-    savedSun0: r._sunMatrices?.[0]?.slice?.() ?? null,
-    savedSun1: r._sunMatrices?.[1]?.slice?.() ?? null,
+    savedSunMats: r._sunMatrices?.map?.((m) => m.slice()) ?? null,
+    savedActiveSun: r._activeSunCascades,
     steady: r._steadyViewProj?.slice?.() ?? null,
     previous: r._prevViewProj?.slice?.() ?? null,
     prev64: r._prevViewProj64?.slice?.() ?? null,
@@ -376,8 +376,10 @@ function restoreAsideState(r, snap) {
   r._sunShadowDirty = snap.savedSunDirty;
   r._taaReset = snap.savedTaaReset;
   r._taaIndex = snap.savedTaaIndex;
-  if (snap.savedSun0 && r._sunMatrices?.[0]?.set) r._sunMatrices[0].set(snap.savedSun0);
-  if (snap.savedSun1 && r._sunMatrices?.[1]?.set) r._sunMatrices[1].set(snap.savedSun1);
+  if (snap.savedSunMats && r._sunMatrices) {
+    for (let k = 0; k < snap.savedSunMats.length && k < r._sunMatrices.length; k++) r._sunMatrices[k]?.set?.(snap.savedSunMats[k]);
+  }
+  if (snap.savedActiveSun !== undefined) r._activeSunCascades = snap.savedActiveSun;
 }
 
 /**

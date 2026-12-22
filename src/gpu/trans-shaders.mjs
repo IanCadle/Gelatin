@@ -97,10 +97,14 @@ let fp=wp+dp;return WO(u_frame.viewProj*vec4f(fp,1.0),fp,safeNormalize(vec3f(-hx
 fn capN(p:vec2f,t:f32,wd:vec2f,fd:f32)->vec3f{let e=0.06;let p1=p*0.65+wd*(t*0.42);let p2=p*1.45-vec2f(-wd.y,wd.x)*(t*0.68)+vec2f(7.3,11.1);let p3=p*3.2+wd*(t*1.05)+vec2f(-4.2,19.7);
 let h0=vn2(p1)*0.5+vn2(p2)*0.32+vn2(p3)*0.18;let hx=vn2(p1+vec2f(e,0.0))*0.5+vn2(p2+vec2f(e*2.2,0.0))*0.32+vn2(p3+vec2f(e*4.5,0.0))*0.18;let hz=vn2(p1+vec2f(0.0,e))*0.5+vn2(p2+vec2f(0.0,e*2.2))*0.32+vn2(p3+vec2f(0.0,e*4.5))*0.18;
 let s=0.48*fd/e;return safeNormalize(vec3f(-(hx-h0)*s,1.0,-(hz-h0)*s),vec3f(0.0,1.0,0.0));}
-fn wSh(wp:vec3f)->f32{let p=vec4f(wp+vec3f(0.0,0.08,0.0),1.0);let c0=u_frame.shadowViewProj0*p;let s0=c0.xyz/max(c0.w,1e-6);let u0=vec2f(s0.x*0.5+0.5,0.5-s0.y*0.5);
-if(u0.x>0.01&&u0.x<0.99&&u0.y>0.01&&u0.y<0.99&&s0.z>0.0&&s0.z<1.0){return mix(1.0,textureSampleCompareLevel(shadowMap,shadowSampler,u0,0,clamp(s0.z-0.001,0.0,1.0)),u_frame.shadowParams.w);}
+fn wSh(wp:vec3f)->f32{let p=vec4f(wp+vec3f(0.0,0.08,0.0),1.0);let c0=u_frame.shadowViewProj0*p;let s0=c0.xyz/max(c0.w,1e-6);let u0=vec2f(s0.x*0.5+0.5,0.5-s0.y*0.5);let i0=u0.x>0.01&&u0.x<0.99&&u0.y>0.01&&u0.y<0.99&&s0.z>0.0&&s0.z<1.0;
+if(i0||u_frame.shadowCascade.x>=1e8){return select(1.0,mix(1.0,textureSampleCompareLevel(shadowMap,shadowSampler,clamp(u0,vec2f(0.001),vec2f(0.999)),0,clamp(s0.z-0.001,0.0,1.0)),u_frame.shadowParams.w),i0);}
 let c1=u_frame.shadowViewProj1*p;let s1=c1.xyz/max(c1.w,1e-6);let u1=vec2f(s1.x*0.5+0.5,0.5-s1.y*0.5);let i1=u1.x>0.005&&u1.x<0.995&&u1.y>0.005&&u1.y<0.995&&s1.z>0.0&&s1.z<1.0;
-return select(1.0,mix(1.0,textureSampleCompareLevel(shadowMap,shadowSampler,clamp(u1,vec2f(0.001),vec2f(0.999)),1,clamp(s1.z-0.0012,0.0,1.0)),u_frame.shadowParams.w),i1);}
+if(i1||u_frame.shadowExtra.x<=0.0||u_frame.shadowExtra.x>=1e8){return select(1.0,mix(1.0,textureSampleCompareLevel(shadowMap,shadowSampler,clamp(u1,vec2f(0.001),vec2f(0.999)),1,clamp(s1.z-0.0012,0.0,1.0)),u_frame.shadowParams.w),i1);}
+let c2=u_frame.shadowViewProj2*p;let s2=c2.xyz/max(c2.w,1e-6);let u2=vec2f(s2.x*0.5+0.5,0.5-s2.y*0.5);let i2=u2.x>0.005&&u2.x<0.995&&u2.y>0.005&&u2.y<0.995&&s2.z>0.0&&s2.z<1.0;
+if(i2||u_frame.shadowExtra.z<=0.0||u_frame.shadowExtra.z>=1e8){return select(1.0,mix(1.0,textureSampleCompareLevel(shadowMap,shadowSampler,clamp(u2,vec2f(0.001),vec2f(0.999)),2,clamp(s2.z-0.0012,0.0,1.0)),u_frame.shadowParams.w),i2);}
+let c3=u_frame.shadowViewProj3*p;let s3=c3.xyz/max(c3.w,1e-6);let u3=vec2f(s3.x*0.5+0.5,0.5-s3.y*0.5);let i3=u3.x>0.005&&u3.x<0.995&&u3.y>0.005&&u3.y<0.995&&s3.z>0.0&&s3.z<1.0;
+return select(1.0,mix(1.0,textureSampleCompareLevel(shadowMap,shadowSampler,clamp(u3,vec2f(0.001),vec2f(0.999)),3,clamp(s3.z-0.0012,0.0,1.0)),u_frame.shadowParams.w),i3);}
 fn wSpecLt(lt:PointLightGpu,wp:vec3f,N:vec3f,V:vec3f,a:f32)->vec3f{if(lt.spotExtra.w<0.5){return vec3f(0.0);}
 if(lt.spotExtra.w>1.5){let L=safeNormalize(-lt.dirCos.xyz,vec3f(0.0,1.0,0.0));return lt.colorPower.rgb*(dGgx(max(dot(N,safeNormalize(V+L,N)),0.0),a)*0.045*max(dot(N,L),0.0)*lt.colorPower.w);}
 let tl=lt.posRange.xyz-wp;let d2=dot(tl,tl);let rn=max(lt.posRange.w,1.0);if(d2>=rn*rn){return vec3f(0.0);}

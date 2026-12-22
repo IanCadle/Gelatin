@@ -83,6 +83,8 @@ export interface GelatinCanvasProps {
   maxExternalTextureSize?: number;
   /** Texture sampler anisotropic filtering level (`4 | 8 | 16`, default `4` in 1.x). Recommended: `16` on desktop, `8` on medium, `4` on mobile. */
   anisotropy?: 4 | 8 | 16;
+  /** Number of automatic sun shadow cascades on WebGPU (`2 | 3 | 4`, default `2` in 1.x; automatic bounds only). Four 4096 maps at 16 bits use 128 MiB. */
+  sunCascades?: 2 | 3 | 4;
   /** Enable screen-space short-ray sun contact shadows on WebGPU (default `false`). */
   contactShadows?: boolean;
   /** TAA current-frame weight at full motion, 0.1 to 0.5. Defaults to 0.1. */

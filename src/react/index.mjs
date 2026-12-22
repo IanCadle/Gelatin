@@ -4,7 +4,7 @@
 const HOOK_ONLY_KEYS = ['enabled', 'mountKey', 'setSceneOptions', 'onReady', 'onError', 'signal'];
 
 const DIRECT_VIEWER_PROPS = new Set([
-  'preferredBackend', 'strictBackend', 'quality', 'maxDpr', 'shadowSize', 'softwareMaxDim', 'environment', 'aov',
+  'preferredBackend', 'strictBackend', 'quality', 'maxDpr', 'shadowSize', 'sunCascades', 'softwareMaxDim', 'environment', 'aov',
   'antialias', 'msaa', 'ssao', 'contactShadows', 'ssgi', 'ssr', 'taa', 'shadows', 'pbrTexSize', 'pbrLayers', 'preserveDrawingBuffer',
   'interactive', 'ignoreAddressBarResize', 'resizeDebounceMs', 'prewarmPipelines', 'gpu', 'powerPreference',
   'extraFieldMaterials', 'camera', 'autoFrame', 'continuous', 'pauseWhenHidden', 'reducedMotion', 'debug', 'alphaMode',

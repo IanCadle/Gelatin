@@ -186,23 +186,13 @@ struct TerrainVsOut {
   );
 }
 
-fn terrainPcfShadow(wp: vec3f, N: vec3f) -> f32 {
-  let st = u_frame.shadowParams.w;
-  if (!G4_SHADOW || st <= 0.001) { return 1.0; }
-  let sd = u_frame.shadowCascade.x;
-  let viewDist = dot(wp - u_frame.camPosTime.xyz, u_frame.camFwdFov.xyz);
-  let useC1 = sd < 1e8 && viewDist > sd;
-  var sv = u_frame.shadowViewProj0;
-  if (useC1) { sv = u_frame.shadowViewProj1; }
-  let ly = select(0, 1, useC1);
-  let nb = select(u_frame.shadowParams.y, u_frame.shadowCascade.y, useC1);
-  let db = select(u_frame.shadowParams.z, u_frame.shadowCascade.z, useC1);
+fn terrainPcfOne(wp: vec3f, N: vec3f, sv: mat4x4f, ly: i32, nb: f32, db: f32) -> vec2f {
   let nl = clamp(dot(N, u_frame.sunDirPower.xyz), 0.0, 1.0);
   let sc = sv * vec4f(wp + N * (nb * (1.0 + 1.5 * (1.0 - nl))), 1.0);
   let sp = sc.xyz / max(sc.w, 1e-6);
   let su = vec2f(sp.x * 0.5 + 0.5, 0.5 - sp.y * 0.5);
   let mg = min(min(su.x, 1.0 - su.x), min(su.y, 1.0 - su.y));
-  if (mg <= 0.004 || sp.z <= 0.0 || sp.z >= 1.0) { return 1.0; }
+  if (mg <= 0.004 || sp.z <= 0.0 || sp.z >= 1.0) { return vec2f(1.0, 0.0); }
   let rd = clamp(sp.z - db * (1.0 + 1.2 * (1.0 - nl)), 0.0, 1.0);
   let o = 1.6 / max(u_frame.shadowParams.x, 256.0);
   var vs = 0.0;
@@ -210,7 +200,47 @@ fn terrainPcfShadow(wp: vec3f, N: vec3f) -> f32 {
   vs += textureSampleCompareLevel(shadowMap, shadowSampler, clamp(su + vec2f(o, -o), vec2f(0.001), vec2f(0.999)), ly, rd);
   vs += textureSampleCompareLevel(shadowMap, shadowSampler, clamp(su + vec2f(-o, o), vec2f(0.001), vec2f(0.999)), ly, rd);
   vs += textureSampleCompareLevel(shadowMap, shadowSampler, clamp(su + vec2f(o, o), vec2f(0.001), vec2f(0.999)), ly, rd);
-  return mix(1.0, vs * 0.25, st * smoothstep(0.004, 0.08, mg));
+  return vec2f(vs * 0.25, smoothstep(0.004, 0.08, mg));
+}
+
+fn terrainPcfShadow(wp: vec3f, N: vec3f) -> f32 {
+  let st = u_frame.shadowParams.w;
+  if (!G4_SHADOW || st <= 0.001) { return 1.0; }
+  let sd0 = u_frame.shadowCascade.x;
+  let vd = dot(wp - u_frame.camPosTime.xyz, u_frame.camFwdFov.xyz);
+  let cw0 = select(1.0 - smoothstep(sd0 - max(u_frame.shadowCascade.w, 0.01), sd0, vd), 1.0, sd0 >= 1e8 || sd0 < 0.0);
+  var c0 = vec2f(1.0, 0.0);
+  if (cw0 > 0.001) { c0 = terrainPcfOne(wp, N, u_frame.shadowViewProj0, 0, u_frame.shadowParams.y, u_frame.shadowParams.z); }
+  if (sd0 >= 1e8 || sd0 < 0.0) { return mix(1.0, mix(1.0, c0.x, c0.y), st); }
+  let w0 = c0.y * cw0;
+  if (w0 >= 0.999) { return mix(1.0, c0.x, st); }
+  let sd1 = u_frame.shadowExtra.x;
+  if (sd1 <= 0.0 || sd1 >= 1e8) {
+    let c1 = terrainPcfOne(wp, N, u_frame.shadowViewProj1, 1, u_frame.shadowCascade.y, u_frame.shadowCascade.z);
+    return mix(1.0, mix(mix(1.0, c1.x, c1.y), c0.x, w0), st);
+  }
+  let cw1 = 1.0 - smoothstep(sd1 - max(u_frame.shadowExtra.y, 0.01), sd1, vd);
+  var c1 = vec2f(1.0, 0.0);
+  if (cw1 > 0.001) { c1 = terrainPcfOne(wp, N, u_frame.shadowViewProj1, 1, u_frame.shadowCascade.y, u_frame.shadowCascade.z); }
+  let w1 = c1.y * cw1;
+  if (w1 >= 0.999) { return mix(1.0, mix(c1.x, c0.x, w0), st); }
+  let sd2 = u_frame.shadowExtra.z;
+  var farV = 1.0;
+  if (sd2 <= 0.0 || sd2 >= 1e8) {
+    let c2 = terrainPcfOne(wp, N, u_frame.shadowViewProj2, 2, u_frame.shadowBiasExtra.x, u_frame.shadowBiasExtra.y);
+    farV = mix(1.0, c2.x, c2.y);
+  } else {
+    let cw2 = 1.0 - smoothstep(sd2 - max(u_frame.shadowExtra.w, 0.01), sd2, vd);
+    var c2 = vec2f(1.0, 0.0);
+    if (cw2 > 0.001) { c2 = terrainPcfOne(wp, N, u_frame.shadowViewProj2, 2, u_frame.shadowBiasExtra.x, u_frame.shadowBiasExtra.y); }
+    let w2 = c2.y * cw2;
+    farV = c2.x;
+    if (w2 < 0.999) {
+      let c3 = terrainPcfOne(wp, N, u_frame.shadowViewProj3, 3, u_frame.shadowBiasExtra.z, u_frame.shadowBiasExtra.w);
+      farV = mix(mix(1.0, c3.x, c3.y), c2.x, w2);
+    }
+  }
+  return mix(1.0, mix(mix(farV, c1.x, w1), c0.x, w0), st);
 }
 
 fn evalTerrainColor(i: TerrainVsOut) -> vec4f {
@@ -281,7 +311,9 @@ ${TERRAIN_SAMPLE_WGSL}
   let wp = vec4f(ev[0].xyz, 1.0);
   if (u_cascade.x == 0u) { return u_frame.shadowViewProj0 * wp; }
   if (u_cascade.x == 1u) { return u_frame.shadowViewProj1 * wp; }
-  return localShadowMats[min(u_cascade.x - 2u, 11u)] * wp;
+  if (u_cascade.x == 2u) { return u_frame.shadowViewProj2 * wp; }
+  if (u_cascade.x == 3u) { return u_frame.shadowViewProj3 * wp; }
+  return localShadowMats[min(u_cascade.x - 4u, 11u)] * wp;
 }
 `;
 

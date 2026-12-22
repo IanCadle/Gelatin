@@ -500,12 +500,19 @@ fn strandSunSh(wp:vec3f,N:vec3f)->f32{
   let st=u_frame.shadowParams.w;if(st<=0.001){return 1.0;}
   let p=vec4f(wp+N*u_frame.shadowParams.y,1.0);
   let c0=u_frame.shadowViewProj0*p;let s0=c0.xyz/max(c0.w,1e-6);let u0=vec2f(s0.x*0.5+0.5,0.5-s0.y*0.5);
-  if(u0.x>0.01&&u0.x<0.99&&u0.y>0.01&&u0.y<0.99&&s0.z>0.0&&s0.z<1.0){
-    return mix(1.0,textureSampleCompareLevel(shadowMap,shadowSampler,u0,0,clamp(s0.z-u_frame.shadowParams.z,0.0,1.0)),st);
+  let i0=u0.x>0.01&&u0.x<0.99&&u0.y>0.01&&u0.y<0.99&&s0.z>0.0&&s0.z<1.0;
+  if(i0||u_frame.shadowCascade.x>=1e8){
+    return select(1.0,mix(1.0,textureSampleCompareLevel(shadowMap,shadowSampler,clamp(u0,vec2f(0.001),vec2f(0.999)),0,clamp(s0.z-u_frame.shadowParams.z,0.0,1.0)),st),i0);
   }
   let c1=u_frame.shadowViewProj1*p;let s1=c1.xyz/max(c1.w,1e-6);let u1=vec2f(s1.x*0.5+0.5,0.5-s1.y*0.5);
   let i1=u1.x>0.005&&u1.x<0.995&&u1.y>0.005&&u1.y<0.995&&s1.z>0.0&&s1.z<1.0;
-  return select(1.0,mix(1.0,textureSampleCompareLevel(shadowMap,shadowSampler,clamp(u1,vec2f(0.001),vec2f(0.999)),1,clamp(s1.z-u_frame.shadowCascade.z,0.0,1.0)),st),i1);
+  if(i1||u_frame.shadowExtra.x<=0.0||u_frame.shadowExtra.x>=1e8){return select(1.0,mix(1.0,textureSampleCompareLevel(shadowMap,shadowSampler,clamp(u1,vec2f(0.001),vec2f(0.999)),1,clamp(s1.z-u_frame.shadowCascade.z,0.0,1.0)),st),i1);}
+  let c2=u_frame.shadowViewProj2*p;let s2=c2.xyz/max(c2.w,1e-6);let u2=vec2f(s2.x*0.5+0.5,0.5-s2.y*0.5);
+  let i2=u2.x>0.005&&u2.x<0.995&&u2.y>0.005&&u2.y<0.995&&s2.z>0.0&&s2.z<1.0;
+  if(i2||u_frame.shadowExtra.z<=0.0||u_frame.shadowExtra.z>=1e8){return select(1.0,mix(1.0,textureSampleCompareLevel(shadowMap,shadowSampler,clamp(u2,vec2f(0.001),vec2f(0.999)),2,clamp(s2.z-u_frame.shadowBiasExtra.y,0.0,1.0)),st),i2);}
+  let c3=u_frame.shadowViewProj3*p;let s3=c3.xyz/max(c3.w,1e-6);let u3=vec2f(s3.x*0.5+0.5,0.5-s3.y*0.5);
+  let i3=u3.x>0.005&&u3.x<0.995&&u3.y>0.005&&u3.y<0.995&&s3.z>0.0&&s3.z<1.0;
+  return select(1.0,mix(1.0,textureSampleCompareLevel(shadowMap,shadowSampler,clamp(u3,vec2f(0.001),vec2f(0.999)),3,clamp(s3.z-u_frame.shadowBiasExtra.w,0.0,1.0)),st),i3);
 }
 @vertex fn vs_strand(@builtin(vertex_index)vi:u32,@builtin(instance_index)ii:u32)->StrandVsOut{
   let seg=segments[ii];
