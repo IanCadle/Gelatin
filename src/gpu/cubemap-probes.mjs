@@ -334,6 +334,7 @@ function saveAsideState(r, excludeIds) {
     savedPose: r._lastPose,
     savedHasDepth: r._hasDepth,
     savedSunInvalid: r._sunShadowInvalid,
+    savedLocalInvalid: r._localShadowInvalid,
     savedStaticSun: r._staticSunCount,
     savedSunDirty: r._sunShadowDirty,
     savedTaaReset: r._taaReset,
@@ -369,6 +370,7 @@ function restoreAsideState(r, snap) {
   r._hasDepth = r._rttClobberedDepth ? false : snap.savedHasDepth;
   r._rttClobberedDepth = false;
   r._sunShadowInvalid = snap.savedSunInvalid;
+  r._localShadowInvalid = snap.savedLocalInvalid;
   r._staticSunCount = snap.savedStaticSun;
   r._sunShadowDirty = snap.savedSunDirty;
   r._taaReset = snap.savedTaaReset;

@@ -232,18 +232,21 @@ export function filterShadowItemsOp(r, items, planes, out, layerMask = 0xfffffff
   return { allVisible: out.length === items.length, culled: items.length - out.length, hasDynamic };
 }
 
+const CLIP_SH_RE = /^shS?[OCD](CW)?$/;
+
 /** Per-face/spot frustum culling, layerMask filtering & static local shadow map caching (`P1-2`, `20.02`, `20.04`, Wave 6 B2). */
 export function renderLocalShadowsOp(r, enc, ctx) {
   const count = r._localShadows | 0;
   const cache = r._localShadowCache;
   if (count <= 0 || !r._localShadowSlices) {
     for (let i = 0; i < cache.length; i++) if (cache[i]) cache[i].valid = false;
+    r._localShadowInvalid = true;
     return 0;
   }
   const w = r._world, lists = w.lists, pipes = r._pipes, mats = r._lightMatrices;
   const ox = r._rteActive ? r._rteOrigin[0] : 0, oy = r._rteActive ? r._rteOrigin[1] : 0, oz = r._rteActive ? r._rteOrigin[2] : 0;
   const shVer = w.shadowVersion;
-  let calls = 0;
+  let calls = 0, allLocalReady = true;
   for (let k = 0; k < count; k++) {
     let entry = cache[k];
     if (!entry) entry = cache[k] = { mat: new Float32Array(16), planes: new Float32Array(24), shadowVer: -1, layerMask: 1, valid: false };
@@ -269,23 +272,25 @@ export function renderLocalShadowsOp(r, enc, ctx) {
         }
       }
     }
-    if (entry.valid && !matChanged && !r._sunShadowInvalid && entry.shadowVer === shVer && !hasDynamic) {
+    if (entry.valid && !matChanged && !r._localShadowInvalid && entry.shadowVer === shVer && !hasDynamic) {
       r._shadowStats.localCacheHits++;
       continue;
     }
     calls += r._drawShadow(enc, 2 + k, r._localShadowSlices[k], ctx, entry.planes, r._shVisTmp, sliceMask);
     r._shadowStats.localDraws++;
     r._shadowStats.localCulled += culled;
-    const allReady = r._shVisTmp.every((it) => Boolean((r._preSkinActive && it.sk && r._preSkin?.outCur) || pipes.use(it.pipe)))
+    const allReady = r._shVisTmp.every((it) => Boolean((r._preSkinActive && it.sk && r._preSkin?.outCur) || pipes.use(r.hasClipPlanes && CLIP_SH_RE.test(it.pipe) ? `${it.pipe}Clip` : it.pipe)))
       && w.scatter.every((sc) => sc.hidden || !sc.shadow || Boolean(pipes.use(sc.shadow)));
     if (allReady && !r._aside) {
       entry.valid = true;
       entry.shadowVer = shVer;
     } else {
       entry.valid = false;
+      allLocalReady = false;
     }
   }
   for (let k = count; k < cache.length; k++) if (cache[k]) cache[k].valid = false;
+  if (allLocalReady && !r._aside) r._localShadowInvalid = false;
   return calls;
 }
 
@@ -713,7 +718,7 @@ export function runRtt(r, camera, time, opts = {}, homeOf) {
   }
 
   const main = r._camera, savedTime = r._time, savedPrevTime = r._prevTime, savedPose = r._lastPose;
-  const savedHasDepth = r._hasDepth, savedSunInvalid = r._sunShadowInvalid, savedStaticSun = r._staticSunCount, savedSunDirty = r._sunShadowDirty;
+  const savedHasDepth = r._hasDepth, savedSunInvalid = r._sunShadowInvalid, savedLocalInvalid = r._localShadowInvalid, savedStaticSun = r._staticSunCount, savedSunDirty = r._sunShadowDirty;
   const savedTaaReset = r._taaReset, savedTaaIndex = r._taaIndex;
   const savedSun0 = r._sunMatrices[0].slice(), savedSun1 = r._sunMatrices[1].slice();
   const steady = r._steadyViewProj.slice(), previous = r._prevViewProj?.slice() ?? null, prev64 = r._prevViewProj64?.slice() ?? null;
@@ -757,7 +762,7 @@ export function runRtt(r, camera, time, opts = {}, homeOf) {
     if (savedScatter) w.scatter = savedScatter;
     r._camera = main; r._time = savedTime; r._prevTime = savedPrevTime; r._lastPose = savedPose;
     r._steadyViewProj.set(steady); r._prevViewProj = previous; r._prevViewProj64 = prev64;
-    r._hasDepth = r._rttClobberedDepth ? false : savedHasDepth; r._rttClobberedDepth = false; r._sunShadowInvalid = savedSunInvalid; r._staticSunCount = savedStaticSun; r._sunShadowDirty = savedSunDirty;
+    r._hasDepth = r._rttClobberedDepth ? false : savedHasDepth; r._rttClobberedDepth = false; r._sunShadowInvalid = savedSunInvalid; r._localShadowInvalid = savedLocalInvalid; r._staticSunCount = savedStaticSun; r._sunShadowDirty = savedSunDirty;
     r._taaReset = savedTaaReset; r._taaIndex = savedTaaIndex;
     r._sunMatrices[0].set(savedSun0); r._sunMatrices[1].set(savedSun1);
   }
@@ -2664,6 +2669,7 @@ export function writeLightsOp(r, localShadowSize = 512) {
       r._localShadow.destroy();
       r._localShadow = r._texture(localShadowSize, localShadowSize, 'depth16unorm', GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING, 1, MAX_LOCAL_SHADOWS, 'local-shadow-map');
       r._localShadowSlices = r._slices(r._localShadow, MAX_LOCAL_SHADOWS);
+      r._localShadowInvalid = true;
       r._bind();
     }
     q.writeBuffer(r._lightMatrixBuffer, 0, r._lightMatrices);
@@ -3024,7 +3030,7 @@ export async function bootRendererOp(r, loadHdrFrame, textureSlots) {
   r._liveTex?.destroy?.(); r._liveTex = null;
   r._planarMirrors?.destroy?.(); r._planarMirrors = null;
   r._strands?.destroy?.(); r._strands = r._strandsLoading = null; r._freeTargets(); r._inFlight = 0; r._fullWarmed = false; r._scValid = r._lcValid = false; r._localShadowCache.length = 0;
-  r._sunShadowDirty = r._sunShadowInvalid = true; r._staticSunCount = 0; r._lastShadowVer = -1;
+  r._sunShadowDirty = r._sunShadowInvalid = r._localShadowInvalid = true; r._staticSunCount = 0; r._lastShadowVer = -1;
   await r._openDevice();
   r._stillWanted();
   const d = r.device, s = r._settings;
@@ -3445,7 +3451,7 @@ export function runSetSceneOp(r, input, { asScene, normalizeEnvironment, loadHdr
   r._pipes.traits = r._world.traits;
   r._pipes.simpleFlags = r._computeSimpleFlags(r._world);
   r._scValid = r._lcValid = false; r._localShadowCache.length = 0;
-  r._taaReset = true; r._hasDepth = false; r._fullWarmed = false; r._sunShadowDirty = r._sunShadowInvalid = true; r._staticSunCount = 0; r._lastShadowVer = -1;
+  r._taaReset = true; r._hasDepth = false; r._fullWarmed = false; r._sunShadowDirty = r._sunShadowInvalid = r._localShadowInvalid = true; r._staticSunCount = 0; r._lastShadowVer = -1;
   if (r._clipGrids) for (const g of r._clipGrids) g.invalidateAll();
   const sm = typeof scene.style === 'string' ? scene.style : scene.style?.mode;
   if (sm && sm !== 'pbr') r.setStyle(scene.style);
