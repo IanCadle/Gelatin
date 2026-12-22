@@ -366,12 +366,14 @@ export function renderHdrPath(r, c) {
   // Optional vertex-only opaque Z-prepass under heavy clustered lighting (> 8 lights) eliminates 2x-4x overdraw via HW Early-Z!
   let prepassRan = false;
   if (wantZPrepass && !r._stencilActive) {
+    // Opaque loads this same depth attachment. Its raster bounds must match
+    // even when replaying a bundle recorded at another render scale.
     let zCalls = 0;
     const camMask = (layerMask ?? 1) >>> 0;
     const hasGlobalClip = (r._clipPlanes?.length ?? 0) > 0;
     const ex = r._asideExclude;
     if (useGpuCull && r._culler) {
-      zCalls = r._culler.drawDepthPrepass(enc, rt.dv, r._world, bg.mainScene, { layerMask: camMask, hasGlobalClip, exclude: ex });
+      zCalls = r._culler.drawDepthPrepass(enc, rt.dv, r._world, bg.mainScene, { layerMask: camMask, hasGlobalClip, exclude: ex, applyViewport: applyDrsVp });
     } else {
       const pO = pipes.use('zPreO'), pOCW = pipes.use('zPreOCW'), pD = pipes.use('zPreD');
       const pOClip = pipes.use('zPreOClip'), pOCWClip = pipes.use('zPreOCWClip'), pDClip = pipes.use('zPreDClip');
@@ -421,11 +423,13 @@ export function renderHdrPath(r, c) {
           zCalls = cached.calls;
           if (zCalls > 0) {
             const zp = enc.beginRenderPass({ colorAttachments: [], depthStencilAttachment: { view: rt.dv, depthClearValue: 0, depthLoadOp: 'clear', depthStoreOp: 'store' } });
+            applyDrsVp(zp);
             zp.executeBundles([cached.bundle]);
             zp.end();
           }
         } else {
           const zp = enc.beginRenderPass({ colorAttachments: [], depthStencilAttachment: { view: rt.dv, depthClearValue: 0, depthLoadOp: 'clear', depthStoreOp: 'store' } });
+          applyDrsVp(zp);
           zCalls = emitZ(zp, false);
           zp.end();
         }
@@ -727,6 +731,8 @@ export function renderHdrPath(r, c) {
         colorAttachments: [{ view: maskView, clearValue: { r: 0, g: 0, b: 0, a: 0 }, loadOp: 'clear', storeOp: 'store' }],
         ...(depthView ? { depthStencilAttachment: { view: depthView, depthClearValue: 0, depthLoadOp: 'clear', depthStoreOp: 'store' } } : null),
       });
+      // The outline compute pass consumes a full-sized mask only after TAAU.
+      if (!taauActive) applyDrsVp(sp);
       sp.setBindGroup(0, bg.pk);
       const n = r._draw(sp, selItems, false, null, false, { pick: true, pickLayout: pipes.layouts.pk, depthFormat: 'depth32float', sampleCount: 1, layerMask });
       sp.end();

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- WebGPU opaque depth prepass and selection-mask passes now apply the dynamic render scale viewport, and TAAU/SGSR2 copy complete `depth32float` subresources (expiring invalid depth history cleanly).
 - WebGPU scatter layers now follow floating-origin changes alongside ordinary meshes. Culling, shadows, picking and partial updates use the same rebased positions.
 - Added one-time honest warnings (and updated `llms.txt` and JSDoc) for experimental or non-effective options: `shadows: 'vsm'` / `setVsm()`, `rvt` / `setRvt()`, `scene.addGiVolume()` / `setGI({ volumes })`, `localShadowAtlas`, `ssrVndf` (no-op), and `cameraExposure` requests clamped by the `0.05` composite exposure floor.
 - Fixed the `defineMaterial()` channel name in the `CHANGELOG.md` migration table (`specular` instead of `specularFactor`/`specularColor`).

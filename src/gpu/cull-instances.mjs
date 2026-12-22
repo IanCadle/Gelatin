@@ -881,6 +881,7 @@ export class InstanceCuller {
   /** Encode indirect opaque depth Z-prepass for culled batches (skipping hidden layers, depthWrite/depthTest:false, and clipping clipped objects). */
   drawDepthPrepass(zEnc, depthView, world, mainSceneGroup, opts = null) {
     const nb = this.batches.length;
+    const applyViewport = typeof opts === 'function' ? opts : (opts?.applyViewport ?? null);
     const camMask = (opts?.layerMask ?? 0xffffffff) >>> 0;
     const hasGlobalClip = Boolean(opts?.hasGlobalClip);
     const ex = opts?.exclude ?? null;
@@ -896,6 +897,7 @@ export class InstanceCuller {
     for (let bi = 0; bi < nb; bi++) if (pickPipe(this.batches[bi])) { hasOpaque = true; break; }
     if (!hasOpaque) return 0;
     const zp = zEnc.beginRenderPass({ label: 'cull-z-prepass', colorAttachments: [], depthStencilAttachment: { view: depthView, depthClearValue: 0, depthLoadOp: 'clear', depthStoreOp: 'store' } });
+    applyViewport?.(zp);
     zp.setBindGroup(0, mainSceneGroup);
     zp.setVertexBuffer(0, world.vertexBuffer);
     zp.setVertexBuffer(1, world.extraBuffer);

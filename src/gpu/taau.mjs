@@ -851,15 +851,20 @@ export class TaauUpscaler {
     }
 
     pass.end();
-    const srcDepth = inputs.depthTex;
-    if (srcDepth && this.prevDepthTex && srcDepth !== this.prevDepthTex && srcDepth.format === 'depth32float'
+    const srcDepth = inputs.depthTex, dstDepth = this.prevDepthTex;
+    // WebGPU requires complete depth subresources. DRS changes the viewport
+    // inside a full-size attachment, so rw/rh only describe the valid samples.
+    if (srcDepth && dstDepth && srcDepth !== dstDepth && srcDepth.format === 'depth32float'
+      && srcDepth.width === dstDepth.width && srcDepth.height === dstDepth.height
+      && (srcDepth.sampleCount ?? 1) === 1 && (srcDepth.depthOrArrayLayers ?? 1) === 1
       && (srcDepth.usage & GPUTextureUsage.COPY_SRC) && typeof encoder.copyTextureToTexture === 'function') {
-      const cw = Math.min(rw, srcDepth.width || rw, this.prevDepthTex.width || rw);
-      const ch = Math.min(rh, srcDepth.height || rh, this.prevDepthTex.height || rh);
-      encoder.copyTextureToTexture({ texture: srcDepth }, { texture: this.prevDepthTex }, [cw, ch, 1]);
+      encoder.copyTextureToTexture({ texture: srcDepth }, { texture: dstDepth }, [dstDepth.width, dstDepth.height, 1]);
       this.hasPrevDepth = true;
       this._prevDepthRw = rw;
       this._prevDepthRh = rh;
+    } else {
+      this.hasPrevDepth = false;
+      this._prevDepthRw = this._prevDepthRh = 0;
     }
     this.historyIndex = dstIdx;
     this.hasHistory = true;
