@@ -55,6 +55,27 @@ export const BLEND = /* @__PURE__ */ Object.freeze({
 export const hasCustomRenderState = (l) => Boolean(l && (l.depthTest === false || typeof l.depthWrite === 'boolean' || l.colorWrite === false || (l.blending && l.blending !== 'normal') || l.blend || l.polygonOffset || l.stencil));
 export const resolveBlendState = (l) => (!l ? null : l.blend && (l.blend.color || l.blend.alpha) ? { color: l.blend.color ?? BLEND.alpha.color, alpha: l.blend.alpha ?? BLEND.alpha.alpha } : (l.blending && l.blending !== 'normal' ? (BLEND[l.blending] ?? BLEND.alpha) : null));
 
+/** Bind `@group(2)` and `@group(3)` for `pipe` from its recorded layouts; returns `false` (skip draw) if a required `@group(3)` bind group is missing. */
+export function bindPipelineGroups23(pass, pipes, pipe, group2Bg, emptyBg, getGroup3ForLayout) {
+  if (!pipe) return false;
+  const groups = pipes?._pipeGroups?.get(pipe);
+  const g2 = groups?.[2] ?? null, g3 = groups?.[3] ?? null, emptyL = pipes?.layouts?.empty ?? null;
+  const ownsG2 = Boolean(g2 && g2 !== emptyL);
+  let g3Bg = null;
+  if (g3) {
+    g3Bg = typeof getGroup3ForLayout === 'function' ? getGroup3ForLayout(g3) : pipes?.getCachedGroup3?.(g3) ?? null;
+    if (!g3Bg) return false;
+  }
+  if (group2Bg) {
+    if (ownsG2 || !groups) pass.setBindGroup(2, group2Bg);
+  } else if (!ownsG2 && g2 && g2 === emptyL) {
+    if (!emptyBg) return false;
+    pass.setBindGroup(2, emptyBg);
+  }
+  if (g3Bg) pass.setBindGroup(3, g3Bg);
+  return true;
+}
+
 // Lazy chunk loaders (paths do not match /gpu/, so esbuild splits them out of the minimal 1-ball bundle).
 const POST_RE = /^(dRes|comp|ssContact|s(Gen|Blr)(R8)?|ssr(Blr)?|taa(Comp)?|bCs(Dn|Up))$/;
 const TRANS_RE = /^(w|gS?[BF](CW)?|wboitS?(CW|Res)?|shCatch(CW|DS)?)$/;
@@ -207,6 +228,7 @@ export class Pipelines {
     this.maxFieldPipelines = Math.max(8, maxFieldPipelines | 0);
     this.layouts = layouts ?? createLayouts(device);
     this.ddgiWgsl = ''; this._lmInject = null; this._lxInject = null; this._svInject = null; this._sunVisActive = false; this._extLayouts = new Map();
+    this._pipeGroups = new WeakMap(); this._group3Cache = new Map();
     const built = makeBuilders(device, this.layouts, msaa, swapFormat, () => this.ddgiWgsl, depthFormat);
     this.described = built.described; this._mod = built.mod; this._plGroups = built.plGroups;
     this._regPost = built.registerPost; this._regTrans = built.registerTrans; this._regExtra = built.registerExtra;
@@ -242,10 +264,21 @@ export class Pipelines {
       const g = this._plGroups.get(base);
       const g3 = mode === 3 ? this.layouts.lxDomVis : mode === 2 ? this.layouts.domVis : this.layouts.lightExt;
       if (!g || g[0] !== this.layouts.mainScene || !g3) return base;
-      ext = byM[mode] = this.device.createPipelineLayout({ bindGroupLayouts: [g[0], g[1], g[2] ?? this.layouts.empty, g3] });
+      const groups = [g[0], g[1], g[2] ?? this.layouts.empty, g3];
+      ext = byM[mode] = this.device.createPipelineLayout({ bindGroupLayouts: groups });
+      this._plGroups.set(ext, groups);
     }
     return ext;
   }
+  tagPipeline(pipe, layout) {
+    const g = pipe && layout ? (this._plGroups.get(layout) ?? layout.bindGroupLayouts) : null;
+    if (g) this._pipeGroups.set(pipe, g);
+    return pipe;
+  }
+  group3LayoutOf(pipe) { return this._pipeGroups.get(pipe)?.[3] ?? null; }
+  ownsGroup2(pipe) { const g2 = this._pipeGroups.get(pipe)?.[2]; return Boolean(g2 && g2 !== this.layouts.empty); }
+  rememberGroup3(layout, bg) { if (!layout) return bg ?? null; if (bg) this._group3Cache.set(layout, bg); else this._group3Cache.delete(layout); return bg ?? null; }
+  getCachedGroup3(layout) { return layout ? (this._group3Cache.get(layout) ?? null) : null; }
 
   _leanKind(k, traits) {
     if (traits < 0 || this._sunVisActive) return 0;
@@ -384,7 +417,7 @@ export class Pipelines {
           if (!ok) { this.building.delete(bk); return; }
           const { _c: compute, ...desc } = this._desc(this.described[k], this.traits, sv);
           const made = await (compute ? this.device.createComputePipelineAsync(desc) : this.device.createRenderPipelineAsync(desc));
-          if (!compute) await this._probeDepthBundle(desc, made);
+          if (!compute) { this.tagPipeline(made, desc.layout); await this._probeDepthBundle(desc, made); }
           if (this._sunVisActive === sv) this.ready.set(k, made);
           this.building.delete(bk); this.onReady();
         })().catch(async (e) => {
@@ -408,7 +441,7 @@ export class Pipelines {
       const desc = lean ?? this._desc(this.described[k], traits, sv);
       const canTrim = !lean && eff >= 0 && TRIM_FS_RE.test(desc.fragment?.entryPoint);
       const target = lean ?? (canTrim ? trimDesc(desc, eff) : desc);
-      const made = await this.device.createRenderPipelineAsync(target);
+      const made = this.tagPipeline(await this.device.createRenderPipelineAsync(target), target.layout);
       await this._probeDepthBundle(target, made);
       this.small.set(key, made);
       if (this._sunVisActive === sv) {
@@ -490,7 +523,7 @@ export class Pipelines {
       target = trimDesc(desc, eff);
     }
     this.building.set(id, this.device.createRenderPipelineAsync(target)
-      .then((m) => { this.small.set(id, m); if (this._sunVisActive === sv) this._lastTrimmed.set(name, m); this.onReady(); }, (e) => console.warn(`[Gelatin] The short version of the shader "${name}" does not compile, so the full one stays in use: ${e.message}`))
+      .then((m) => { this.tagPipeline(m, target.layout); this.small.set(id, m); if (this._sunVisActive === sv) this._lastTrimmed.set(name, m); this.onReady(); }, (e) => console.warn(`[Gelatin] The short version of the shader "${name}" does not compile, so the full one stays in use: ${e.message}`))
       .finally(() => this.building.delete(id)));
     return full;
   }
@@ -509,12 +542,13 @@ export class Pipelines {
       const lean = this._leanDesc(k, this.described[k], this.traits);
       const raw = lean ? null : this._desc(this.described[k], this.traits);
       if (lean || (!raw._c && this.traits >= 0 && TRIM_FS_RE.test(raw.fragment?.entryPoint))) {
-        p = this.device.createRenderPipeline(lean ?? trimDesc(raw, this._effTraits(k, this.traits)));
+        const target = lean ?? trimDesc(raw, this._effTraits(k, this.traits));
+        p = this.tagPipeline(this.device.createRenderPipeline(target), target.layout);
         this.small.set(key, p); this._lastTrimmed.set(k, p);
         return p;
       }
       const { _c: compute, ...desc } = raw;
-      p = compute ? this.device.createComputePipeline(desc) : this.device.createRenderPipeline(desc);
+      p = compute ? this.device.createComputePipeline(desc) : this.tagPipeline(this.device.createRenderPipeline(desc), desc.layout);
       this.ready.set(k, p);
     }
     return p ?? this._lastTrimmed.get(k) ?? null;
@@ -537,12 +571,12 @@ export class Pipelines {
     if (!p) {
       const ep = blend && b.fragment?.entryPoint === 'fs_pbr' ? 'fs_pbr_blend' : b.fragment?.entryPoint;
       const tb = eff >= 0 && b.fragment && TRIM_FS_RE.test(ep) ? trimDesc({ ...b, fragment: { ...b.fragment, entryPoint: ep } }, eff) : { ...b, ...(b.fragment ? { fragment: { ...b.fragment, entryPoint: ep } } : null) };
-      p = this.device.createRenderPipeline({
+      p = this.tagPipeline(this.device.createRenderPipeline({
         ...tb,
         ...(tb.fragment ? { fragment: { ...tb.fragment, targets: tb.fragment.targets.map((t) => ({ ...t, ...(opts?.colorFormat ? { format: opts.colorFormat } : null), ...(blend ? { blend } : null), writeMask: cw })) } } : null),
         ...(ds0 ? { depthStencil: { ...ds0, format: dsFmt, depthWriteEnabled: dw, depthCompare: dc, ...(bias || slope ? { depthBias: bias, depthBiasSlopeScale: slope } : null), ...(st ? { stencilFront: st.front, stencilBack: st.back, stencilReadMask: st.readMask, stencilWriteMask: st.writeMask } : null) } } : null),
         multisample: { count: sc },
-      });
+      }), tb.layout);
       this._stateVariants.set(vKey, p);
     }
     return p;
@@ -569,12 +603,12 @@ export class Pipelines {
       const consts = !lean && this.traits >= 0 && /^fs_(pbr|sky)/.test(base.fragment?.entryPoint)
         ? filterStageConstants(base.fragment.module, base.fragment.entryPoint, traitConstants(this.traits))
         : undefined;
-      p = this.device.createRenderPipeline({
+      p = this.tagPipeline(this.device.createRenderPipeline({
         ...base,
         ...(base.depthStencil ? { depthStencil: { ...base.depthStencil, format: 'depth32float' } } : {}),
         fragment: { ...base.fragment, targets: [{ format }], ...(consts ? { constants: consts } : {}) },
         multisample: { count: 1 },
-      });
+      }), base.layout);
       this.rtts.set(key, p);
     }
     return p;

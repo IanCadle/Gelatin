@@ -1474,7 +1474,7 @@ export function syncAutoPhase0Op(r, w, bootWaits = null) {
 
 export function drawPreSkinOp(r, pass, it, w, rttFormat, opts) {
   const pc = r._preSkin.drawItem(pass, it, w, r._pipes, r._bg.mi, rttFormat, {
-    ...opts, g3Bg: opts.g3Bg, useLx: opts.useLx, lightExtBg: r._bg.lightExt, emptyBg: r._bg.empty,
+    ...opts, emptyBg: r._bg.empty,
     onStencilWrite: (m) => { r._opaqueStencilMask |= m; },
   });
   if (pc < 0) warnOnce(`PreSkinSystem fell back to vertex skinning for "${it.r?.id ?? it.pipe}".`);
@@ -2507,6 +2507,7 @@ export function prepLightExtOp(r) {
   if (!want) return null;
   if (r._lightCookies) {
     r._bg.lightExt = r._lightCookies.sync(r._settings.lights, r._settings.environment, r._rteActive ? r._rteOrigin : null, r._world);
+    r._pipes?.rememberGroup3?.(r._pipes.layouts.lightExt, r._bg.lightExt);
     return null;
   }
   return r._loadOp('_lightCookies', '_lightCookiesLoading', 'loadLightCookiesOp');
@@ -2523,7 +2524,7 @@ export function loadLightCookiesOp(r) {
       onReady: () => { r._lightsDirty = true; r.opts.onNeedsFrame?.(); },
     }));
     const bg = r._lightCookies.sync(r._settings.lights, r._settings.environment, r._rteActive ? r._rteOrigin : null, r._world);
-    if (bg) r._bg.lightExt = bg;
+    if (bg) { r._bg.lightExt = bg; r._pipes.rememberGroup3(r._pipes.layouts.lightExt, bg); }
     if (r._world && r._pipes) {
       r._world.traits = r._computeSceneTraits(r._world);
       r._pipes.traits = r._world.traits;
@@ -2681,8 +2682,14 @@ export function writeLightsOp(r, localShadowSize = 512) {
   }
   r._hasLightExt = hasLightExt(lights, environment);
   if (r._hasLightExt) {
-    if (r._lightCookies) r._bg.lightExt = r._lightCookies.sync(lights, environment, r._rteActive ? r._rteOrigin : null, r._world);
-    else r._loadOp('_lightCookies', '_lightCookiesLoading', 'loadLightCookiesOp');
+    if (r._lightCookies) {
+      const prev = r._bg.lightExt;
+      r._bg.lightExt = r._lightCookies.sync(lights, environment, r._rteActive ? r._rteOrigin : null, r._world);
+      if (r._bg.lightExt !== prev) {
+        r._pipes?.rememberGroup3?.(r._pipes.layouts.lightExt, r._bg.lightExt);
+        r._invalidateBundles();
+      }
+    } else r._loadOp('_lightCookies', '_lightCookiesLoading', 'loadLightCookiesOp');
   }
 }
 
@@ -2757,38 +2764,60 @@ function ensureDomLayoutsOp(r) {
 export function getGroup3BgOp(r, lightExtBit) {
   const bg = r._bg, pipes = r._pipes;
   if (!bg || !pipes || !r.device) return null;
-  const useLx = Boolean(bg.lightExt && r._lightCookies && (pipes.traits & lightExtBit));
+  const useLx = Boolean(bg.lightExt && r._lightCookies && !r._lightCookies.disposed && (pipes.traits & lightExtBit));
   const useSv = Boolean(pipes._sunVisActive && r._strands && !r._strands.disposed);
   if (!useLx && !useSv) return null;
-  if (useLx && !useSv) return bg.lightExt;
-  const domEntries = r._strands.getDomEntries();
-  if (!domEntries) return useLx ? bg.lightExt : null;
+  if (useLx && !useSv) return getGroup3ForLayoutOp(r, pipes.layouts.lightExt);
   const l = ensureDomLayoutsOp(r);
-  if (!useLx) {
+  if (!useLx) return getGroup3ForLayoutOp(r, l.domVis);
+  return getGroup3ForLayoutOp(r, l.lxDomVis) ?? getGroup3ForLayoutOp(r, l.lightExt);
+}
+
+/** Resolve a live `@group(3)` bind group matching exact `layout`, keeping the last valid group per layout until its pipelines or resources are gone. */
+export function getGroup3ForLayoutOp(r, layout) {
+  const bg = r._bg, pipes = r._pipes;
+  if (!layout || !bg || !pipes || !r.device) return null;
+  const l = pipes.layouts;
+  if (layout === l.lightExt) {
+    if (!r._lightCookies || r._lightCookies.disposed) return pipes.rememberGroup3(layout, null);
+    const cur = r._lightCookies.getBindGroup?.() ?? bg.lightExt ?? null;
+    if (cur) { bg.lightExt = cur; return pipes.rememberGroup3(layout, cur); }
+    return pipes.getCachedGroup3(layout);
+  }
+  if (layout === l.domVis) {
+    if (!r._strands || r._strands.disposed) { bg.domVis = null; return pipes.rememberGroup3(layout, null); }
+    const domEntries = r._strands.getDomEntries();
+    if (!domEntries) return pipes.getCachedGroup3(layout);
     if (!bg.domVis || bg._domRef !== r._strands) {
-      bg.domVis = r.device.createBindGroup({ label: 'dom-vis-group3', layout: l.domVis, entries: domEntries });
+      bg.domVis = r.device.createBindGroup({ label: 'dom-vis-group3', layout, entries: domEntries });
       bg._domRef = r._strands;
     }
-    return bg.domVis;
+    return pipes.rememberGroup3(layout, bg.domVis);
   }
-  const lc = r._lightCookies;
-  if (!lc._lightExtBuf || !lc._pickMaskBuf || !lc._atlasView || !lc._sampler) return bg.lightExt;
-  if (!bg.lxDomVis || bg._lxDomRef !== bg.lightExt || bg._domRef !== r._strands) {
-    bg.lxDomVis = r.device.createBindGroup({
-      label: 'lx-dom-vis-group3',
-      layout: l.lxDomVis,
-      entries: [
-        { binding: 0, resource: { buffer: lc._lightExtBuf } },
-        { binding: 1, resource: { buffer: lc._pickMaskBuf } },
-        { binding: 2, resource: lc._atlasView },
-        { binding: 3, resource: lc._sampler },
-        ...domEntries,
-      ],
-    });
-    bg._lxDomRef = bg.lightExt;
-    bg._domRef = r._strands;
+  if (layout === l.lxDomVis) {
+    if (!r._lightCookies || r._lightCookies.disposed || !r._strands || r._strands.disposed) { bg.lxDomVis = null; return pipes.rememberGroup3(layout, null); }
+    const lc = r._lightCookies, lcBg = lc.getBindGroup?.() ?? bg.lightExt ?? null;
+    const domEntries = r._strands.getDomEntries();
+    if (!lcBg || !domEntries || !lc._lightExtBuf || !lc._pickMaskBuf || !lc._atlasView || !lc._sampler) return pipes.getCachedGroup3(layout);
+    bg.lightExt = lcBg;
+    if (!bg.lxDomVis || bg._lxDomRef !== lcBg || bg._domRef !== r._strands) {
+      bg.lxDomVis = r.device.createBindGroup({
+        label: 'lx-dom-vis-group3',
+        layout,
+        entries: [
+          { binding: 0, resource: { buffer: lc._lightExtBuf } },
+          { binding: 1, resource: { buffer: lc._pickMaskBuf } },
+          { binding: 2, resource: lc._atlasView },
+          { binding: 3, resource: lc._sampler },
+          ...domEntries,
+        ],
+      });
+      bg._lxDomRef = lcBg;
+      bg._domRef = r._strands;
+    }
+    return pipes.rememberGroup3(layout, bg.lxDomVis);
   }
-  return bg.lxDomVis;
+  return pipes.getCachedGroup3(layout);
 }
 
 export function syncFieldExtGroupsOp(r) {
@@ -2821,7 +2850,11 @@ async function syncSunVisStateOp(r) {
   if (!r._pipes || Boolean(r._pipes._sunVisActive) === wantDom) return;
   if (wantDom) ensureDomLayoutsOp(r);
   r._pipes.setSunVisActive(wantDom);
-  if (r._bg) r._bg.domVis = r._bg.lxDomVis = null;
+  if (r._bg && (!r._strands || r._strands.disposed)) {
+    r._bg.domVis = r._bg.lxDomVis = null;
+    r._pipes.rememberGroup3(r._pipes.layouts.domVis, null);
+    r._pipes.rememberGroup3(r._pipes.layouts.lxDomVis, null);
+  }
   syncFieldExtGroupsOp(r);
   r._invalidateBundles();
   if (r._world?.lists) {
@@ -2989,6 +3022,7 @@ export function bindSceneOp(r, hdrFrameMod) {
     hdrFrameMod.bindHdrGroups(r, { g, part, frame, materials, ext, main, xA, xO, lights, matrices, envSrc, sun, local, bg });
   }
   r._bg = bg;
+  if (bg.lightExt) r._pipes.rememberGroup3(r._pipes.layouts.lightExt, bg.lightExt);
   r._invalidateBundles();
 }
 
@@ -3008,11 +3042,14 @@ export function tryExecuteBundleOp(r, pass, slotKey, items, colorFormats, sample
     if (items.some((it) => !r._pipes.use(direct && directPipeRe.test(it.pipe) ? `${it.pipe}Direct` : it.pipe))) return -1;
     const enc = r.device.createRenderBundleEncoder({ label: isShadow ? `bundle-sh-${slotKey}` : `bundle-${slotKey}`, colorFormats, depthStencilFormat: isShadow ? 'depth16unorm' : r._depthFormat, sampleCount });
     enc.setBindGroup(0, mainGroup);
-    const calls = r._draw(enc, items, direct, null, false, { isShadow, depthFormat: isShadow ? 'depth16unorm' : r._depthFormat, sampleCount, layerMask, isBundle: true });
+    const bOpts = { isShadow, depthFormat: isShadow ? 'depth16unorm' : r._depthFormat, sampleCount, layerMask, isBundle: true, skippedG3: false };
+    const calls = r._draw(enc, items, direct, null, false, bOpts);
     cached = { bundle: enc.finish(), calls };
-    if (useMap) (r._bundles.byLayer ??= new Map()).set(mapKey, cached);
-    else if (isShadow) r._bundles.shadow[slotKey] = cached;
-    else r._bundles[slotKey] = cached;
+    if (!bOpts.skippedG3) {
+      if (useMap) (r._bundles.byLayer ??= new Map()).set(mapKey, cached);
+      else if (isShadow) r._bundles.shadow[slotKey] = cached;
+      else r._bundles[slotKey] = cached;
+    }
   }
   pass.executeBundles([cached.bundle]);
   pass.setBindGroup(0, mainGroup);
@@ -3438,7 +3475,10 @@ export function runSetSceneOp(r, input, { asScene, normalizeEnvironment, loadHdr
     r._applyEnvironment(env); r.setLights(scene.lights);
     return Promise.resolve(r._recovery);
   }
-  r._world?.dispose(); r._strands?.destroy?.(); r._strands = r._strandsLoading = null; r._pipes?.setSunVisActive?.(false); r._textures.restart(); r._invalidateBundles();
+  r._world?.dispose(); r._strands?.destroy?.(); r._strands = r._strandsLoading = null; r._pipes?.setSunVisActive?.(false);
+  if (r._bg) r._bg.domVis = r._bg.lxDomVis = null;
+  if (r._pipes) { r._pipes.rememberGroup3(r._pipes.layouts.domVis, null); r._pipes.rememberGroup3(r._pipes.layouts.lxDomVis, null); }
+  r._textures.restart(); r._invalidateBundles();
   r._resetOrigin(r.opts.floatingOrigin?.update ? r.opts.floatingOrigin : { sectorSize: r._floatingOrigin.sectorSize });
   r._prevViewProj64 = null;
   try { r._world = r._makeWorld(scene); } catch (e) { r._world = r._makeWorld({ objects: [] }); r._sync(); throw e; }

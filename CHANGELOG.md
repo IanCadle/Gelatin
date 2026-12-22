@@ -2,12 +2,10 @@
 
 ## Unreleased
 
-<<<<<<< HEAD
-- Added one-time honest warnings (and updated `llms.txt` and JSDoc) for experimental or non-effective options: `shadows: 'vsm'` / `setVsm()`, `rvt` / `setRvt()`, `scene.addGiVolume()` / `setGI({ volumes })`, `localShadowAtlas`, `ssrVndf` (no-op), and `cameraExposure` requests clamped by the `0.05` composite exposure floor.
-- Fixed the `defineMaterial()` channel name in the `CHANGELOG.md` migration table (`specular` instead of `specularFactor`/`specularColor`).
 =======
-- Fixed local lamp shadow map caching in night/indoor scenes (when sun shadows are disabled or `shadowStrength: 0`) by tracking `_localShadowInvalid` separately from `_sunShadowInvalid`, avoiding redundant per-frame local shadow redraws when lamps and shadow casters are still.
->>>>>>> b608369 (fix(gpu): track _localShadowInvalid separately from sun shadow invalidation (F12))
+- **WebGPU `@group(2)` / `@group(3)` Pipeline Layout Binding (`bindPipelineGroups23`):** Recorded exact bind-group layouts on every compiled pipeline, cached the last live `@group(3)` bind group per layout (`lightExt`, `domVis`, `lxDomVis`), unified `@group(2)`/`@group(3)` binding across mesh, scatter, SSSS, and PreSkin draw paths, preserved `@group(2)` for pipelines that own it (fixing water + patterned-lamp draws), and skipped draws cleanly when a required `@group(3)` bind group is unavailable during slow shader transitions.
+>>>>>>> f72e1ec (fix(gpu): bind exact pipeline @group(2)/@group(3) layouts via shared helper)
+>>>>>>> 17be3d4 (fix(gpu): bind exact pipeline @group(2)/@group(3) layouts via shared helper)
 
 ## v1.7.4 — Full Safari 26 / iOS 26 WebGPU Compatibility & Engine Hardening
 

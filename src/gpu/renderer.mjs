@@ -6,7 +6,7 @@ import { GpuScene } from './gpu-scene.mjs';
 import { asScene, SceneEdits } from './live-scene.mjs';
 import { homeOf } from './scene-records.mjs';
 import { MAX_LOCAL_SHADOWS, MAX_UNIFORM_LIGHTS } from './light-pack.mjs';
-import { BLEND, hasCustomRenderState, Pipelines, shaderProblem } from './pipelines.mjs';
+import { bindPipelineGroups23, BLEND, hasCustomRenderState, Pipelines, shaderProblem } from './pipelines.mjs';
 import { traitBits, traitConstants } from './pbr-include.mjs';
 import { AOV_MODES, CLUSTER_COUNT, CLUSTER_MAX_LIGHTS, CULL_UNIFORM_BYTES, FRAME_UNIFORM_BYTES } from './shaders-core.mjs';
 
@@ -585,6 +585,16 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     return true;
   }
   _getGroup3Bg() { return opsMod ? opsMod.getGroup3BgOp(this, LIGHT_EXT_BIT) : (this._bg.lightExt && (this._pipes?.traits & LIGHT_EXT_BIT) ? this._bg.lightExt : null); }
+  _getGroup3ForLayout(layout) {
+    if (!layout || !this._pipes) return null;
+    if (opsMod) return opsMod.getGroup3ForLayoutOp(this, layout);
+    if (layout === this._pipes.layouts.lightExt) {
+      if (this._lightCookies?.disposed) return this._pipes.rememberGroup3(layout, null);
+      const cur = this._lightCookies?.getBindGroup?.() ?? this._bg?.lightExt ?? null;
+      return cur ? this._pipes.rememberGroup3(layout, cur) : this._pipes.getCachedGroup3(layout);
+    }
+    return this._pipes.getCachedGroup3(layout);
+  }
 
   registerShadowBounds(id, getBounds) { this._shadowBounds.set(id, getBounds); this.invalidateSunShadow(); }
   unregisterShadowBounds(id) { this._shadowBounds.delete(id); this.invalidateSunShadow(); }
@@ -676,10 +686,10 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     const dOpt = isPick ? { depthFormat: dsFmt, pick: true, pickLayout: passOpts.pickLayout } : { depthFormat: dsFmt };
     const camMask = (passOpts?.layerMask ?? this._activeLayerMask ?? 1) >>> 0;
     const filterL = Boolean(w.hasCustomLayers || camMask !== 1);
-    const g3Bg = !isShadow && !isPick ? this._getGroup3Bg() : null;
-    let pipe = null, skinned = null, calls = 0, vbBound = false, curIdxFmt = null, lxBound = false, ribSlot = 0, ptSlot = 0, spSlot = 0;
+    const getG3 = !isShadow && !isPick ? (l) => this._getGroup3ForLayout(l) : null;
+    let pipe = null, skinned = null, calls = 0, vbBound = false, curIdxFmt = null, ribSlot = 0, ptSlot = 0, spSlot = 0;
     const ex = this._asideExclude, inB = Boolean(passOpts?.isBundle);
-    const rst = () => { pipe = skinned = curIdxFmt = null; vbBound = lxBound = false; };
+    const rst = () => { pipe = skinned = curIdxFmt = null; vbBound = false; };
     for (const it of items) {
       if (!it.n || (filterL && (((it.layerMask ?? 1) & camMask) === 0))) continue;
       if (!inB && it.n === 1 && it.r?.visible === false) continue;
@@ -700,7 +710,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
         if (isPick && (sub || isLine)) continue;
       }
       if (preSkin && it.sk) {
-        const pc = opsMod ? opsMod.drawPreSkinOp(this, pass, it, w, rttFormat, { look, isShadow, isPick, clipSh, dsFmt, fmt, ms, g3Bg, useLx: Boolean(g3Bg), isTransparent: passOpts?.isTransparent }) : -1;
+        const pc = opsMod ? opsMod.drawPreSkinOp(this, pass, it, w, rttFormat, { look, isShadow, isPick, clipSh, dsFmt, fmt, ms, getGroup3ForLayout: getG3, isTransparent: passOpts?.isTransparent }) : -1;
         if (pc >= 0) { calls += pc; rst(); continue; }
       }
       if (!vbBound) { pass.setVertexBuffer(0, w.vertexBuffer); vbBound = true; }
@@ -712,9 +722,6 @@ export class WebGpuCinemaRenderer extends SceneEdits {
         else { pass.setVertexBuffer(1, w.extraBuffer); pass.setBindGroup(1, this._bg.mi); }
       }
       if (skinned) pass.setBindGroup(1, it.crowdSkin ? w.crowdSkinGroup : it.r.skinGroup);
-      if (it.uniforms) pass.setBindGroup(2, it.uniforms);
-      else if (g3Bg && this._bg.empty) pass.setBindGroup(2, this._bg.empty);
-      if (g3Bg && !lxBound) { pass.setBindGroup(3, g3Bg); lxBound = true; }
       const rawPipe = clipSh && CLIP_SH_RE.test(it.pipe) ? `${it.pipe}Clip` : it.pipe;
       const pipeNames = it.back ? [it.back, rawPipe] : [rttFormat ? rawPipe : (direct && DIRECT_PIPE_RE.test(rawPipe) ? `${rawPipe}Direct` : rawPipe)];
       const customState = !isShadow && !isPick && !rttFormat && !rawPipe?.startsWith('pk') && hasCustomRenderState(look);
@@ -723,6 +730,10 @@ export class WebGpuCinemaRenderer extends SceneEdits {
           ? this._pipes.rtt(p, rttFormat)
           : (customState ? this._pipes.stateVariant(p, look, { sampleCount: ms, depthFormat: dsFmt, colorFormat: fmt }) : (this._pipes.use(p) ?? (syncFallback && PBR_BASE_RE.test(p) ? this._pipes.get(p) : null)));
         if (!made) continue;
+        if (!bindPipelineGroups23(pass, this._pipes, made, it.uniforms, this._bg.empty, getG3)) {
+          if (passOpts && 'skippedG3' in passOpts) passOpts.skippedG3 = true;
+          continue;
+        }
         if (made !== pipe) { pipe = made; pass.setPipeline(made); }
         if (customState && look.stencil && dsFmt === 'depth24plus-stencil8') {
           pass.setStencilReference?.((look.stencil.reference ?? 0) & 0xff);
@@ -741,15 +752,16 @@ export class WebGpuCinemaRenderer extends SceneEdits {
 
   _drawScatter(pass, pipeOf, draw) {
     const w = this._world;
-    let calls = 0, curIdxFmt = null;
+    let calls = 0, curIdxFmt = null, vbBound = false;
     for (const s of w.scatter) {
       if (s.hidden) continue;
       const name = pipeOf(s), p = name && this._pipes.use(name);
       if (!p) continue;
-      if (!calls) { pass.setVertexBuffer(0, w.vertexBuffer); pass.setVertexBuffer(1, w.extraBuffer); }
+      if (!vbBound) { pass.setVertexBuffer(0, w.vertexBuffer); pass.setVertexBuffer(1, w.extraBuffer); vbBound = true; }
       const idxFmt = s.mesh.indexFormat ?? 'uint32';
       if (idxFmt !== curIdxFmt) { curIdxFmt = idxFmt; pass.setIndexBuffer(idxFmt === 'uint16' ? w.indexBuffer16 : w.indexBuffer, idxFmt); }
-      pass.setPipeline(p); draw(s); calls++;
+      pass.setPipeline(p);
+      if (draw(s, p) !== false) calls++;
     }
     return calls;
   }
@@ -818,7 +830,14 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     if (wantGpuCull) this._ensureCuller();
 
     const eye = this._writeFrame(camera, time, viewport);
-    if (this._hasLightExt && this._lightCookies) this._bg.lightExt = this._lightCookies.sync(s.lights, e, this._rteActive ? this._rteOrigin : null, w);
+    if (this._hasLightExt && this._lightCookies) {
+      const prevLx = this._bg.lightExt;
+      this._bg.lightExt = this._lightCookies.sync(s.lights, e, this._rteActive ? this._rteOrigin : null, w);
+      if (this._bg.lightExt !== prevLx) {
+        this._pipes?.rememberGroup3?.(this._pipes.layouts.lightExt, this._bg.lightExt);
+        this._invalidateBundles();
+      }
+    }
     if (viewport && !this._aside) this._hasDepth = false;
     const rt = this._rt, bg = this._bg, d = this.device, pipes = this._pipes;
     const enc = d.createCommandEncoder({ label: 'frame-encoder' });
@@ -959,12 +978,10 @@ export class WebGpuCinemaRenderer extends SceneEdits {
             if (lists.lines?.length) { solid.setBindGroup(0, bg.mainScene); calls += this._draw(solid, lists.lines, true, null, false, { layerMask: activeMask }); }
             if (lists.points?.length) { solid.setBindGroup(0, bg.mainScene); calls += this._draw(solid, lists.points, true, null, false, { layerMask: activeMask }); }
             if (w.scatter.length) {
-              const g3Bg = this._getGroup3Bg();
-              calls += this._drawScatter(solid, (sc) => ((sc.layerMask != null && ((sc.layerMask & activeMask) === 0)) ? null : (DIRECT_SCATTER_RE.test(sc.pipe) ? `${sc.pipe}Direct` : sc.pipe)), (sc) => {
+              const getG3 = (l) => this._getGroup3ForLayout(l);
+              calls += this._drawScatter(solid, (sc) => ((sc.layerMask != null && ((sc.layerMask & activeMask) === 0)) ? null : (DIRECT_SCATTER_RE.test(sc.pipe) ? `${sc.pipe}Direct` : sc.pipe)), (sc, p) => {
+                if (!bindPipelineGroups23(solid, pipes, p, sc.uniformGroup, bg.empty, getG3)) return false;
                 solid.setBindGroup(1, sc.drawGroup);
-                if (sc.uniformGroup) solid.setBindGroup(2, sc.uniformGroup);
-                else if (g3Bg && bg.empty) solid.setBindGroup(2, bg.empty);
-                if (g3Bg) solid.setBindGroup(3, g3Bg);
                 solid.drawIndexedIndirect(sc.draw, 0);
               });
             }
