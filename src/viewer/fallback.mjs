@@ -167,10 +167,15 @@ export function readObjectGroups(scene, entry, index) {
 /** The same for a scatter layer: one description for each material its records name, with their instances. */
 export function readScatter(scene, entry, index) {
   const groups = new Map();
+  let slot = -1;
   for (const r of unpackCompactScatter(entry.records)) {
+    slot++;
+    // Fixed-capacity scatter buffers use zero scale for unoccupied slots.
+    // Their quaternion can be empty too, so skip them before normalisation.
+    if (r.scale === 0) continue;
     if (!groups.has(r.materialId)) groups.set(r.materialId, []);
     const { matrix } = normalizeTransform({ pos: r.pos, scale: r.scale, quat: r.quat }, null, `scatter "${entry.id ?? index}"`);
-    groups.get(r.materialId).push({ matrix, seed: r.seed / 65535, bend: r.bend });
+    groups.get(r.materialId).push({ matrix, seed: r.seed / 65535, bend: r.bend, tint: r.tint, slot });
   }
   return [...groups].map(([named, instances]) => ({ ...describe(scene, entry, -1 - index, named), instances, maxDistance: entry.maxDistance ?? 0, minDistance: entry.minDistance ?? 0, rangeFromOrigin: entry.rangeFromOrigin ?? false }));
 }

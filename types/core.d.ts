@@ -841,9 +841,9 @@ export interface SceneScatterOptions {
   minDistance?: number;
   /** Use the exact instance position at the exclusive far radius, without mesh padding. */
   rangeFromOrigin?: boolean;
-  /** WebGPU two-sided diffuse vegetation lighting for opaque/masked base colour with UV0, sun and sky only. */
+  /** Two-sided diffuse vegetation lighting for opaque/masked base colour with UV0, sun and sky only (WebGPU and WebGL 2). */
   leafLighting?: boolean;
-  /** WebGPU shadow visibility mask. Defaults to the camera layerMask. */
+  /** Shadow visibility mask (WebGPU and WebGL 2). Defaults to the camera layerMask. */
   shadowLayerMask?: number;
   castShadow?: boolean;
   visible?: boolean;
@@ -874,9 +874,9 @@ export interface SceneScatterEntry {
   minDistance?: number;
   /** Use the exact instance position at the exclusive far radius, without mesh padding. */
   rangeFromOrigin?: boolean;
-  /** WebGPU two-sided diffuse vegetation lighting for opaque/masked base colour with UV0, sun and sky only. */
+  /** Two-sided diffuse vegetation lighting for opaque/masked base colour with UV0, sun and sky only (WebGPU and WebGL 2). */
   leafLighting?: boolean;
-  /** WebGPU shadow visibility mask. Defaults to the camera layerMask. */
+  /** Shadow visibility mask (WebGPU and WebGL 2). Defaults to the camera layerMask. */
   shadowLayerMask?: number;
   castShadow: boolean;
   visible: boolean;
