@@ -128,7 +128,10 @@ export function finishDirectPathOp(r, { enc, ctx, swapView, activeVis, visCtx, w
     const p2 = enc.beginRenderPass({
       label: 'direct-opaque-pass2',
       colorAttachments: [{ view: swapView, loadOp: 'load', storeOp: 'store' }],
-      depthStencilAttachment: { view: rt.dv, depthLoadOp: 'load', depthStoreOp: keepDepth ? 'store' : 'discard' },
+      depthStencilAttachment: {
+        view: rt.dv, depthLoadOp: 'load', depthStoreOp: keepDepth ? 'store' : 'discard',
+        ...(r._stencilActive ? { stencilLoadOp: 'load', stencilStoreOp: 'discard' } : null),
+      },
     });
     p2.setBindGroup(0, bg.mainScene);
     calls += drawCulledMain(p2, true, true, true);
@@ -2019,7 +2022,7 @@ export function loadCullerOp(r) {
     r._culler = r._registerCache(new InstanceCuller(d, r._pipes.layouts.mainScene, r._pipes.layouts.sc, r._settings.msaa, r.swapFormat, () => {
       r._invalidateBundles();
       r.opts.onNeedsFrame?.();
-    }, Boolean(r.opts.forceBaseline)));
+    }, Boolean(r.opts.forceBaseline), r._pipes));
     if (r._world) r._world.cullDirty = true;
     r.opts.onNeedsFrame?.();
   }).catch((e) => { r._cullerLoading = null; r._reportWarning('instance-culler-load-failed', e?.message ?? String(e), e); });

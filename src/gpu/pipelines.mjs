@@ -228,7 +228,7 @@ export class Pipelines {
     this.device = device; this.onReady = onReady; this.msaa = msaa; this.swapFormat = swapFormat; this.depthFormat = depthFormat;
     this.maxFieldPipelines = Math.max(8, maxFieldPipelines | 0);
     this.layouts = layouts ?? createLayouts(device);
-    this.ddgiWgsl = ''; this._lmInject = null; this._lxInject = null; this._svInject = null; this._sunVisActive = false; this._extLayouts = new Map();
+    this.ddgiWgsl = ''; this._lmInject = null; this._lxInject = null; this._svInject = null; this._sunVisActive = false; this._extLayouts = new Map(); this._cacheGen = 0;
     this._pipeGroups = new WeakMap(); this._group3Cache = new Map();
     const built = makeBuilders(device, this.layouts, msaa, swapFormat, () => this.ddgiWgsl, depthFormat);
     this.described = built.described; this._mod = built.mod; this._plGroups = built.plGroups;
@@ -243,7 +243,7 @@ export class Pipelines {
   }
 
   _clearCaches() {
-    this.small.clear(); this._lastTrimmed.clear(); this._stateVariants.clear(); this._failedMaterialKeys?.clear();
+    this.small.clear(); this._lastTrimmed.clear(); this._stateVariants.clear(); this._failedMaterialKeys?.clear(); this._cacheGen++;
     const q = this._deferredMaterials;
     if (q) { q.jobs.clear(); q.generation++; }
   }
@@ -254,7 +254,7 @@ export class Pipelines {
   setSunVisActive(on) { const v = Boolean(on); if (this._sunVisActive !== v) { this._sunVisActive = v; this._dropSunVisCaches(false); } }
   _dropSunVisCaches(clearSmall = true) {
     if (clearSmall) { this._clearCaches(); this.rtts.clear(); }
-    else this._lastTrimmed.clear();
+    else { this._lastTrimmed.clear(); this._cacheGen++; }
     for (const k of [...this.ready.keys()]) {
       const c = this.described[k]?.code;
       if (c && (c.includes('fn shadePbrSurfaceEx(') || c.includes('fn fs_shadow_catcher('))) this.ready.delete(k);
