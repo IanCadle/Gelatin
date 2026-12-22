@@ -206,18 +206,22 @@ describe('Wave 6 B8 — Live Rust Naga 31.0.1 WGSL Validation', () => {
 // 1. B8.1 — CDLOD / Clipmap Streaming Terrain Tests
 // ============================================================================
 describe('Wave 6 B8.1 — GPU CDLOD / Clipmap Streaming Terrain', () => {
-  it('guarantees zero T-junctions across LOD boundaries & zero flipped triangles at all morph values [0..1]', () => {
+  it('preserves surface area & zero flipped triangles at all morph values [0..1] and adds outward patch skirts', () => {
     const tileRes = 17; // 16x16 quads (fast exact exhaustive verification)
     const grid = buildCdlodGridBuffers(tileRes);
-    assert.equal(grid.vertexCount, tileRes * tileRes);
-    assert.equal(grid.indexCount, (tileRes - 1) * (tileRes - 1) * 6);
+    assert.equal(grid.surfaceVertexCount, tileRes * tileRes);
+    assert.equal(grid.skirtVertexCount, 4 * tileRes);
+    assert.equal(grid.vertexCount, tileRes * tileRes + 4 * tileRes);
+    assert.equal(grid.surfaceIndexCount, (tileRes - 1) * (tileRes - 1) * 6);
+    assert.equal(grid.skirtIndexCount, 4 * (tileRes - 1) * 6);
+    assert.equal(grid.indexCount, grid.surfaceIndexCount + grid.skirtIndexCount);
 
-    // Verify EVERY triangle has strictly positive CCW area in XZ for all morph in [0, 0.99],
+    // Verify EVERY surface triangle has strictly positive CCW area in XZ for all morph in [0, 0.99],
     // and collapses into the exact parent (tileRes+1)/2 grid at morph = 1.0!
     for (const morph of [0, 0.25, 0.5, 0.75, 0.99, 1.0]) {
       let nonDegenerate = 0;
       let totalArea = 0;
-      for (let i = 0; i < grid.indexCount; i += 3) {
+      for (let i = 0; i < grid.surfaceIndexCount; i += 3) {
         const i0 = grid.indices[i], i1 = grid.indices[i + 1], i2 = grid.indices[i + 2];
         const mPos = (vi) => {
           const gx = grid.vertices[vi * 2], gz = grid.vertices[vi * 2 + 1];
