@@ -117,6 +117,7 @@ function createLayouts(device) {
       [F, bR], [F, bR], [F, bR], [F, tA], [F, tA], [F, sF], [F, tA], [F, tA], [F, bR], [F, bU], [F, dA],
     ]),
     water: mk([[VF, bU], [VF, sF], [F, sF], [VF, tA], [VF, tA], [F, t2], [VF, t2], [F, t2]]),
+    glass: mk([[F, tA], [F, tA]]),
     mi: mk([[V, bR]]), ms: mk([[V, bR], [V, bR], [V, bR], [V, bU]]), sc: mk([[V, bR], [V, bR]]), ss: mk([[V, bR], [V, bU]]),
     fUni: mk([[VF, bU]]),
     cl: mk([[C, bU], [C, bR], [C, bS], [C, bS]]), dr: mk([[F, dM]]),

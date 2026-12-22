@@ -240,6 +240,40 @@ export const tests = {
   },
   async alpha_blend(E) { const s = await go(E, { env: flat, objects: [O('back', quad(4, 4), C.green, { pos: [0, 0, -1] }), O('q', quad(1, 1), C.red, { mat: { opacity: .5 } })] }, V([0, 0, 4])), m = mid(s); return { ok: m[0] > 60 && m[1] > 40, why: `half red over green reads ${m}` }; },
   async glass(E) { const s = await go(E, { env: flat, objects: [O('back', quad(4, 4), C.green, { pos: [0, 0, -1] }), O('q', quad(1, 1), [1, 1, 1], { mat: { glass: true } })] }, V([0, 0, 4])), m = mid(s); return { ok: isGreen(...m), why: `green wall through clear glass reads ${m}` }; },
+  async frosted_glass(E) {
+    const chk = image(128, 128, (x, y) => ((((x >> 3) ^ (y >> 3)) & 1) ? [245, 245, 245, 255] : [12, 12, 12, 255]));
+    const c = V([0, 0, 4]), s = await go(E, { env: flat, objects: [
+      O('back', quad(6, 4), [1, 1, 1], { pos: [0, 0, -1], mat: { map: chk } }),
+      O('clear', quad(1.4, 1.4), [1, 1, 1], { pos: [-.95, 0, .2], mat: { glass: true, rough: 0, ior: 1.5, thickness: .25 } }),
+      O('frost', quad(1.4, 1.4), [1, 1, 1], { pos: [.95, 0, .2], mat: { glass: true, rough: .6, ior: 1.5, thickness: .25 } }),
+    ] }, c);
+    const spread = (p) => { const q = c.project(p); let lo = 255, hi = 0; for (let dy = -24; dy <= 24; dy += 4) for (let dx = -24; dx <= 24; dx += 4) { const l = s.lum(q[0] + dx, q[1] + dy, 0); if (l < lo) lo = l; if (l > hi) hi = l; } return +(hi - lo).toFixed(1); };
+    const a = spread([-.95, 0, .2]), b = spread([.95, 0, .2]);
+    return { ok: a > 70 && b < a * .55, why: `checker contrast through clear (r=0) ${a}, frosted (r=0.6) ${b}` };
+  },
+  async glass_maps(E) {
+    const chk = image(128, 128, (x, y) => ((((x >> 3) ^ (y >> 3)) & 1) ? [245, 245, 245, 255] : [12, 12, 12, 255]));
+    const rMap = image(64, 64, (x) => [255, x < 32 ? 0 : 178, 0, 255]);
+    const c = V([0, 0, 4]), s = await go(E, { env: flat, objects: [
+      O('back', quad(6, 4), [1, 1, 1], { pos: [0, 0, -1], mat: { map: chk } }),
+      O('pane', quad(2.6, 1.4), [1, 1, 1], { pos: [0, 0, .2], mat: { glass: true, rough: 1, ior: 1.5, thickness: .25, roughMap: rMap } }),
+    ] }, c);
+    const spread = (p) => { const q = c.project(p); let lo = 255, hi = 0; for (let dy = -20; dy <= 20; dy += 4) for (let dx = -20; dx <= 20; dx += 4) { const l = s.lum(q[0] + dx, q[1] + dy, 0); if (l < lo) lo = l; if (l > hi) hi = l; } return +(hi - lo).toFixed(1); };
+    const clearHalf = spread([-.65, 0, .2]), frostHalf = spread([.65, 0, .2]);
+    const nUp = image(16, 16, () => [128, 174, 238, 255]), nDn = image(16, 16, () => [128, 82, 238, 255]);
+    const sn = await go(E, { env: { sunDir: [0, .65, .76], sun: 12, ambient: .02, bg: [0, 0, 0], shadows: false }, objects: [
+      O('back', quad(6, 4), [0, 0, 0], { pos: [0, 0, -1] }),
+      O('up', quad(1.2, 1.2), [1, 1, 1], { pos: [-.9, 0, .2], mat: { glass: true, rough: .14, ior: 1.5, thickness: .1, normalMap: nUp } }),
+      O('dn', quad(1.2, 1.2), [1, 1, 1], { pos: [.9, 0, .2], mat: { glass: true, rough: .14, ior: 1.5, thickness: .1, normalMap: nDn } }),
+    ] }, c);
+    const lu = lum(sn, c, [-.9, 0, .2]), ld = lum(sn, c, [.9, 0, .2]);
+    const split = image(64, 64, (x) => (x < 32 ? [230, 15, 15, 255] : [15, 15, 230, 255]));
+    const nR = image(16, 16, () => [228, 128, 190, 255]), nL = image(16, 16, () => [28, 128, 190, 255]);
+    const sr1 = await go(E, { env: flat, objects: [O('back', quad(6, 4), [1, 1, 1], { pos: [0, 0, -1], mat: { map: split } }), O('p', quad(1.2, 1.2), [1, 1, 1], { pos: [0, 0, .2], mat: { glass: true, rough: 0, ior: 1.5, thickness: .3, normalMap: nR } })] }, c);
+    const sr2 = await go(E, { env: flat, objects: [O('back', quad(6, 4), [1, 1, 1], { pos: [0, 0, -1], mat: { map: split } }), O('p', quad(1.2, 1.2), [1, 1, 1], { pos: [0, 0, .2], mat: { glass: true, rough: 0, ior: 1.5, thickness: .3, normalMap: nL } })] }, c);
+    const c1 = mid(sr1), c2 = mid(sr2);
+    return { ok: clearHalf > 70 && frostHalf < clearHalf * .55 && lu > ld * 1.4 && isRed(...c1) && isBlue(...c2), why: `roughMap ${clearHalf} vs ${frostHalf}; normalMap refl ${lu} vs ${ld}; refr R=${c1} L=${c2}` };
+  },
   async double_sided(E) {
     const c = V([0, 0, 5]), s = await go(E, { env: { sunDir: [0, 0, 1], sun: 4, ambient: .2, shadows: false }, objects: [O('a', quad(), C.white, { pos: [-1, 0, 0], quat: yaw(Math.PI), mat: { doubleSided: true } }), O('c', quad(), C.white, {}), O('b', quad(), C.red, { pos: [1.2, 0, 0], quat: yaw(Math.PI) })] }, c);
     const a = lum(s, c, [-1, 0, 0]), f = lum(s, c, [0, 0, 0]), b = isRed(...px(s, c, [1.2, 0, 0])); return { ok: near(a, f, 15) && !b, why: `back of double sided quad ${a}, front of a normal quad ${f}; single sided back ${b ? 'VISIBLE' : 'culled'}` };

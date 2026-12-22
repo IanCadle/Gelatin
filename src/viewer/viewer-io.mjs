@@ -825,20 +825,30 @@ o=air(o);if(!STUDIO){float q=smoothstep(min(E[7].y*.11,54.),min(E[7].y*.3,118.),
 
 // O(1) rational AgX inverse (zero loops, <0.0012 error across [0,1]).
 export const GL_GLASS_FS = `uniform sampler2D bg;uniform vec2 px;uniform int back;
+mat3 gFrame(vec3 N,vec3 dx,vec3 dy,vec2 ux,vec2 uy){vec3 q=cross(dy,N),p=cross(N,dx),T=q*ux.x+p*uy.x,B=-(q*ux.y+p*uy.y);float t2=dot(T,T),b2=dot(B,B);return mat3(t2>1e-30?T*inversesqrt(t2):vec3(0.),b2>1e-30?B*inversesqrt(b2):vec3(0.),N);}
+vec3 gBg(vec2 u,float l){if(l<.02)return textureLod(bg,u,0.).rgb;vec2 d=px*exp2(l)*1.15;
+return textureLod(bg,u,l).rgb*.25+(textureLod(bg,u+vec2(-d.x,-d.y),l).rgb+textureLod(bg,u+vec2(d.x,-d.y),l).rgb+textureLod(bg,u+vec2(-d.x,d.y),l).rgb+textureLod(bg,u+vec2(d.x,d.y),l).rgb)*.125+(textureLod(bg,u+vec2(d.x*1.5,0.),l).rgb+textureLod(bg,u+vec2(-d.x*1.5,0.),l).rgb+textureLod(bg,u+vec2(0.,d.y*1.5),l).rgb+textureLod(bg,u+vec2(0.,-d.y*1.5),l).rgb)*.0625;}
 vec3 undo(vec3 c){vec3 y=clamp(AGX_A*c,0.,1.),s=sqrt(y),v=clamp((-.04537+s*(1.79432+s*(-2.64641+s*1.25252)))/(1.+s*(-.51816-.1177*s)),0.,1.),v2=v*v,v4=v2*v2;
 v=clamp(v-(agxP(v)-y)/max(93.*v4*v-200.7*v4+127.84*v2*v-20.604*v2+.8596*v+.1191,vec3(.08)),0.,1.);return max(AGX_B*exp2(v*16.5-12.47393),vec3(0.))/max(E[7].z,.05);}
 vec3 envG(vec3 N,vec3 V,float rg,float ir,vec3 Fv){float nv=max(dot(N,V),1e-4),nl=max(dot(N,SUN),0.),a=max(rg*rg,.002);vec3 R=reflect(-V,N),Hv=normalize(V+SUN),o=envSky(R,rg*abs(H[0].z))*Fv+E[2].rgb*(Fv*D(max(dot(N,Hv),0.),a)*Vs(nv,nl,a)*nl*E[1].w);
 if(STUDIO)for(int i=0;i<3;i++){vec4 b=E[8+2*i],q=E[9+2*i];if(b.w<=.001)continue;float w=clamp(q.w,.06,.85);vec3 r=dot(b.xyz,R)*R-b.xyz,L=normalize(b.xyz+r*clamp(w/max(length(r),1e-4),0.,1.));float l=dot(N,L);
 if(l>0.){vec3 h=normalize(V+L);float c=max(rg*rg+w*.14,.003);o+=q.rgb*(Fv*D(max(dot(N,h),0.),c)*Vs(nv,l,c)*l*b.w*.9);}}return o;}
-void main(){vec3 bc=M[0].rgb*tex().rgb*vc.rgb,N=normalize(wn),V=vDir(wp);if(A!=0&&A!=9){fc=A==8?vec4(0.,0.,0.,1.):vec4(aov(bc,N,M[0].w,at.x,at.y),1.);return;}
-uint tm=uint(M[9].z+.5),um=uint(M[9].w+.5);
+void main(){vec3 bc=M[0].rgb*tex().rgb*vc.rgb,G0=normalize(wn),V=vDir(wp);uint tm=uint(M[9].z+.5),um=uint(M[9].w+.5);
+float fl=back>0?-1.:1.;vec3 G=G0*fl,N=G;
+if((tm&1u)!=0u){vec2 nu=muvS(1,(um&1u)!=0u);vec3 tn=texture(uNormMap,nu).xyz*2.-1.;bool hasVT=dot(wt.xyz,wt.xyz)>.25;mat3 tbn;
+if(hasVT){vec3 vT=normalize(wt.xyz-G0*dot(wt.xyz,G0))*fl;tbn=mat3(vT,cross(G0,vT)*(wt.w<0.?-1.:1.),G);}else{tbn=gFrame(G,dFdx(wp),dFdy(wp),dFdx(nu),dFdy(nu));}
+N=normalize(tbn*vec3(tn.xy*M[5].y,max(tn.z,.05)));}
+float rgRaw=clamp(M[0].w*((tm&2u)!=0u?texture(uOrmMap,muvS(2,(um&2u)!=0u)).g:1.),0.,1.);
+if(A!=0&&A!=9){fc=A==8?vec4(0.,0.,0.,1.):vec4(aov(bc,N,rgRaw,at.x,at.y),1.);return;}
 float thM=(tm&64u)!=0u?texture(uThickMap,muvS(5,(um&32u)!=0u)).g:max(at.w,.25);
-float ir=max(M[1].w,1.05),tr=M[6].x,q=M[6].y*max(wSc,1e-4)*thM,nv=max(dot(back>0?-N:N,V),1e-4),f0s=(ir-1.)/(ir+1.),Fs=fD(nv,ir);
+float ir=max(M[1].w,1.05),tr=M[6].x,q=M[6].y*max(wSc,1e-4)*thM,nv=max(dot(N,V),1e-4),f0s=(ir-1.)/(ir+1.),Fs=fD(nv,ir);
 float irK=M[12].x;vec3 Fv=irK>.001?mix(vec3(Fs),evalIrid(1.,M[12].y,nv,M[12].w,vec3(f0s*f0s)),irK):vec3(Fs);vec2 uv=gl_FragCoord.xy*px;
-if(back>0){fc=show(undo(texture(bg,uv).rgb)+envG(-N,V,clamp(M[0].w,.02,.65),ir,Fv)*.28*tr*exp(-M[7].rgb*max(q,.005))*bc,1.);return;}
-float rg=clamp(M[0].w,.02,.85),th=max(q,.004),dp=clamp(M[2].w,0.,.18);
+if(back>0){fc=show(undo(texture(bg,uv).rgb)+envG(N,V,clamp(rgRaw,.02,.65),ir,Fv)*.28*tr*exp(-M[7].rgb*max(q,.005))*bc,1.);return;}
+float rg=clamp(rgRaw,.02,.85),th=max(q,.004),dp=clamp(M[2].w,0.,.18);
 vec2 o=vec2(dot(N,E[14].xyz),dot(N,E[15].xyz))*((ir-1.)*clamp(th*.35+.035,.015,.16)*(1.-nv*.55));
-vec3 b=undo(vec3(texture(bg,uv-o*(1.-dp*1.4)).r,texture(bg,uv-o).g,texture(bg,uv-o*(1.+dp*1.4)).b));float ct=sqrt(max(1.-(1.-nv*nv)/(ir*ir),.02));
+float maxLod=min(5.,max(floor(log2(max(1./max(px.x,1e-5),1./max(px.y,1e-5)))),0.));
+float bLod=clamp(rgRaw*clamp(.72+.65*sqrt(clamp(th,0.,2.)),.72,1.45)*maxLod,0.,maxLod);
+vec3 b=undo(dp>.001?vec3(gBg(uv-o*(1.-dp*1.4),bLod).r,gBg(uv-o,bLod).g,gBg(uv-o*(1.+dp*1.4),bLod).b):gBg(uv-o,bLod));float ct=sqrt(max(1.-(1.-nv*nv)/(ir*ir),.02));
 vec3 c=b*exp(-M[7].rgb*(th/max(ct,.15)))*mix(vec3(1.),bc,.55)*((1.-Fv)*tr)+bc/PI*(max(dot(N,SUN),0.)*E[2].rgb*E[1].w+max(E[2].w,.15)*.8)*((1.-Fv)*(1.-tr));
 c+=envG(N,V,rg,ir,Fv)+envSky(reflect(-V,N),rg*abs(H[0].z))*(Fv*pow(1.-nv,4.)*(.18+.35*clamp(at.x,0.,1.))*tr)+M[2].rgb;fc=show(max(air(c),vec3(0.)),1.);}`;
 
@@ -861,13 +871,14 @@ export function updateGlTexture(gl, s, target, slot, redress) {
 export function copyGlBg(gl, s, width, height, bgUnit, free, mk) {
   const b = (s.bg ??= { own: [] });
   const w = Math.max(1, gl.drawingBufferWidth || width), h = Math.max(1, gl.drawingBufferHeight || height);
-  if (b.w !== w || b.h !== h) {
+  const mips = Math.floor(Math.log2(Math.max(w, h))) + 1;
+  if (b.w !== w || b.h !== h || b.mips !== mips) {
     free(b.own);
-    Object.assign(b, { tex: mk('Texture', b.own), w, h });
+    Object.assign(b, { tex: mk('Texture', b.own), w, h, mips });
     gl.activeTexture(gl.TEXTURE0 + bgUnit); s.st.u = bgUnit;
     gl.bindTexture(gl.TEXTURE_2D, b.tex); s.st.t[bgUnit] = b.tex; s.st.tg[bgUnit] = gl.TEXTURE_2D;
-    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGB8, w, h);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texStorage2D(gl.TEXTURE_2D, mips, gl.RGB8, w, h);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, mips > 1 ? (gl.LINEAR_MIPMAP_LINEAR ?? gl.LINEAR) : gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
@@ -877,6 +888,7 @@ export function copyGlBg(gl, s, width, height, bgUnit, free, mk) {
   }
   if (s.hasS && s.st.s[bgUnit] !== null) { gl.bindSampler(bgUnit, null); s.st.s[bgUnit] = null; }
   gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 0, 0, w, h);
+  if (mips > 1) gl.generateMipmap?.(gl.TEXTURE_2D);
 }
 
 export const JOINT_TEX_WIDTH = 1024;

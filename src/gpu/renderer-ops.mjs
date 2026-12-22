@@ -3305,7 +3305,7 @@ export function bindSceneOp(r, hdrFrameMod) {
     lightExt: r._lightCookies?.getBindGroup?.() ?? null,
   };
   if (rt.h && hdrFrameMod) {
-    hdrFrameMod.bindHdrGroups(r, { g, part, frame, materials, ext, main, xA, xO, lights, matrices, envSrc, sun, local, bg });
+    hdrFrameMod.bindHdrGroups(r, { g, part, frame, materials, ext, main, xA, xN, xO, lights, matrices, envSrc, sun, local, bg });
   }
   r._bg = bg;
   if (bg.lightExt) r._pipes.rememberGroup3(r._pipes.layouts.lightExt, bg.lightExt);

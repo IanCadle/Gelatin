@@ -18,7 +18,7 @@ export function packMaterialGpu(m, out, o = 0, { images = null, customLayerMap =
   const sheen = clamp(Number(m.sheen ?? shX?.sheenFactor ?? shMax) || 0, 0, 1);
   const cm = ((Number(clipMask || m.clipMask || 0) & 63) << 16) | (m.clipIntersection ? (1 << 22) : 0);
   out.set([
-    m.color[0], m.color[1], m.color[2], Math.max(0.02, m.roughness), m.metallic, m.clearcoat, Math.max(0.02, m.clearcoatRoughness), m.ior,
+    m.color[0], m.color[1], m.color[2], m.layer === 'glass' ? Math.max(0, m.roughness) : Math.max(0.02, m.roughness), m.metallic, m.clearcoat, Math.max(0.02, m.clearcoatRoughness), m.ior,
     m.emissive[0], m.emissive[1], m.emissive[2], m.emissiveIntensity,
     images ? images.layer : resolveTextureLayer(m.texture, customLayerMap), m.uvScale[0], m.triplanar, m.normalStrength,
     m.edgeWear, m.cavityDarken, m.edgeWearRoughDelta, m.aoStrength,

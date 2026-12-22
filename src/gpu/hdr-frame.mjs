@@ -7,6 +7,92 @@ import { applyPendingHistoryResetsOp, runPostRenderPasses, runStageComputes, sna
 
 const ANISO_COAT_BITS = traitBits({ ANISO: true, COAT: true, KHR_EXT: true });
 
+// 13-tap Jimenez Gaussian tent downsample pass generating blurred opaque-scene mips for frosted glass (100% WebGPU 1.0 fragment legal, DRS/mirror sub-rect clamped).
+export const GLASS_BLUR_WGSL = `@group(0)@binding(0)var srcTex:texture_2d<f32>;@group(0)@binding(1)var linS:sampler;@group(0)@binding(2)var<uniform>u_blur:vec4f;
+struct GbOut{@builtin(position)pos:vec4f,@location(0)uv:vec2f};
+@vertex fn vs_glass_blur(@builtin(vertex_index)v:u32)->GbOut{let p=vec2f(f32((v<<1u)&2u),f32(v&2u))*2.0-1.0;return GbOut(vec4f(p,0.0,1.0),vec2f(p.x*0.5+0.5,0.5-p.y*0.5));}
+fn gTap(u:vec2f,lo:vec2f,hi:vec2f)->vec3f{return max(textureSampleLevel(srcTex,linS,clamp(u,lo,hi),0.0).rgb,vec3f(0.0));}
+@fragment fn fs_glass_blur(i:GbOut)->@location(0)vec4f{
+  let d=u_blur.zw;let lo=d*0.5;let hi=max(u_blur.xy,lo);let u=i.uv;
+  let a=gTap(u+vec2f(-2.0,-2.0)*d,lo,hi);let b=gTap(u+vec2f(0.0,-2.0)*d,lo,hi);let c=gTap(u+vec2f(2.0,-2.0)*d,lo,hi);
+  let e=gTap(u+vec2f(-1.0,-1.0)*d,lo,hi);let f=gTap(u+vec2f(1.0,-1.0)*d,lo,hi);
+  let g=gTap(u+vec2f(-2.0,0.0)*d,lo,hi);let h=gTap(u,lo,hi);let k=gTap(u+vec2f(2.0,0.0)*d,lo,hi);
+  let l=gTap(u+vec2f(-1.0,1.0)*d,lo,hi);let m=gTap(u+vec2f(1.0,1.0)*d,lo,hi);
+  let n=gTap(u+vec2f(-2.0,2.0)*d,lo,hi);let o=gTap(u+vec2f(0.0,2.0)*d,lo,hi);let q=gTap(u+vec2f(2.0,2.0)*d,lo,hi);
+  return vec4f((e+f+l+m)*0.125+h*0.125+(b+g+k+o)*0.0625+(a+c+n+q)*0.03125,1.0);
+}`;
+
+const GLASS_BLUR_MAX_STEPS = 5;
+
+function runGlassBlurMipChain(r, enc, width, height, drsW, drsH) {
+  const rt = r._rt, mips = rt.ocMips ?? 1, mipV = rt.ocMipV;
+  if (!rt.oc || mips <= 1 || !mipV || mipV.length < mips) return 0;
+  const d = r.device, steps = Math.min(mips - 1, GLASS_BLUR_MAX_STEPS);
+  let st = r._glassBlur;
+  if (!st?.pipe || st.device !== d) {
+    const F = GPUShaderStage.FRAGMENT;
+    const bgl = d.createBindGroupLayout({
+      label: 'glass-blur-bgl',
+      entries: [
+        { binding: 0, visibility: F, texture: { sampleType: 'float', viewDimension: '2d' } },
+        { binding: 1, visibility: F, sampler: { type: 'filtering' } },
+        { binding: 2, visibility: F, buffer: { type: 'uniform' } },
+      ],
+    });
+    const mod = d.createShaderModule({ label: 'glass-blur-wgsl', code: GLASS_BLUR_WGSL });
+    const pipe = d.createRenderPipeline({
+      label: 'glass-blur-pipe',
+      layout: d.createPipelineLayout({ bindGroupLayouts: [bgl] }),
+      vertex: { module: mod, entryPoint: 'vs_glass_blur' },
+      fragment: { module: mod, entryPoint: 'fs_glass_blur', targets: [{ format: 'rgba16float' }] },
+      primitive: { topology: 'triangle-list', cullMode: 'none' },
+    });
+    const uniBuf = r._buffer(GLASS_BLUR_MAX_STEPS * 256, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST, null, 'glass-blur-uni');
+    const tmp = new Float32Array(GLASS_BLUR_MAX_STEPS * 64);
+    st = r._glassBlur = r._registerCache({
+      device: d, bgl, pipe, uniBuf, tmp, oc: null, bgs: null, key: '',
+      destroy() { try { this.uniBuf?.destroy(); } catch { /* gone */ } this.uniBuf = this.pipe = this.bgs = this.oc = null; this.key = ''; },
+    });
+  }
+  const key = `${width}:${height}:${drsW}:${drsH}:${steps}`;
+  if (st.key !== key) {
+    st.key = key;
+    for (let m = 1; m <= steps; m++) {
+      const sw = Math.max(1, width >> (m - 1)), sh = Math.max(1, height >> (m - 1));
+      const aw = Math.min(sw, Math.max(1, Math.ceil(drsW / (1 << (m - 1)))));
+      const ah = Math.min(sh, Math.max(1, Math.ceil(drsH / (1 << (m - 1)))));
+      const o = (m - 1) * 64;
+      st.tmp[o] = (aw - 0.5) / sw;
+      st.tmp[o + 1] = (ah - 0.5) / sh;
+      st.tmp[o + 2] = 1 / sw;
+      st.tmp[o + 3] = 1 / sh;
+    }
+    d.queue.writeBuffer(st.uniBuf, 0, st.tmp, 0, steps * 64);
+  }
+  if (st.oc !== rt.oc || !st.bgs || st.bgs.length < steps) {
+    st.oc = rt.oc;
+    st.bgs = Array.from({ length: steps }, (_, k) => d.createBindGroup({
+      layout: st.bgl,
+      entries: [
+        { binding: 0, resource: mipV[k] },
+        { binding: 1, resource: r._sClm },
+        { binding: 2, resource: { buffer: st.uniBuf, offset: k * 256, size: 16 } },
+      ],
+    }));
+  }
+  for (let m = 1; m <= steps; m++) {
+    const p = enc.beginRenderPass({
+      label: 'glass-blur',
+      colorAttachments: [{ view: mipV[m], loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 1 } }],
+    });
+    p.setPipeline(st.pipe);
+    p.setBindGroup(0, st.bgs[m - 1]);
+    p.draw(3);
+    p.end();
+  }
+  return steps;
+}
+
 export const MOTION_AOV_WGSL = `@group(0)@binding(0)var mvTex:texture_2d<f32>;
 struct MvAovOut{@builtin(position)pos:vec4f,@location(0)uv:vec2f};
 @vertex fn vs_mv_aov(@builtin(vertex_index)v:u32)->MvAovOut{let p=vec2f(f32((v<<1u)&2u),f32(v&2u))*2.0-1.0;return MvAovOut(vec4f(p,0.0,1.0),vec2f(p.x*0.5+0.5,0.5-p.y*0.5));}
@@ -242,7 +328,20 @@ export function ensureHdrTargets(r, needTransDepth = false) {
     rt.ssssDiff = rt.ssssDiffv = rt.ssssTmp = rt.ssssTmpv = null;
     added = true;
   }
-  if (needOc && !rt.oc) { target('oc', width, height, 'rgba16float', DRAW | READ | SRC | DST); added = true; }
+  const wantOcMips = lists?.glass?.length > 0 ? Math.min(6, Math.floor(Math.log2(Math.max(width, height))) + 1) : 1;
+  if (needOc && (!rt.oc || (wantOcMips > 1 && (rt.ocMips ?? 1) < wantOcMips))) {
+    rt.oc?.destroy();
+    const ocTex = r.device.createTexture({
+      label: 'rt:oc', size: [width, height, 1], mipLevelCount: wantOcMips,
+      format: 'rgba16float', usage: DRAW | READ | SRC | DST,
+    });
+    rt.oc = ocTex;
+    rt.ocMips = wantOcMips;
+    rt.ocv = wantOcMips > 1 ? ocTex.createView({ dimension: '2d', baseMipLevel: 0, mipLevelCount: wantOcMips }) : ocTex.createView();
+    rt.ocv0 = wantOcMips > 1 ? ocTex.createView({ dimension: '2d', baseMipLevel: 0, mipLevelCount: 1 }) : rt.ocv;
+    rt.ocMipV = wantOcMips > 1 ? Array.from({ length: wantOcMips }, (_, m) => ocTex.createView({ dimension: '2d', baseMipLevel: m, mipLevelCount: 1 })) : null;
+    added = true;
+  }
   if (needOd && !rt.od) { target('od', width, height, 'depth32float', DRAW | READ | SRC | DST); added = true; }
   const tdFmt = r._stencilActive ? 'depth24plus-stencil8' : 'depth32float';
   if (msaa > 1 && (needTransDepth || r._stencilActive) && (!rt.td || rt.td.format !== tdFmt)) {
@@ -308,7 +407,7 @@ export function writePostUniforms(r) {
   r.device.queue.writeBuffer(r._blurBuffer, 0, r._blurTmp);
 }
 
-export function bindHdrGroups(r, { g, part, frame, materials, ext, main, xA, xO, lights, matrices, envSrc, sun, local, bg }) {
+export function bindHdrGroups(r, { g, part, frame, materials, ext, main, xA, xN, xO, lights, matrices, envSrc, sun, local, bg }) {
   ensurePostBuffers(r);
   const rt = r._rt, rep = r._sRep, clm = r._sClm, sCmp = r._sCmp, bloomBuffer = r._bloomBuffer, blurBuffer = r._blurBuffer, msaa = r._settings.msaa;
   r._oceanFallback ??= makeInlineOceanFallback(r.device, rep);
@@ -322,6 +421,7 @@ export function bindHdrGroups(r, { g, part, frame, materials, ext, main, xA, xO,
   const blur = (slot, view, depth = aoDepth) => g('sb', frame, view, depth, part(blurBuffer, slot, SSAO_BLUR_UNIFORM_BYTES), clm);
   bg.tr = rt.ocv && aoDepth ? g('tr', frame, materials, rt.ocv, aoDepth, clm, sun, sCmp, envSrc.envView, envSrc.sampler, ...lights, main.albedoView, main.ormView, rep, xA, xO, ext, matrices, local) : null;
   bg.water = oceanSrc ? g('water', { buffer: oceanSrc.waterUniBuf }, oceanSrc.linSmp, oceanSrc.anisoSmp, oceanSrc.dispView, oceanSrc.slopeView, oceanSrc.foamView, shoreView ?? oceanSrc.shoreView, oceanSrc.causticView) : null;
+  bg.glass = g('glass', main.normalView, xN ?? r._plain.normal.view);
   bg.occlusion = aoDepth ? { behind: g('sg', frame, aoDepth, rt.ocv ?? rt.hv, clm), all: g('sg', frame, aoDepth, rt.hv, clm) } : null;
   bg.blur = aoDepth ? [blur(0, rt.sAv), blur(1, rt.sBv)] : null;
   // Keep both sets: snapshots can stay allocated across frames that don't populate them.
@@ -479,7 +579,7 @@ export function renderHdrPath(r, c) {
   const solid = enc.beginRenderPass({
     label: 'hdr-opaque',
     ...(ts('opaque') ?? {}),
-    colorAttachments: [msaa ? { view: rt.hmv, resolveTarget: captureOpq ? rt.ocv : rt.hv, clearValue, loadOp: 'clear', storeOp: 'discard' } : { view: rt.hv, clearValue, loadOp: 'clear', storeOp: 'store' }],
+    colorAttachments: [msaa ? { view: rt.hmv, resolveTarget: captureOpq ? (rt.ocv0 ?? rt.ocv) : rt.hv, clearValue, loadOp: 'clear', storeOp: 'discard' } : { view: rt.hv, clearValue, loadOp: 'clear', storeOp: 'store' }],
     depthStencilAttachment: {
       view: rt.dv, depthClearValue: 0, depthLoadOp: prepassRan ? 'load' : 'clear', depthStoreOp: needsDepth || activeVis.length || wantCullPass2 ? 'store' : 'discard',
       ...(stOn ? { stencilClearValue: 0, stencilLoadOp: 'clear', stencilStoreOp: keepStencil ? 'store' : 'discard' } : null),
@@ -666,6 +766,14 @@ export function renderHdrPath(r, c) {
   const hasStrandWboit = Boolean(r._strands?.hasSoftTips);
   const hasWboit = (lists.wboit?.length > 0) || hasStrandWboit;
   if (seeThrough || hasStrandWboit) {
+    // Generate blurred opaque-scene mip pyramid only when frosted or roughness-mapped glass is present.
+    if (captureOpq && (rt.ocMips ?? 1) > 1 && rt.ocMipV && lists.glass.length > 0) {
+      const glassNeedsBlur = lists.glass.some((it) => {
+        const l = it.r?.material?.look;
+        return !l || l.roughness > 0.005 || Boolean(l.metallicRoughnessTexture || (l.texture && l.texture !== 'none'));
+      });
+      if (glassNeedsBlur) calls += runGlassBlurMipChain(r, enc, width, height, drsW, drsH);
+    }
     // 1x transparent pass over resolved opaque color (rt.hv). Never alias writable depthStencilAttachment with sampled rt.odv:
     const writesDepth = lists.water.length > 0 || Boolean(c.transWritesDepth);
     const keepPostDepth = hasWboit || ssr || taa || oceanUnderwater || (needsDepth && !needOdCopy);
@@ -706,7 +814,10 @@ export function renderHdrPath(r, c) {
         p.setBindGroup(2, bg.water);
         calls += r._draw(p, lists.water, false, null, false, transOpts);
       }
-      calls += r._draw(p, sortedItems(lists.glass, sortEye, hasOrder), false, null, false, transOpts);
+      if (lists.glass.length && bg.glass) {
+        p.setBindGroup(2, bg.glass);
+        calls += r._draw(p, sortedItems(lists.glass, sortEye, hasOrder), false, null, false, transOpts);
+      }
     }
     p.setBindGroup(0, bg.mainScene);
     calls += r._draw(p, sortedItems(lists.blend, sortEye, hasOrder), false, null, false, transOpts) + drawCustom(p, 'transparent');
