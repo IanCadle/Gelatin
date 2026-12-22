@@ -23,6 +23,20 @@ export const CDLOD_DEFAULTS = /* @__PURE__ */ Object.freeze({
 });
 
 const PATCH_STRIDE_FLOATS = 12;
+const BIOME_ONLY_KEYS = /* @__PURE__ */ new Set(['lowColor', 'rockColor', 'snowColor', 'roughness', 'slopeThreshold', 'snowAltitude']);
+
+function classifyMaterial(mat) {
+  if (mat == null) return 'biome';
+  if (typeof mat === 'string' || typeof mat === 'number') return 'pbr';
+  if (typeof mat !== 'object') return 'biome';
+  if (mat.fieldGraph?.wgsl || mat.kind === 'MaterialDesc') return 'field';
+  const keys = Object.keys(mat);
+  if (keys.length === 0) return 'biome';
+  for (let i = 0; i < keys.length; i++) {
+    if (!BIOME_ONLY_KEYS.has(keys[i])) return 'pbr';
+  }
+  return 'biome';
+}
 
 /** Compute Strugar-safe CDLOD LOD distances ensuring every patch morphs completely to `1.0` before any coarser boundary. */
 export function computeCdlodRanges(basePatchSize, lodLevels, morphStartRatio = 0.68, distanceFactor = 2.0) {
@@ -316,7 +330,7 @@ export class CdlodTerrain {
     this._vsmEnabled = false;
 
     if (renderer?.device) {
-      this._gpuReady = import('../gpu/terrain-cdlod.mjs').then(({ CdlodTerrainGpuPass }) => {
+      this._gpuReady = import('../gpu/terrain-cdlod.mjs').then(async ({ CdlodTerrainGpuPass }) => {
         if (this._disposed) return null;
         this._gpuPass = new CdlodTerrainGpuPass(renderer, {
           id: this.id,
@@ -326,6 +340,9 @@ export class CdlodTerrain {
           heightScale: this.heightScale,
           castShadow: this.castShadow,
           material: this.materialOpts,
+          worldOriginX: this.originX,
+          worldOriginZ: this.originZ,
+          worldSize: this.worldSize,
           onBeforeRender: (origin64) => this._syncOriginToGpu(origin64),
         });
         for (const tile of this._tiles.values()) {
@@ -334,6 +351,7 @@ export class CdlodTerrain {
         if (this._lastPatches.length > 0) {
           this._uploadLastPatchesToGpu();
         }
+        await this._gpuPass.whenReady();
         return this._gpuPass;
       }).catch((e) => {
         /* WebGPU pass load failed; keep CPU/fallback path active */
@@ -359,8 +377,9 @@ export class CdlodTerrain {
     }
   }
 
-  /** Resolves once the lazy WebGPU CDLOD pass has finished initializing (or `null` in CPU/fallback mode). */
+  /** Resolves once the lazy WebGPU CDLOD pass and active material sync have finished initializing (or `null` in CPU/fallback mode). */
   whenReady() {
+    if (this._gpuPass) return this._gpuPass.whenReady();
     return this._gpuReady ?? Promise.resolve(null);
   }
 
@@ -692,6 +711,13 @@ export class CdlodTerrain {
     this._gpuPass.uploadPatches(out, count);
   }
 
+  _resolveFallbackMaterial() {
+    if (classifyMaterial(this.materialOpts) === 'biome') {
+      return { color: this.materialOpts?.lowColor ?? [0.28, 0.36, 0.22], roughness: this.materialOpts?.roughness ?? 0.85 };
+    }
+    return this.materialOpts;
+  }
+
   _updateFallbackMesh(camPos64) {
     if (this.renderer?.device || !this.viewer) return;
     const span = this._fallbackSpan;
@@ -712,12 +738,21 @@ export class CdlodTerrain {
         heights[iz * side + ix] = this.getHeightAt(cx + ix * step - half, wz);
       }
     }
+    const mode = classifyMaterial(this.materialOpts);
     const mesh = terrainMesh(heights, null, null, {
       size: span,
       side,
+      ...(mode !== 'biome' ? { uvMode: 'metric' } : null),
       holes: this.holeSource ? (lx, lz) => this.holeSource(cx + lx, cz + lz) : null,
     });
-    const mat = { color: this.materialOpts.lowColor ?? [0.28, 0.36, 0.22], roughness: this.materialOpts.roughness ?? 0.85 };
+    if (mode !== 'biome' && mesh.uvs) {
+      const ox = cx - half, oz = cz - half;
+      for (let i = 0; i < mesh.uvs.length; i += 2) {
+        mesh.uvs[i] += ox;
+        mesh.uvs[i + 1] += oz;
+      }
+    }
+    const mat = this._resolveFallbackMaterial();
     if (!this._fallbackAdded && typeof this.viewer.add === 'function') {
       this.viewer.add({ id: this.id, mesh, material: mat, transform: { pos: [cx, 0, cz] } });
       this._fallbackAdded = true;
@@ -852,6 +887,57 @@ export class CdlodTerrain {
     return updatedTiles;
   }
 
+  /** Swap the terrain material at runtime between legacy 3-colour biome, ordinary PBR, and `defineMaterial()`. */
+  setMaterial(material = {}) {
+    if (this._disposed) return false;
+    this.materialOpts = material ?? {};
+    if (this._gpuPass) {
+      return this._gpuPass.setMaterial(this.materialOpts);
+    }
+    if (this._fallbackAdded && this.viewer) {
+      this.viewer.remove?.(this.id);
+      this._fallbackAdded = false;
+      this._fallbackOriginX = NaN;
+      this._fallbackOriginZ = NaN;
+      this._updateFallbackMesh(this._lastCam64);
+      return true;
+    }
+    return true;
+  }
+
+  /** Update properties on the active terrain material live (biome params or ordinary PBR patch). */
+  updateMaterial(patch = {}) {
+    if (this._disposed || !patch || typeof patch !== 'object') return false;
+    if (classifyMaterial(this.materialOpts) === 'biome' && this.materialOpts && typeof this.materialOpts === 'object') {
+      this.materialOpts = { ...this.materialOpts, ...patch };
+    }
+    if (this._gpuPass) {
+      return this._gpuPass.updateMaterial(patch);
+    }
+    if (this._fallbackAdded && typeof this.viewer?.updateMaterial === 'function') {
+      return Boolean(this.viewer.updateMaterial(this.id, patch));
+    }
+    return false;
+  }
+
+  /** Update a live `defineMaterial()` uniform on the terrain in O(1). */
+  setUniform(name, value) {
+    if (this._disposed) return false;
+    if (this._gpuPass) {
+      return this._gpuPass.setUniform(name, value);
+    }
+    if (this._fallbackAdded && typeof this.viewer?.setUniform === 'function') {
+      return Boolean(this.viewer.setUniform(this.id, name, value));
+    }
+    return false;
+  }
+
+  /** Bind or hot-swap external 2D/3D/cube `GPUTextureView`s for a `defineMaterial({ textures })` terrain material. */
+  setMaterialTextures(viewsMap) {
+    if (this._disposed || !this._gpuPass) return false;
+    return this._gpuPass.setMaterialTextures(viewsMap);
+  }
+
   getStats() {
     const quads = this.tileResolution - 1;
     return {
@@ -864,6 +950,7 @@ export class CdlodTerrain {
       rvtEnabled: this._rvtEnabled,
       vsmEnabled: this._vsmEnabled,
       backend: this._gpuPass ? 'webgpu' : (this._fallbackAdded ? 'fallback-mesh' : 'cpu'),
+      materialMode: this._gpuPass?.getMaterialMode?.() ?? classifyMaterial(this.materialOpts),
     };
   }
 

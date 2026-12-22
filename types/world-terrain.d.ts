@@ -4,8 +4,9 @@
  * `RuntimeVirtualTextureSystem` (RVT), `VirtualShadowMapSystem` (VSM), and `PhysicsSector64`.
  */
 
-import type { NumericArray, Vec2Input, Vec3, Vec3Input } from './core.js';
-import type { WebGpuCinemaRenderer } from './gpu.js';
+import type { MaterialInput, NumericArray, Vec2Input, Vec3, Vec3Input } from './core.js';
+import type { MaterialDesc } from './field.js';
+import type { MaterialExternalTextureBinding, UniformValue, WebGpuCinemaRenderer } from './gpu.js';
 import type { HeightfieldShapeSpec } from './sim.js';
 import type { ViewerHandle } from './viewer.js';
 import type { FloatingOrigin64, PhysicsSector64 } from './world.js';
@@ -54,6 +55,15 @@ export interface CdlodTerrainMaterialOptions {
   snowAltitude?: number;
 }
 
+export type CdlodTerrainMaterialMode = 'biome' | 'pbr' | 'field';
+
+export type CdlodTerrainMaterialInput =
+  | CdlodTerrainMaterialOptions
+  | MaterialInput
+  | MaterialDesc
+  | string
+  | number;
+
 export interface CdlodTerrainOptions {
   id?: string;
   worldSize?: number;
@@ -72,7 +82,7 @@ export interface CdlodTerrainOptions {
   sectorSize?: number;
   rvt?: boolean | Record<string, unknown>;
   vsm?: boolean | Record<string, unknown>;
-  material?: CdlodTerrainMaterialOptions;
+  material?: CdlodTerrainMaterialInput;
   castShadow?: boolean;
   atlasCapacity?: number;
   maxPatches?: number;
@@ -131,6 +141,7 @@ export interface CdlodTerrainStats {
   rvtEnabled: boolean;
   vsmEnabled: boolean;
   backend: 'webgpu' | 'fallback-mesh' | 'cpu';
+  materialMode: CdlodTerrainMaterialMode;
 }
 
 export interface CdlodStreamerHooks {
@@ -190,6 +201,10 @@ export declare class CdlodTerrain {
   getHeightfieldDescriptor(centerX64?: number, centerZ64?: number, sizeMeters?: number, resolution?: number, physicsSector?: PhysicsSector64 | null): HeightfieldShapeSpec;
   createStreamerHooks(): CdlodStreamerHooks;
   setBrushHeight(x64: number, z64: number, radius: number, fn: (currentHeight: number, dist01: number, x64: number, z64: number) => number): number;
+  setMaterial(material?: CdlodTerrainMaterialInput): boolean;
+  updateMaterial(patch: CdlodTerrainMaterialOptions | Partial<MaterialInput>): boolean;
+  setUniform(name: string, value: UniformValue): boolean;
+  setMaterialTextures(viewsMap: Record<string, MaterialExternalTextureBinding>): boolean;
   getStats(): CdlodTerrainStats;
   dispose(): void;
 }

@@ -912,7 +912,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
       for (const c of computes) if (!this._aside || c.runInRtt) c.updateUniforms?.(mkCtx(this, ctx, { resources: c.resources, pipeline: c.pipeline }));
       for (const c of custom) c.updateUniforms?.(mkCtx(this, ctx, { resources: c.resources, pipeline: c.pipeline }));
     }
-    for (const c of custom) w.traits |= c.desc.traits?.() ?? 0;
+    for (const c of custom) if (typeof c.desc.traits === 'function') w.traits |= c.desc.traits() || 0;
     if (pipes.traits !== w.traits) { pipes.traits = w.traits; this._invalidateBundles(); }
     if (w.hasExtFieldTextures && opsMod?.syncFieldExtGroupsOp(this)) lists = w.lists;
     let calls = 0, triangles = w.triangles;
@@ -979,9 +979,9 @@ export class WebGpuCinemaRenderer extends SceneEdits {
       for (const c of custom) {
         if (c.stage !== stage || (depthWrite !== undefined && c.depthWrite !== depthWrite)) continue;
         const baseP = isDirect && c.directPipeline ? c.directPipeline : c.pipeline;
-        const descP = isDirect && c.directDescribed ? c.directDescribed : c.described;
-        const tag = isDirect && c.directDescribed ? `passD ${c.serial}` : `pass ${c.serial}`;
-        const activeP = c.desc.traits ? pipes.trimmed(tag, baseP, () => descP) : baseP;
+        const descFn = isDirect ? (c.directDescribedFn ?? (c.directDescribed ? () => c.directDescribed : null)) : (c.describedFn ?? (c.described ? () => c.described : null));
+        const tag = isDirect && (c.directDescribed || c.directDescribedFn) ? `passD ${c.serial}` : `pass ${c.serial}`;
+        const activeP = c.desc.traits && descFn ? pipes.trimmed(tag, baseP, descFn) : baseP;
         pass.setPipeline(activeP);
         if (c.stencilRef != null && this._stencilActive) {
           pass.setStencilReference?.(c.stencilRef);
