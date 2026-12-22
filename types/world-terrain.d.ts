@@ -129,6 +129,7 @@ export interface CdlodVertexEval {
   morph: number;
   morphedGridX: number;
   morphedGridZ: number;
+  isSkirt?: boolean;
 }
 
 export interface CdlodTerrainStats {

@@ -1,5 +1,5 @@
 // @gelatin/engine/world/terrain — GPU CDLOD / Clipmap Streaming Terrain (`B8.1`)
-// Continuous vertex morphing (zero T-junctions), Float64 `FloatingOrigin64` coordinates,
+// Continuous vertex morphing with 1-texel height-tile borders and edge skirts, Float64 `FloatingOrigin64` coordinates,
 // `WorldStreamer`-compatible heightfield tile pyramid, RVT/VSM integration, live brush sculpting,
 // synced `getHeightAt(x, z)` for `PhysicsSector64`, and WebGL 2 / Software fallback mesh.
 // Exported via `@gelatin/engine/world/terrain` (`0 B` added to `@gelatin/engine/world`!).
@@ -76,7 +76,7 @@ function aabbIntersectsFrustum64(planes, ox, oy, oz, minX, minY, minZ, maxX, max
 }
 
 /**
- * Pure Float64 CDLOD quadtree patch selector (zero cracks, optional frustum culling).
+ * Pure Float64 CDLOD quadtree patch selector (optional frustum culling; paired with patch edge skirts to hide LOD border gaps).
  * Returns visible leaf patches ordered fine-to-coarse for front-to-back Early-Z efficiency.
  */
 export function selectCdlodPatches({
@@ -161,26 +161,39 @@ export function selectCdlodPatches({
 }
 
 /**
- * Pure CPU reference evaluation of CDLOD continuous vertex morphing matching `evalTerrainVertex` in WGSL bit-for-bit.
+ * Pure CPU reference evaluation of CDLOD continuous vertex morphing (and skirt drop) matching `evalTerrainVertex` in WGSL.
  */
 export function evaluateCdlodVertexCpu(gridX, gridZ, patch, camPos64, sampleHeightFn, tileResolution = 65) {
-  const invQ = 1 / Math.max(1, tileResolution - 1);
-  const uvBaseX = gridX * invQ;
-  const uvBaseZ = gridZ * invQ;
+  const q = Math.max(1, tileResolution - 1);
+  const invQ = 1 / q;
+  const isSkirt = gridX < -0.5 || gridX > q + 0.5 || gridZ < -0.5 || gridZ > q + 0.5;
+  const gx = Math.max(0, Math.min(q, gridX));
+  const gz = Math.max(0, Math.min(q, gridZ));
+  const uvBaseX = gx * invQ;
+  const uvBaseZ = gz * invQ;
   const baseX = patch.originX64 + uvBaseX * patch.size;
   const baseZ = patch.originZ64 + uvBaseZ * patch.size;
   const baseH = sampleHeightFn(baseX, baseZ);
   const dist = Math.hypot(baseX - camPos64[0], baseH - camPos64[1], baseZ - camPos64[2]);
   const t = Math.max(0, Math.min(1, (dist - patch.morphStart) / Math.max(patch.morphEnd - patch.morphStart, 1e-4)));
   const morph = t * t * (3 - 2 * t);
-  const snappedX = Math.floor(gridX * 0.5) * 2;
-  const snappedZ = Math.floor(gridZ * 0.5) * 2;
-  const mx = gridX + (snappedX - gridX) * morph;
-  const mz = gridZ + (snappedZ - gridZ) * morph;
+  const snappedX = Math.floor(gx * 0.5) * 2;
+  const snappedZ = Math.floor(gz * 0.5) * 2;
+  const mx = gx + (snappedX - gx) * morph;
+  const mz = gz + (snappedZ - gz) * morph;
   const wx = patch.originX64 + mx * invQ * patch.size;
   const wz = patch.originZ64 + mz * invQ * patch.size;
-  const wy = sampleHeightFn(wx, wz);
-  return { x: wx, y: wy, z: wz, morph, morphedGridX: mx, morphedGridZ: mz };
+  let wy = sampleHeightFn(wx, wz);
+  if (isSkirt) {
+    const cellSize = patch.size * invQ;
+    const step = Math.max(cellSize, 1e-4);
+    const dhdx = (sampleHeightFn(wx + step, wz) - sampleHeightFn(wx - step, wz)) / (2 * step);
+    const dhdz = (sampleHeightFn(wx, wz + step) - sampleHeightFn(wx, wz - step)) / (2 * step);
+    const edgeSlope = Math.min(Math.max(Math.abs(dhdx), Math.abs(dhdz)), 32.0);
+    const skirtDrop = Math.max(Math.max(cellSize * 3.0, 0.5), edgeSlope * cellSize * 4.0);
+    wy -= skirtDrop;
+  }
+  return { x: wx, y: wy, z: wz, morph, morphedGridX: mx, morphedGridZ: mz, isSkirt };
 }
 
 function normalizeHeightSource(source, worldSize, originX, originZ) {
@@ -188,11 +201,12 @@ function normalizeHeightSource(source, worldSize, originX, originZ) {
     return {
       kind: 'fn',
       sample: () => 0,
+      hasSample: true,
       loadTile: null,
     };
   }
   if (typeof source === 'function') {
-    return { kind: 'fn', sample: source, loadTile: null };
+    return { kind: 'fn', sample: source, hasSample: true, loadTile: null };
   }
   if (source instanceof Float32Array || Array.isArray(source)) {
     const side = Math.round(Math.sqrt(source.length));
@@ -213,13 +227,14 @@ function normalizeHeightSource(source, worldSize, originX, originZ) {
       const oz = source.originZ ?? originZ;
       return makeGridSampler(grid, cols, rows, sx, sz, ox, oz);
     }
+    const hasSample = typeof source.sample === 'function' || typeof source.heightAt === 'function';
     const sample = typeof source.sample === 'function'
       ? (x, z) => source.sample(x, z)
       : typeof source.heightAt === 'function'
         ? (x, z) => source.heightAt(x, z)
         : () => 0;
     const loadTile = typeof source.loadTile === 'function' ? (tx, tz, lod, sig) => source.loadTile(tx, tz, lod, sig) : null;
-    return { kind: loadTile ? 'stream' : 'fn', sample, loadTile };
+    return { kind: loadTile ? 'stream' : 'fn', sample, hasSample, loadTile };
   }
   throw new TypeError('createCdlodTerrain: heightSource must be a function, Float32Array, { heights }, { sample }, or { loadTile }.');
 }
@@ -229,6 +244,7 @@ function makeGridSampler(grid, cols, rows, sizeX, sizeZ, originX, originZ) {
   const invZ = (rows - 1) / Math.max(1e-6, sizeZ);
   return {
     kind: 'grid',
+    hasSample: true,
     loadTile: null,
     sample(x64, z64) {
       const fx = Math.max(0, Math.min(cols - 1, (x64 - originX) * invX));
@@ -276,9 +292,11 @@ export class CdlodTerrain {
     this.originX = Number(rawOrigin[0] ?? -this.worldSize * 0.5);
     this.originZ = Number(rawOrigin[1] ?? -this.worldSize * 0.5);
 
-    // Enforce odd resolution >= 5 so binary parent-grid snapping (2k) aligns seamlessly on boundaries.
+    // Enforce odd resolution >= 5 so binary parent-grid snapping (2k) aligns cleanly on boundaries.
     const rawRes = Math.max(5, Number(opts.tileResolution ?? CDLOD_DEFAULTS.tileResolution) | 0);
     this.tileResolution = (rawRes & 1) === 1 ? rawRes : rawRes + 1;
+    this.tileBorder = 1;
+    this.atlasResolution = this.tileResolution + 2;
     this.lodLevels = Math.max(1, Math.min(12, Number(opts.lodLevels ?? CDLOD_DEFAULTS.lodLevels) | 0));
     this.basePatchSize = opts.basePatchSize && opts.basePatchSize > 0
       ? Number(opts.basePatchSize)
@@ -346,7 +364,7 @@ export class CdlodTerrain {
           onBeforeRender: (origin64) => this._syncOriginToGpu(origin64),
         });
         for (const tile of this._tiles.values()) {
-          this._gpuPass.uploadHeightTile(tile.layer, tile.heights);
+          this._gpuPass.uploadHeightTile(tile.layer, tile.atlasHeights);
         }
         if (this._lastPatches.length > 0) {
           this._uploadLastPatchesToGpu();
@@ -429,6 +447,7 @@ export class CdlodTerrain {
     }
     if (bestTile) {
       const n = this.tileResolution;
+      const stride = this.atlasResolution;
       const maxIdx = n - 1;
       const u = Math.max(0, Math.min(1, (x - bestTile.originX64) / bestTile.size));
       const v = Math.max(0, Math.min(1, (z - bestTile.originZ64) / bestTile.size));
@@ -436,9 +455,9 @@ export class CdlodTerrain {
       const ix = Math.min(maxIdx - 1, fx | 0);
       const iz = Math.min(maxIdx - 1, fz | 0);
       const tx = fx - ix, tz = fz - iz;
-      const h = bestTile.heights;
-      const at = iz * n + ix;
-      const h00 = h[at], h10 = h[at + 1], h01 = h[at + n], h11 = h[at + n + 1];
+      const h = bestTile.atlasHeights;
+      const at = (iz + 1) * stride + (ix + 1);
+      const h00 = h[at], h10 = h[at + 1], h01 = h[at + stride], h11 = h[at + stride + 1];
       if (h00 > -1e19 && h10 > -1e19 && h01 > -1e19 && h11 > -1e19) {
         const interp = (h00 * (1 - tx) + h10 * tx) * (1 - tz) + (h01 * (1 - tx) + h11 * tx) * tz;
         return interp * this.heightScale;
@@ -516,16 +535,17 @@ export class CdlodTerrain {
     return {
       generateChunk: async (job) => {
         const { tx, tz, lod } = mapTileCoords(job);
-        const heights = await this._buildTileHeightsAsync(tx, tz, lod, job.signal);
-        return { heights, tx, tz, lod, byteLength: heights.byteLength };
+        const built = await this._buildTileHeightsAsync(tx, tz, lod, job.signal);
+        const heights = this._extractInteriorHeights(built.atlasHeights);
+        return { heights, atlasHeights: built.atlasHeights, borderSynthetic: built.borderSynthetic, tx, tz, lod, byteLength: heights.byteLength };
       },
       onCommitChunk: (record, legacyPayload) => {
         const payload = legacyPayload ?? record?.payload;
-        if (payload?.heights && !this._disposed) {
+        if ((payload?.atlasHeights || payload?.heights) && !this._disposed) {
           const tx = payload.tx ?? mapTileCoords(record).tx;
           const tz = payload.tz ?? mapTileCoords(record).tz;
           const lod = payload.lod ?? (record.lod | 0);
-          this._commitTileData(tx, tz, lod, payload.heights);
+          this._commitTileData(tx, tz, lod, payload.atlasHeights ?? payload.heights, Boolean(payload.borderSynthetic));
         }
       },
       onEvictChunk: (record) => {
@@ -559,22 +579,128 @@ export class CdlodTerrain {
     return tile;
   }
 
+  _extractInteriorHeights(atlasHeights) {
+    const n = this.tileResolution;
+    const a = this.atlasResolution;
+    if (atlasHeights.length === n * n) return Float32Array.from(atlasHeights);
+    const out = new Float32Array(n * n);
+    for (let iz = 0; iz < n; iz++) {
+      out.set(atlasHeights.subarray((iz + 1) * a + 1, (iz + 1) * a + 1 + n), iz * n);
+    }
+    return out;
+  }
+
   _sampleTileSync(tx, tz, lod) {
     const n = this.tileResolution;
+    const a = this.atlasResolution;
     const size = this.basePatchSize * Math.pow(2, lod);
     const ox = this.originX + tx * size;
     const oz = this.originZ + tz * size;
     const step = size / (n - 1);
-    const heights = new Float32Array(n * n);
-    for (let iz = 0; iz < n; iz++) {
-      const wz = oz + iz * step;
-      for (let ix = 0; ix < n; ix++) {
-        const wx = ox + ix * step;
+    const atlasHeights = new Float32Array(a * a);
+    for (let az = 0; az < a; az++) {
+      const wz = oz + (az - 1) * step;
+      for (let ax = 0; ax < a; ax++) {
+        const wx = ox + (ax - 1) * step;
         const base = this._evalBaseSample(wx, wz);
-        heights[iz * n + ix] = this._applyBrushesToPoint(base, wx, wz);
+        atlasHeights[az * a + ax] = this._applyBrushesToPoint(base, wx, wz);
       }
     }
-    return heights;
+    return atlasHeights;
+  }
+
+  _padUnborderedTile(rawNxN, tx, tz, lod) {
+    const n = this.tileResolution;
+    const a = this.atlasResolution;
+    const size = this.basePatchSize * Math.pow(2, lod);
+    const ox = this.originX + tx * size;
+    const oz = this.originZ + tz * size;
+    const step = size / (n - 1);
+    const atlas = new Float32Array(a * a);
+    for (let iz = 0; iz < n; iz++) {
+      atlas.set(rawNxN.subarray(iz * n, (iz + 1) * n), (iz + 1) * a + 1);
+    }
+    if (this._source.hasSample) {
+      const sampleBorder = (ax, az) => {
+        const wx = ox + (ax - 1) * step;
+        const wz = oz + (az - 1) * step;
+        return this._applyBrushesToPoint(this._evalBaseSample(wx, wz), wx, wz);
+      };
+      for (let ax = 0; ax < a; ax++) {
+        atlas[ax] = sampleBorder(ax, 0);
+        atlas[(a - 1) * a + ax] = sampleBorder(ax, a - 1);
+      }
+      for (let az = 1; az < a - 1; az++) {
+        atlas[az * a] = sampleBorder(0, az);
+        atlas[az * a + a - 1] = sampleBorder(a - 1, az);
+      }
+      return { atlasHeights: atlas, borderSynthetic: false };
+    }
+    const ext = (e, inner) => (e < -1e19 || inner < -1e19 ? e : 2 * e - inner);
+    for (let az = 1; az <= n; az++) {
+      const row = az * a;
+      atlas[row] = ext(atlas[row + 1], atlas[row + 2]);
+      atlas[row + n + 1] = ext(atlas[row + n], atlas[row + n - 1]);
+    }
+    for (let ax = 0; ax < a; ax++) {
+      atlas[ax] = ext(atlas[a + ax], atlas[2 * a + ax]);
+      atlas[(n + 1) * a + ax] = ext(atlas[n * a + ax], atlas[(n - 1) * a + ax]);
+    }
+    return { atlasHeights: atlas, borderSynthetic: true };
+  }
+
+  _stitchNeighborBorders(tile) {
+    const n = this.tileResolution;
+    const a = this.atlasResolution;
+    const h = tile.atlasHeights;
+    // Cardinal neighbors: exchange interior row/col (index 2 or n-1) into each other's 1-texel gutter (0 or n+1).
+    const cardinals = [
+      [-1, 0, 'x', 0, n - 1, n + 1, 2],
+      [1, 0, 'x', n + 1, 2, 0, n - 1],
+      [0, -1, 'z', 0, n - 1, n + 1, 2],
+      [0, 1, 'z', n + 1, 2, 0, n - 1],
+    ];
+    for (const [dx, dz, axis, myGutter, nbSrc, nbGutter, mySrc] of cardinals) {
+      const nb = this._tiles.get(tileKey(tile.tx + dx, tile.tz + dz, tile.lod));
+      if (!nb) continue;
+      const nh = nb.atlasHeights;
+      if (tile.borderSynthetic) {
+        if (axis === 'x') {
+          for (let az = 1; az <= n; az++) h[az * a + myGutter] = nh[az * a + nbSrc];
+        } else {
+          for (let ax = 1; ax <= n; ax++) h[myGutter * a + ax] = nh[nbSrc * a + ax];
+        }
+      }
+      if (nb.borderSynthetic) {
+        if (axis === 'x') {
+          for (let az = 1; az <= n; az++) nh[az * a + nbGutter] = h[az * a + mySrc];
+          this._gpuPass?.uploadHeightTile(nb.layer, nh, { x: nbGutter, y: 1, width: 1, height: n });
+        } else {
+          for (let ax = 1; ax <= n; ax++) nh[nbGutter * a + ax] = h[mySrc * a + ax];
+          this._gpuPass?.uploadHeightTile(nb.layer, nh, { x: 1, y: nbGutter, width: n, height: 1 });
+        }
+      }
+    }
+    // Diagonal corner neighbors
+    for (const dx of [-1, 1]) {
+      for (const dz of [-1, 1]) {
+        const nb = this._tiles.get(tileKey(tile.tx + dx, tile.tz + dz, tile.lod));
+        if (!nb) continue;
+        const myX = dx < 0 ? 0 : n + 1;
+        const myZ = dz < 0 ? 0 : n + 1;
+        const nbSrcX = dx < 0 ? n - 1 : 2;
+        const nbSrcZ = dz < 0 ? n - 1 : 2;
+        const nbX = dx < 0 ? n + 1 : 0;
+        const nbZ = dz < 0 ? n + 1 : 0;
+        const mySrcX = dx < 0 ? 2 : n - 1;
+        const mySrcZ = dz < 0 ? 2 : n - 1;
+        if (tile.borderSynthetic) h[myZ * a + myX] = nb.atlasHeights[nbSrcZ * a + nbSrcX];
+        if (nb.borderSynthetic) {
+          nb.atlasHeights[nbZ * a + nbX] = h[mySrcZ * a + mySrcX];
+          this._gpuPass?.uploadHeightTile(nb.layer, nb.atlasHeights, { x: nbX, y: nbZ, width: 1, height: 1 });
+        }
+      }
+    }
   }
 
   async _buildTileHeightsAsync(tx, tz, lod, signal) {
@@ -582,42 +708,64 @@ export class CdlodTerrain {
       const loaded = await this._source.loadTile(tx, tz, lod, signal);
       if (loaded) {
         const raw = loaded instanceof Float32Array ? loaded : (loaded.heights instanceof Float32Array ? loaded.heights : Float32Array.from(loaded.heights ?? loaded));
-        if (raw.length === this.tileResolution * this.tileResolution) {
-          const out = Float32Array.from(raw);
+        const n = this.tileResolution;
+        const a = this.atlasResolution;
+        const size = this.basePatchSize * Math.pow(2, lod);
+        const ox = this.originX + tx * size;
+        const oz = this.originZ + tz * size;
+        const step = size / (n - 1);
+        if (raw.length === a * a) {
+          const atlasHeights = Float32Array.from(raw);
           if (this._brushes.length > 0) {
-            const n = this.tileResolution;
-            const size = this.basePatchSize * Math.pow(2, lod);
-            const ox = this.originX + tx * size;
-            const oz = this.originZ + tz * size;
-            const step = size / (n - 1);
-            for (let iz = 0; iz < n; iz++) {
-              const wz = oz + iz * step;
-              for (let ix = 0; ix < n; ix++) {
-                out[iz * n + ix] = this._applyBrushesToPoint(out[iz * n + ix], ox + ix * step, wz);
+            for (let az = 0; az < a; az++) {
+              const wz = oz + (az - 1) * step;
+              for (let ax = 0; ax < a; ax++) {
+                atlasHeights[az * a + ax] = this._applyBrushesToPoint(atlasHeights[az * a + ax], ox + (ax - 1) * step, wz);
               }
             }
           }
-          return out;
+          return { atlasHeights, borderSynthetic: false };
+        }
+        if (raw.length === n * n) {
+          const interior = Float32Array.from(raw);
+          if (this._brushes.length > 0) {
+            for (let iz = 0; iz < n; iz++) {
+              const wz = oz + iz * step;
+              for (let ix = 0; ix < n; ix++) {
+                interior[iz * n + ix] = this._applyBrushesToPoint(interior[iz * n + ix], ox + ix * step, wz);
+              }
+            }
+          }
+          return this._padUnborderedTile(interior, tx, tz, lod);
         }
       }
     }
-    return this._sampleTileSync(tx, tz, lod);
+    return { atlasHeights: this._sampleTileSync(tx, tz, lod), borderSynthetic: false };
   }
 
-  _commitTileData(tx, tz, lod, heights) {
+  _commitTileData(tx, tz, lod, heightsOrBordered, borderSynthetic = false) {
     const key = tileKey(tx, tz, lod);
     const size = this.basePatchSize * Math.pow(2, lod);
     const ox = this.originX + tx * size;
     const oz = this.originZ + tz * size;
+    let atlasHeights = heightsOrBordered;
+    let synthetic = borderSynthetic;
+    if (heightsOrBordered.length === this.tileResolution * this.tileResolution) {
+      const padded = this._padUnborderedTile(heightsOrBordered, tx, tz, lod);
+      atlasHeights = padded.atlasHeights;
+      synthetic = padded.borderSynthetic;
+    }
     let tile = this._touchTile(key);
     if (!tile) {
       const layer = this._allocateLayer();
-      tile = { key, tx, tz, lod, layer, heights, originX64: ox, originZ64: oz, size };
+      tile = { key, tx, tz, lod, layer, atlasHeights, borderSynthetic: synthetic, originX64: ox, originZ64: oz, size };
       this._tiles.set(key, tile);
     } else {
-      tile.heights = heights;
+      tile.atlasHeights = atlasHeights;
+      tile.borderSynthetic = synthetic;
     }
-    this._gpuPass?.uploadHeightTile(tile.layer, tile.heights);
+    this._stitchNeighborBorders(tile);
+    this._gpuPass?.uploadHeightTile(tile.layer, tile.atlasHeights);
     return tile;
   }
 
@@ -630,9 +778,9 @@ export class CdlodTerrain {
       if (!this._loadingTiles.has(key)) {
         const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
         this._loadingTiles.set(key, ctrl);
-        this._buildTileHeightsAsync(patch.tx, patch.tz, patch.lod, ctrl?.signal).then((heights) => {
+        this._buildTileHeightsAsync(patch.tx, patch.tz, patch.lod, ctrl?.signal).then((built) => {
           this._loadingTiles.delete(key);
-          if (!this._disposed && heights) this._commitTileData(patch.tx, patch.tz, patch.lod, heights);
+          if (!this._disposed && built?.atlasHeights) this._commitTileData(patch.tx, patch.tz, patch.lod, built.atlasHeights, built.borderSynthetic);
         }).catch(() => {
           /* cancelled or failed async tile load falls back cleanly to coarser ancestor */
           this._loadingTiles.delete(key);
@@ -838,44 +986,46 @@ export class CdlodTerrain {
     this._brushes.push({ x, z, r, r2, invR, fn });
 
     const n = this.tileResolution;
+    const a = this.atlasResolution;
     const maxIdx = n - 1;
     let updatedTiles = 0;
     for (const tile of this._tiles.values()) {
+      const step = tile.size / maxIdx;
       const minX = tile.originX64, maxX = minX + tile.size;
       const minZ = tile.originZ64, maxZ = minZ + tile.size;
-      if (x + r < minX || x - r > maxX || z + r < minZ || z - r > maxZ) continue;
+      // Include the 1-texel border gutter so cross-tile normals stay continuous when sculpting on a seam.
+      if (x + r < minX - step || x - r > maxX + step || z + r < minZ - step || z - r > maxZ + step) continue;
 
-      const step = tile.size / maxIdx;
-      const ix0 = Math.max(0, Math.floor((x - r - minX) / step));
-      const ix1 = Math.min(maxIdx, Math.ceil((x + r - minX) / step));
-      const iz0 = Math.max(0, Math.floor((z - r - minZ) / step));
-      const iz1 = Math.min(maxIdx, Math.ceil((z + r - minZ) / step));
+      const ax0 = Math.max(0, Math.floor((x - r - minX) / step) + 1);
+      const ax1 = Math.min(a - 1, Math.ceil((x + r - minX) / step) + 1);
+      const az0 = Math.max(0, Math.floor((z - r - minZ) / step) + 1);
+      const az1 = Math.min(a - 1, Math.ceil((z + r - minZ) / step) + 1);
       let dirty = false;
-      for (let iz = iz0; iz <= iz1; iz++) {
-        const wz = minZ + iz * step;
+      for (let az = az0; az <= az1; az++) {
+        const wz = minZ + (az - 1) * step;
         const dz = wz - z;
         const dz2 = dz * dz;
-        for (let ix = ix0; ix <= ix1; ix++) {
-          const wx = minX + ix * step;
+        for (let ax = ax0; ax <= ax1; ax++) {
+          const wx = minX + (ax - 1) * step;
           const dx = wx - x;
           const d2 = dx * dx + dz2;
           if (d2 > r2) continue;
-          const idx = iz * n + ix;
-          const cur = tile.heights[idx];
+          const idx = az * a + ax;
+          const cur = tile.atlasHeights[idx];
           if (cur < -1e19) continue;
           const next = fn(cur, Math.sqrt(d2) * invR, wx, wz);
           if (Number.isFinite(next) && next !== cur) {
-            tile.heights[idx] = next;
+            tile.atlasHeights[idx] = next;
             dirty = true;
           }
         }
       }
       if (dirty) {
-        this._gpuPass?.uploadHeightTile(tile.layer, tile.heights, {
-          x: ix0,
-          y: iz0,
-          width: ix1 - ix0 + 1,
-          height: iz1 - iz0 + 1,
+        this._gpuPass?.uploadHeightTile(tile.layer, tile.atlasHeights, {
+          x: ax0,
+          y: az0,
+          width: ax1 - ax0 + 1,
+          height: az1 - az0 + 1,
         });
         updatedTiles++;
       }
@@ -940,12 +1090,13 @@ export class CdlodTerrain {
 
   getStats() {
     const quads = this.tileResolution - 1;
+    const trisPerPatch = this._gpuPass ? (this._gpuPass._grid.indexCount / 3) | 0 : (quads * quads + 4 * quads) * 2;
     return {
       patchCount: this._lastPatches.length,
       lodCounts: Array.from(this._lastLodCounts),
       residentTiles: this._tiles.size,
       atlasCapacity: this.atlasCapacity,
-      triangleCount: this._lastPatches.length * quads * quads * 2,
+      triangleCount: this._lastPatches.length * trisPerPatch,
       gpuUploads: this._gpuPass?.uploadCount ?? 0,
       rvtEnabled: this._rvtEnabled,
       vsmEnabled: this._vsmEnabled,
@@ -973,7 +1124,7 @@ export class CdlodTerrain {
   }
 }
 
-/** Create a crack-free CDLOD / clipmap streaming terrain wired to `FloatingOrigin64`, RVT, VSM, and `PhysicsSector64`. */
+/** Create a CDLOD / clipmap streaming terrain with 1-texel-bordered height tiles and patch edge skirts wired to `FloatingOrigin64`, RVT, VSM, and `PhysicsSector64`. */
 export function createCdlodTerrain(viewerOrRenderer = null, opts = {}) {
   return new CdlodTerrain(viewerOrRenderer, opts);
 }

@@ -1,6 +1,6 @@
 // @gelatin/engine/gpu/terrain-cdlod — Lazy WebGPU 1.0 CDLOD Continuous-Morphing Terrain Pass
-// Strict WebGPU 1.0 baseline (`r32float` height atlas with manual bilinear + analytic gradients,
-// zero T-junctions via Strugar continuous vertex morphing, CSM shadow reception, RVT/VSM depth write,
+// Strict WebGPU 1.0 baseline (`r32float` 1-texel-bordered height atlas with manual bilinear + seamless gradients,
+// Strugar continuous vertex morphing with patch edge skirts, CSM shadow reception, RVT/VSM depth write,
 // and direct-to-swapchain fast path). `0 B` in eager `/gpu` and `/world` bundles.
 import { warnOnce } from '../core/index.mjs';
 import { COMMON_WGSL, G0_F, SHD_OPAQUE_COMMON_WGSL, PBR_GROUP0_BINDINGS_WGSL, traitBits } from './pbr-include.mjs';
@@ -15,6 +15,7 @@ import {
 } from './extra-shaders.mjs';
 
 export const CDLOD_HOLE_SENTINEL = -1e30;
+export const CDLOD_TILE_BORDER = 1; // 1-texel gutter around each height tile for seamless cross-tile gradients
 export const CDLOD_PATCH_STRIDE_FLOATS = 12; // 48 bytes (3 x vec4f, 16-byte aligned)
 export const CDLOD_PATCH_STRIDE_BYTES = CDLOD_PATCH_STRIDE_FLOATS * 4;
 export const CDLOD_UNIFORM_BYTES = 80; // 5 x vec4f
@@ -66,22 +67,25 @@ struct HeightSample {
   hole: f32,
 };
 
-fn loadHeightTexel(tc: vec2i, maxIdx: i32, layer: i32) -> f32 {
-  let c = clamp(tc, vec2i(0), vec2i(maxIdx));
+fn loadHeightTexel(tc: vec2i, atlasMax: i32, layer: i32) -> f32 {
+  let c = clamp(tc, vec2i(0), vec2i(atlasMax));
   return textureLoad(heightAtlas, c, layer, 0).r;
 }
 
 fn sampleHeightTile(uv01: vec2f, tileRes: i32, layer: i32, tileWorldSpan: f32) -> HeightSample {
   let maxIdx = max(tileRes - 1, 1);
+  let atlasMax = tileRes + 1;
+  let b = vec2i(1);
   let fc = clamp(uv01, vec2f(0.0), vec2f(1.0)) * f32(maxIdx);
   let i0 = clamp(vec2i(floor(fc)), vec2i(0), vec2i(maxIdx));
   let i1 = min(i0 + vec2i(1), vec2i(maxIdx));
   let f = clamp(fc - vec2f(i0), vec2f(0.0), vec2f(1.0));
 
-  let h00 = loadHeightTexel(vec2i(i0.x, i0.y), maxIdx, layer);
-  let h10 = loadHeightTexel(vec2i(i1.x, i0.y), maxIdx, layer);
-  let h01 = loadHeightTexel(vec2i(i0.x, i1.y), maxIdx, layer);
-  let h11 = loadHeightTexel(vec2i(i1.x, i1.y), maxIdx, layer);
+  // Offset by +1 texel to skip the 1-texel border gutter around each tile.
+  let h00 = loadHeightTexel(vec2i(i0.x, i0.y) + b, atlasMax, layer);
+  let h10 = loadHeightTexel(vec2i(i1.x, i0.y) + b, atlasMax, layer);
+  let h01 = loadHeightTexel(vec2i(i0.x, i1.y) + b, atlasMax, layer);
+  let h11 = loadHeightTexel(vec2i(i1.x, i1.y) + b, atlasMax, layer);
 
   let isH00 = h00 < CDLOD_HOLE_THRESHOLD;
   let isH10 = h10 < CDLOD_HOLE_THRESHOLD;
@@ -102,25 +106,35 @@ fn sampleHeightTile(uv01: vec2f, tileRes: i32, layer: i32, tileWorldSpan: f32) -
 
   let h = mix(mix(s00, s10, f.x), mix(s01, s11, f.x), f.y);
 
-  let ic = clamp(vec2i(round(fc)), vec2i(0), vec2i(maxIdx));
-  let hL0 = loadHeightTexel(vec2i(max(ic.x - 1, 0), ic.y), maxIdx, layer);
-  let hR0 = loadHeightTexel(vec2i(min(ic.x + 1, maxIdx), ic.y), maxIdx, layer);
-  let hD0 = loadHeightTexel(vec2i(ic.x, max(ic.y - 1, 0)), maxIdx, layer);
-  let hU0 = loadHeightTexel(vec2i(ic.x, min(ic.y + 1, maxIdx)), maxIdx, layer);
-  let hL = select(hL0, h, hL0 < CDLOD_HOLE_THRESHOLD);
-  let hR = select(hR0, h, hR0 < CDLOD_HOLE_THRESHOLD);
-  let hD = select(hD0, h, hD0 < CDLOD_HOLE_THRESHOLD);
-  let hU = select(hU0, h, hU0 < CDLOD_HOLE_THRESHOLD);
+  // Central difference using the 1-texel border gutter: ac is always in [1..tileRes],
+  // so ac +/- 1 stays strictly inside [0..tileRes+1] with identical gradients across tile seams.
+  let ac = clamp(vec2i(round(fc)), vec2i(0), vec2i(maxIdx)) + b;
+  let hL0 = loadHeightTexel(vec2i(ac.x - 1, ac.y), atlasMax, layer);
+  let hR0 = loadHeightTexel(vec2i(ac.x + 1, ac.y), atlasMax, layer);
+  let hD0 = loadHeightTexel(vec2i(ac.x, ac.y - 1), atlasMax, layer);
+  let hU0 = loadHeightTexel(vec2i(ac.x, ac.y + 1), atlasMax, layer);
+  let holeL = hL0 < CDLOD_HOLE_THRESHOLD;
+  let holeR = hR0 < CDLOD_HOLE_THRESHOLD;
+  let holeD = hD0 < CDLOD_HOLE_THRESHOLD;
+  let holeU = hU0 < CDLOD_HOLE_THRESHOLD;
+  let hL = select(hL0, h, holeL);
+  let hR = select(hR0, h, holeR);
+  let hD = select(hD0, h, holeD);
+  let hU = select(hU0, h, holeU);
   let texStep = max(tileWorldSpan / f32(maxIdx), 1e-4);
-  let spanX = f32(max(min(ic.x + 1, maxIdx) - max(ic.x - 1, 0), 1)) * texStep;
-  let spanZ = f32(max(min(ic.y + 1, maxIdx) - max(ic.y - 1, 0), 1)) * texStep;
+  let spanX = select(2.0, 1.0, holeL != holeR) * texStep;
+  let spanZ = select(2.0, 1.0, holeD != holeU) * texStep;
   return HeightSample(h * u_terrain.gridParams.w, (hR - hL) * u_terrain.gridParams.w / spanX, (hU - hD) * u_terrain.gridParams.w / spanZ, select(0.0, 1.0, anyHole));
 }
 
-fn evalTerrainVertex(gridPos: vec2f, tp: TerrainPatchGpu) -> array<vec4f, 3> {
+fn evalTerrainVertex(rawGridPos: vec2f, tp: TerrainPatchGpu) -> array<vec4f, 3> {
+  let q = u_terrain.gridParams.x;
   let invQ = u_terrain.gridParams.y;
   let tileRes = i32(u_terrain.gridParams.z);
   let layer = max(i32(round(tp.morphMeta.z)), 0);
+  // Skirt vertices sit at -1 or q + 1 outside [0..q] and share their border vertex's morph & surface normal.
+  let isSkirt = rawGridPos.x < -0.5 || rawGridPos.x > q + 0.5 || rawGridPos.y < -0.5 || rawGridPos.y > q + 0.5;
+  let gridPos = clamp(rawGridPos, vec2f(0.0), vec2f(q));
   let uvBase = gridPos * invQ;
   let tileUvBase = tp.tileUvRect.xy + uvBase * tp.tileUvRect.zw;
   let tileSpan = tp.originScale.z / max(tp.tileUvRect.z, 1e-4);
@@ -141,9 +155,12 @@ fn evalTerrainVertex(gridPos: vec2f, tp: TerrainPatchGpu) -> array<vec4f, 3> {
   let tileUv = tp.tileUvRect.xy + uvMorphed * tp.tileUvRect.zw;
   let hs = sampleHeightTile(tileUv, tileRes, layer, tileSpan);
 
+  let cellSize = tp.originScale.z * invQ;
+  let edgeSlope = min(max(abs(hs.dhdx), abs(hs.dhdz)), 32.0);
+  let skirtDrop = select(0.0, max(max(cellSize * 3.0, 0.5), edgeSlope * cellSize * 4.0), isSkirt);
   let wp = vec3f(
     tp.originScale.x + uvMorphed.x * tp.originScale.z,
-    hs.h - tp.originScale.w,
+    hs.h - skirtDrop - tp.originScale.w,
     tp.originScale.y + uvMorphed.y * tp.originScale.z,
   );
   let wn = safeNormalize(vec3f(-hs.dhdx, 1.0, -hs.dhdz), vec3f(0.0, 1.0, 0.0));
@@ -392,13 +409,18 @@ export function buildCdlodTerrainFieldWgsl(fieldGraphOrMat, opts = {}) {
 
 /**
  * Build the shared unit CDLOD grid vertex (`vec2f(ix, iz)`) & uniform-diagonal index buffer.
- * Uniform diagonal `(v00, v01, v11) + (v00, v11, v10)` guarantees exact crack-free collapse
- * onto parent `lod + 1` edges under `floor(gridPos * 0.5) * 2.0` vertex morphing (zero flips!).
+ * Uniform diagonal `(v00, v01, v11) + (v00, v11, v10)` collapses cleanly onto parent `lod + 1`
+ * edges under `floor(gridPos * 0.5) * 2.0` vertex morphing (zero flips), and optional outward-facing
+ * CCW skirts on all 4 patch borders hide any vertical gaps between adjacent LOD levels.
  */
-export function buildCdlodGridBuffers(tileResolution = 65) {
+export function buildCdlodGridBuffers(tileResolution = 65, opts = null) {
   const n = Math.max(5, tileResolution | 0);
   const quads = n - 1;
-  const vertices = new Float32Array(n * n * 2);
+  const hasSkirts = opts?.skirts !== false;
+  const surfaceVertexCount = n * n;
+  const skirtVertexCount = hasSkirts ? 4 * n : 0;
+  const vertexCount = surfaceVertexCount + skirtVertexCount;
+  const vertices = new Float32Array(vertexCount * 2);
   let vp = 0;
   for (let iz = 0; iz < n; iz++) {
     for (let ix = 0; ix < n; ix++) {
@@ -406,8 +428,21 @@ export function buildCdlodGridBuffers(tileResolution = 65) {
       vertices[vp++] = iz;
     }
   }
-  const indexCount = quads * quads * 6;
-  const useU16 = n * n <= 65535;
+  const baseN = surfaceVertexCount;
+  const baseS = baseN + n;
+  const baseW = baseS + n;
+  const baseE = baseW + n;
+  if (hasSkirts) {
+    // North (iz = 0 -> -1), South (iz = quads -> quads + 1), West (ix = 0 -> -1), East (ix = quads -> quads + 1)
+    for (let ix = 0; ix < n; ix++) { vertices[vp++] = ix; vertices[vp++] = -1; }
+    for (let ix = 0; ix < n; ix++) { vertices[vp++] = ix; vertices[vp++] = quads + 1; }
+    for (let iz = 0; iz < n; iz++) { vertices[vp++] = -1; vertices[vp++] = iz; }
+    for (let iz = 0; iz < n; iz++) { vertices[vp++] = quads + 1; vertices[vp++] = iz; }
+  }
+  const surfaceIndexCount = quads * quads * 6;
+  const skirtIndexCount = hasSkirts ? 4 * quads * 6 : 0;
+  const indexCount = surfaceIndexCount + skirtIndexCount;
+  const useU16 = vertexCount <= 65535;
   const indices = useU16 ? new Uint16Array(indexCount) : new Uint32Array(indexCount);
   let ip = 0;
   for (let iz = 0; iz < quads; iz++) {
@@ -420,10 +455,41 @@ export function buildCdlodGridBuffers(tileResolution = 65) {
       indices[ip++] = v00; indices[ip++] = v11; indices[ip++] = v10;
     }
   }
+  if (hasSkirts) {
+    // North (-Z outward CCW): (T0, T1, B1), (T0, B1, B0)
+    for (let ix = 0; ix < quads; ix++) {
+      const t0 = ix, t1 = ix + 1, b0 = baseN + ix, b1 = b0 + 1;
+      indices[ip++] = t0; indices[ip++] = t1; indices[ip++] = b1;
+      indices[ip++] = t0; indices[ip++] = b1; indices[ip++] = b0;
+    }
+    // South (+Z outward CCW): (T0, B0, B1), (T0, B1, T1)
+    for (let ix = 0; ix < quads; ix++) {
+      const t0 = quads * n + ix, t1 = t0 + 1, b0 = baseS + ix, b1 = b0 + 1;
+      indices[ip++] = t0; indices[ip++] = b0; indices[ip++] = b1;
+      indices[ip++] = t0; indices[ip++] = b1; indices[ip++] = t1;
+    }
+    // West (-X outward CCW): (T0, B0, B1), (T0, B1, T1)
+    for (let iz = 0; iz < quads; iz++) {
+      const t0 = iz * n, t1 = t0 + n, b0 = baseW + iz, b1 = b0 + 1;
+      indices[ip++] = t0; indices[ip++] = b0; indices[ip++] = b1;
+      indices[ip++] = t0; indices[ip++] = b1; indices[ip++] = t1;
+    }
+    // East (+X outward CCW): (T0, T1, B1), (T0, B1, B0)
+    for (let iz = 0; iz < quads; iz++) {
+      const t0 = iz * n + quads, t1 = t0 + n, b0 = baseE + iz, b1 = b0 + 1;
+      indices[ip++] = t0; indices[ip++] = t1; indices[ip++] = b1;
+      indices[ip++] = t0; indices[ip++] = b1; indices[ip++] = b0;
+    }
+  }
   return {
     tileResolution: n,
     quads,
-    vertexCount: n * n,
+    hasSkirts,
+    surfaceVertexCount,
+    skirtVertexCount,
+    vertexCount,
+    surfaceIndexCount,
+    skirtIndexCount,
     indexCount,
     indexFormat: useU16 ? 'uint16' : 'uint32',
     vertices,
@@ -442,6 +508,8 @@ export class CdlodTerrainGpuPass {
     this.device = renderer?.device ?? null;
     this.id = String(opts.id ?? 'cdlod-terrain');
     this.tileResolution = Math.max(5, opts.tileResolution ?? 65);
+    this.tileBorder = CDLOD_TILE_BORDER;
+    this.atlasResolution = this.tileResolution + 2 * this.tileBorder;
     this.atlasCapacity = Math.max(1, Math.min(256, opts.atlasCapacity ?? 128));
     this.maxPatches = Math.max(64, opts.maxPatches ?? 512);
     this.castShadow = opts.castShadow !== false;
@@ -869,7 +937,7 @@ export class CdlodTerrainGpuPass {
     this._patchBuf = d.createBuffer({ label: `${this.id}-patches`, size: this.maxPatches * CDLOD_PATCH_STRIDE_BYTES, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
     this._heightAtlas = d.createTexture({
       label: `${this.id}-height-atlas`,
-      size: [this.tileResolution, this.tileResolution, this.atlasCapacity],
+      size: [this.atlasResolution, this.atlasResolution, this.atlasCapacity],
       format: 'r32float',
       usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
     });
@@ -920,28 +988,50 @@ export class CdlodTerrainGpuPass {
     }
   }
 
-  /** Upload a full height tile (`Float32Array(tileRes * tileRes)`) or dirty sub-rect into atlas `layer`. */
+  /** Upload a full bordered height tile (`Float32Array((tileRes+2)^2)` or legacy `tileRes^2`) or dirty sub-rect into atlas `layer`. */
   uploadHeightTile(layer, dataF32, rect = null) {
     if (this._disposed || !this.device || !this._heightAtlas) return false;
     if (layer < 0 || layer >= this.atlasCapacity) return false;
     const n = this.tileResolution;
-    const x0 = rect ? Math.max(0, Math.min(n - 1, rect.x | 0)) : 0;
-    const y0 = rect ? Math.max(0, Math.min(n - 1, rect.y | 0)) : 0;
-    const w = rect ? Math.max(1, Math.min(n - x0, rect.width | 0)) : n;
-    const h = rect ? Math.max(1, Math.min(n - y0, rect.height | 0)) : n;
+    const a = this.atlasResolution;
+    let srcData = dataF32;
+    let useRect = rect;
+    if (dataF32.length === n * n && a === n + 2) {
+      // Pad legacy unbordered N*N callers into (N+2)*(N+2) with hole-safe linear edge extrapolation.
+      const padded = new Float32Array(a * a);
+      for (let iz = 0; iz < n; iz++) {
+        padded.set(dataF32.subarray(iz * n, (iz + 1) * n), (iz + 1) * a + 1);
+      }
+      const ext = (e, inner) => (e < -1e19 || inner < -1e19 ? e : 2 * e - inner);
+      for (let iz = 1; iz <= n; iz++) {
+        const row = iz * a;
+        padded[row] = ext(padded[row + 1], padded[row + 2]);
+        padded[row + n + 1] = ext(padded[row + n], padded[row + n - 1]);
+      }
+      for (let ax = 0; ax < a; ax++) {
+        padded[ax] = ext(padded[a + ax], padded[2 * a + ax]);
+        padded[(n + 1) * a + ax] = ext(padded[n * a + ax], padded[(n - 1) * a + ax]);
+      }
+      srcData = padded;
+      useRect = null;
+    }
+    const x0 = useRect ? Math.max(0, Math.min(a - 1, useRect.x | 0)) : 0;
+    const y0 = useRect ? Math.max(0, Math.min(a - 1, useRect.y | 0)) : 0;
+    const w = useRect ? Math.max(1, Math.min(a - x0, useRect.width | 0)) : a;
+    const h = useRect ? Math.max(1, Math.min(a - y0, useRect.height | 0)) : a;
     const bytesPerRow = w * 4;
-    if (!rect || (x0 === 0 && y0 === 0 && w === n && h === n)) {
+    if (!useRect || (x0 === 0 && y0 === 0 && w === a && h === a)) {
       this.device.queue.writeTexture(
         { texture: this._heightAtlas, origin: [0, 0, layer] },
-        dataF32,
-        { bytesPerRow: n * 4, rowsPerImage: n },
-        [n, n, 1],
+        srcData,
+        { bytesPerRow: a * 4, rowsPerImage: a },
+        [a, a, 1],
       );
     } else {
       const sub = new Float32Array(w * h);
       for (let row = 0; row < h; row++) {
-        const srcOff = (y0 + row) * n + x0;
-        sub.set(dataF32.subarray(srcOff, srcOff + w), row * w);
+        const srcOff = (y0 + row) * a + x0;
+        sub.set(srcData.subarray(srcOff, srcOff + w), row * w);
       }
       this.device.queue.writeTexture(
         { texture: this._heightAtlas, origin: [x0, y0, layer] },
