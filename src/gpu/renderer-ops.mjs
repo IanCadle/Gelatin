@@ -2848,12 +2848,39 @@ export function bootResourcesOp(r, d, s) {
   r._lightsDirty = true; r._localShadows = 0; r._prevViewProj = null;
 }
 
+// The unused final uniform record carries a conservative box for short
+// local-light lists. Only a negative range marks a box. spotExtra.w stays
+// zero so the record is also a disabled lamp to every other shader.
+function packUniformLightBounds(data, count) {
+  if (count >= MAX_UNIFORM_LIGHTS) return;
+  const base = (MAX_UNIFORM_LIGHTS - 1) * 16;
+  data.fill(0, base, base + 8);
+  if (count < 2) return;
+  let x0 = Infinity, y0 = Infinity, z0 = Infinity, x1 = -Infinity, y1 = -Infinity, z1 = -Infinity;
+  for (let i = 0; i < count * 16; i += 16) {
+    if (data[i + 15] < 0.5) continue;
+    if (data[i + 15] > 1.5) return; // Directional illumination has no finite range.
+    // Use the same rebased f32 positions and minimum radius as evPtFast.
+    // Expand outwards to cover rounding in the box, difference and dot product.
+    const x = data[i], y = data[i + 1], z = data[i + 2], range = Math.max(data[i + 3], 0.25);
+    const scale = Math.max(Math.abs(x), Math.abs(y), Math.abs(z), range);
+    if (!(scale < 1e19)) return; // Unrepresentable or unsafe f32 squared distance.
+    const reach = range + scale * 2e-6;
+    x0 = Math.min(x0, x - reach); y0 = Math.min(y0, y - reach); z0 = Math.min(z0, z - reach);
+    x1 = Math.max(x1, x + reach); y1 = Math.max(y1, y + reach); z1 = Math.max(z1, z + reach);
+  }
+  if (x0 === Infinity) return;
+  data[base] = x0; data[base + 1] = y0; data[base + 2] = z0; data[base + 3] = -1;
+  data[base + 4] = x1; data[base + 5] = y1; data[base + 6] = z1;
+}
+
 /** Cold `_writeLights()` moved to lazy `renderer-ops.mjs` (runs synchronously via `opsMod`). */
 export function writeLightsOp(r, localShadowSize = 512) {
   const { lights, shadows, environment } = r._settings, q = r.device.queue;
   r._lightsDirty = false;
   const prevLocal = r._localShadows;
   r._localShadows = packLights(lights, shadows, r._lightData, r._lightMatrices, r._rteOrigin, r._localShadowMasks);
+  packUniformLightBounds(r._lightData, lights.length);
   if ((prevLocal === 0) !== (r._localShadows === 0)) r._syncSimpleFlags();
   if (r._localShadows) {
     if (!r._localShadowSlices) {

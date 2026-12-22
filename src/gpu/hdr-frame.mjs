@@ -307,11 +307,17 @@ export function bindHdrGroups(r, { g, part, frame, materials, ext, main, xA, xO,
   const postDepth = msaa === 1 && d1xView && (!rt.d || (rt.d.sampleCount ?? 1) === 1) ? d1xView : rt.odv;
   const aoDepth = rt.odv ?? postDepth;
   const bloomView = rt.bOutv ?? rt.b0v;
-  const blur = (slot, view) => g('sb', frame, view, aoDepth, part(blurBuffer, slot, SSAO_BLUR_UNIFORM_BYTES), clm);
+  const blur = (slot, view, depth = aoDepth) => g('sb', frame, view, depth, part(blurBuffer, slot, SSAO_BLUR_UNIFORM_BYTES), clm);
   bg.tr = rt.ocv && aoDepth ? g('tr', frame, materials, rt.ocv, aoDepth, clm, sun, sCmp, envSrc.envView, envSrc.sampler, ...lights, main.albedoView, main.ormView, rep, xA, xO, ext, matrices, local) : null;
   bg.water = oceanSrc ? g('water', { buffer: oceanSrc.waterUniBuf }, oceanSrc.linSmp, oceanSrc.anisoSmp, oceanSrc.dispView, oceanSrc.slopeView, oceanSrc.foamView, shoreView ?? oceanSrc.shoreView, oceanSrc.causticView) : null;
   bg.occlusion = aoDepth ? { behind: g('sg', frame, aoDepth, rt.ocv ?? rt.hv, clm), all: g('sg', frame, aoDepth, rt.hv, clm) } : null;
   bg.blur = aoDepth ? [blur(0, rt.sAv), blur(1, rt.sBv)] : null;
+  // Keep both sets: snapshots can stay allocated across frames that don't populate them.
+  bg.directAo = r.opts.gpuCull === 'bounds' && !r._stencilActive && msaa === 1 && d1xView && postDepth === d1xView ? {
+    depth: postDepth, color: rt.hv,
+    all: aoDepth === postDepth ? bg.occlusion.all : g('sg', frame, postDepth, rt.hv, clm),
+    blur: aoDepth === postDepth ? bg.blur : [blur(0, rt.sAv, postDepth), blur(1, rt.sBv, postDepth)],
+  } : null;
   bg.ssr = rt.ssrv && postDepth ? g('ssr', frame, rt.hv, postDepth, clm) : null;
   bg.ssrBlur = rt.ssrv && rt.ssrBv && postDepth ? [
     g('sb', frame, rt.ssrv, postDepth, part(blurBuffer, 0, SSAO_BLUR_UNIFORM_BYTES), clm),
@@ -341,8 +347,14 @@ export function renderHdrPath(r, c) {
   const ssssOn = Boolean(!r._aside && smooth && r._ssss && r._worldHasSsss?.() && rt.ssssDiffv && rt.ssssTmpv && r._stencilActive);
   const needsDepth = seeThrough || ao || ssr || taa || s.contactShadows || ssssOn || r._depthRequests > 0 || r._motionRequests > 0 || r._visProviders.size > 0 || Boolean(r._preLightingHook) || Boolean(r._oceanIfft) || worldDepth || customNeedsDepth || Boolean(ext?.needsDepth);
   const needTrBg = lists.water.length > 0 || lists.glass.length > 0;
-  // Split `needOcCopy` from `needOdCopy`: SSAO-only (`ssgi: false`) with wboit/blend skips `rgba16float` `h -> oc` copy completely (`P0-5`)!
-  const captureOpq = Boolean(rt.oc && (needTrBg || (s.ssgi && seeThrough) || customNeedsOpq || Boolean(r._preLightingHook) || Boolean(ext?.needsOpaqueColor)));
+  // AO and its bilateral blur run before blend/WBOIT. Sample the stored opaque
+  // attachments directly only when no intervening pass needs the snapshots.
+  const directAo = ao && r.opts.gpuCull === 'bounds' && !msaa && !r._stencilActive && !needTrBg
+    && !hasCustom && !computes.length && !ext && !r._preLightingHook && !r._visProviders.size
+    && !r._oceanIfft && !worldDepth && !vsmOn && !rvtOn && !s.contactShadows && !r._strands?.hasActive
+    && !r._depthRequests && !r._motionRequests && !(r._motionPass && rt.mvv) && !r._aside && !viewport
+    && bg.directAo && bg.directAo.depth === (rt.dDepthV ?? rt.dv) && bg.directAo.color === rt.hv;
+  const captureOpq = Boolean(rt.oc && (needTrBg || (s.ssgi && seeThrough && !directAo) || customNeedsOpq || Boolean(r._preLightingHook) || Boolean(ext?.needsOpaqueColor)));
   const drsActive = !viewport && !r._aside && (r._drsScale ?? 1) < 0.999;
   const drsW = drsActive ? (width >= 2 ? Math.max(2, Math.round(width * r._drsScale) & ~1) : 1) : width;
   const drsH = drsActive ? (height >= 2 ? Math.max(2, Math.round(height * r._drsScale) & ~1) : 1) : height;
@@ -400,6 +412,9 @@ export function renderHdrPath(r, c) {
           t.setVertexBuffer(0, r._world.vertexBuffer); t.setVertexBuffer(1, r._world.extraBuffer);
           let curP = null, curFmt = null, zc = 0;
           for (const it of lists.main) {
+            // Thin detail contributes little to occlusion. Its normal opaque
+            // draw still tests and writes depth with the same full mesh.
+            if (r.opts.gpuCull === 'bounds' && it.mesh?.source?.depthPrepass === false) continue;
             const dp = zPipe(it, inBundle);
             if (!dp) continue;
             const fmt = it.mesh.indexFormat ?? 'uint32';
@@ -411,7 +426,7 @@ export function renderHdrPath(r, c) {
           return zc;
         };
         const hasPendingPipe = lists.main.some((it) => zEligible(it, true) && !zPipe(it, true));
-        if (typeof r.device.createRenderBundleEncoder === 'function' && pipes.depthOnlyBundles !== false && !ex && !hasPendingPipe) {
+        if (r.opts.gpuCull !== 'bounds' && typeof r.device.createRenderBundleEncoder === 'function' && pipes.depthOnlyBundles !== false && !ex && !hasPendingPipe) {
           const zKey = `${camMask}:${hasGlobalClip ? 1 : 0}`;
           let cached = r._bundles.zPre?.get(zKey);
           if (!cached) {
@@ -502,7 +517,7 @@ export function renderHdrPath(r, c) {
   const size = [drsW, drsH, 1], fullSize = [width, height, 1];
   // When msaa === 1 and only TAA/SSR/postProcess need depth (no water/glass/AO/contact/preLighting/inline depth reads), read rt.dDepthV directly — skip the 8.3 MB depth copy!
   const inlineDepthCustom = r._working('render').some((x) => x.needsDepth && (x.stage === 'postOpaque' || x.stage === 'transparent'));
-  const needOdCopy = Boolean(rt.od && needsDepth && (msaa || needTrBg || ao || ssssOn || Boolean(ext?.xegtaoView) || s.contactShadows || vsmOn || rvtOn || activeVis.length > 0 || Boolean(r._preLightingHook) || worldDepth || inlineDepthCustom || Boolean(ext?.needsDepth) || (stOn && (r._motionRequests > 0 || ssr || taa))));
+  const needOdCopy = Boolean(rt.od && needsDepth && (msaa || needTrBg || (ao && !directAo) || ssssOn || Boolean(ext?.xegtaoView) || s.contactShadows || vsmOn || rvtOn || activeVis.length > 0 || Boolean(r._preLightingHook) || worldDepth || inlineDepthCustom || Boolean(ext?.needsDepth) || (stOn && (r._motionRequests > 0 || ssr || taa))));
   if (needOdCopy) {
     if (msaa) {
       const p = enc.beginRenderPass({ label: 'depth-resolve', colorAttachments: [], depthStencilAttachment: { view: rt.odv, depthClearValue: 0, depthLoadOp: 'clear', depthStoreOp: 'store' } });
@@ -527,7 +542,7 @@ export function renderHdrPath(r, c) {
   const d1xView = rt.dDepthV ?? rt.dv;
   const postDepth = !msaa && d1xView && (!rt.d || (rt.d.sampleCount ?? 1) === 1) ? d1xView : rt.odv;
   const postDepthTex = (needOdCopy && rt.od) ? rt.od : (!msaa && !stOn && rt.d ? rt.d : (rt.od ?? null));
-  const aoDepth = rt.odv ?? postDepth;
+  const aoDepth = directAo ? postDepth : (rt.odv ?? postDepth);
   if (worldDepth) r._worldPasses.encodePostDepth(enc, c.ctx, aoDepth, drsW, drsH);
   if (captureOpq && msaa) enc.copyTextureToTexture({ texture: rt.oc }, { texture: rt.h }, size);
   let tdResolved = false;
@@ -621,9 +636,11 @@ export function renderHdrPath(r, c) {
     const aoR8 = !s.ssgi && rt.sA?.format === 'r8unorm';
     const sGenPipe = aoR8 ? 'sGenR8' : 'sGen', sBlrPipe = aoR8 ? 'sBlrR8' : 'sBlr';
     const [hw, hh] = r._halves[0];
-    calls += fullscreenPass(r, enc, rt.sAv, sGenPipe, (seeThrough && s.ssgi && rt.ocv) ? bg.occlusion.behind : bg.occlusion.all, 'clear', drsHalfVp, hw, hh, 'ssao-gen', 'aoMain')
-      + fullscreenPass(r, enc, rt.sBv, sBlrPipe, bg.blur[0], 'clear', drsHalfVp, hw, hh, 'ssao-blur-0', 'aoPrefilter')
-      + fullscreenPass(r, enc, rt.sAv, sBlrPipe, bg.blur[1], 'clear', drsHalfVp, hw, hh, 'ssao-blur-1', 'aoDenoise');
+    const source = directAo ? bg.directAo.all : (seeThrough && s.ssgi && rt.ocv) ? bg.occlusion.behind : bg.occlusion.all;
+    const blur = directAo ? bg.directAo.blur : bg.blur;
+    calls += fullscreenPass(r, enc, rt.sAv, sGenPipe, source, 'clear', drsHalfVp, hw, hh, 'ssao-gen', 'aoMain')
+      + fullscreenPass(r, enc, rt.sBv, sBlrPipe, blur[0], 'clear', drsHalfVp, hw, hh, 'ssao-blur-0', 'aoPrefilter')
+      + fullscreenPass(r, enc, rt.sAv, sBlrPipe, blur[1], 'clear', drsHalfVp, hw, hh, 'ssao-blur-1', 'aoDenoise');
   }
   const hasStrandWboit = Boolean(r._strands?.hasSoftTips);
   const hasWboit = (lists.wboit?.length > 0) || hasStrandWboit;
@@ -661,7 +678,7 @@ export function renderHdrPath(r, c) {
     });
     applyDrsVp(p);
     const sortEye = r._eye64 ?? eye;
-    if (bg.tr) {
+    if (bg.tr && !directAo) {
       p.setBindGroup(0, bg.tr);
       if (lists.water.length && bg.water) {
         if (!r._oceanIfft && r._oceanFallback) r._oceanFallback.syncRte?.(r.device, r._rteActive ? r._rteOrigin : null);
@@ -686,7 +703,7 @@ export function renderHdrPath(r, c) {
           { view: rt.wbRv, clearValue: { r: 1, g: 1, b: 1, a: 1 }, loadOp: 'clear', storeOp: 'store' },
         ],
         depthStencilAttachment: pipes.depthOnlyBundles === false
-          ? { view: wboitDepthView, depthLoadOp: 'load', depthStoreOp: 'discard', ...(stOn ? { stencilLoadOp: 'load', stencilStoreOp: 'discard' } : null) }
+          ? { view: wboitDepthView, depthLoadOp: 'load', depthStoreOp: directAo ? 'store' : 'discard', ...(stOn ? { stencilLoadOp: 'load', stencilStoreOp: 'discard' } : null) }
           : { view: wboitDepthView, depthReadOnly: true, ...(stOn ? { stencilReadOnly: true } : null) },
       });
       applyDrsVp(wp);

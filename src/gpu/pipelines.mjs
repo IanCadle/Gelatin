@@ -6,6 +6,7 @@ import { SHADOW_WGSL, SHADOW_OPAQUE_WGSL, SKY_WGSL, PBR_MESH_WGSL, PBR_DIRECT_ME
 
 const HDRI_TRAIT_BIT = traitBits({ HDRI: true }), KHR_EXT_BIT = traitBits({ KHR_EXT: true }), CLIP_TRAIT_BIT = traitBits({ CLIP: true }), LIGHTMAP_BIT = traitBits({ LIGHTMAP: true }), LIGHT_EXT_BIT = traitBits({ LIGHT_EXT: true });
 const TRIM_FS_RE = /^fs_(pbr|sky|meshlet|glass|wboit_accum|shadow_catcher)/;
+const MATERIAL_BITS = /* @__PURE__ */ traitBits({ ANISO: 1, COAT: 1, SSS: 1, PICTURES: 1, TRIPLANAR: 1, KHR_EXT: 1 });
 const TRAIT_SPAN = 4294967296;
 /** Integer pipeline-key span per shader name (`2^38`): `_key()` packs and `_evictFieldKey()` unpacks with this one constant. */
 export const KEY_SPAN = 274877906944;
@@ -241,7 +242,11 @@ export class Pipelines {
     this.composites = new Map(); this.rtts = new Map(); this.fields = new Map(); this.ownerOf = new Map();
   }
 
-  _clearCaches() { this.small.clear(); this._lastTrimmed.clear(); this._stateVariants.clear(); }
+  _clearCaches() {
+    this.small.clear(); this._lastTrimmed.clear(); this._stateVariants.clear(); this._failedMaterialKeys?.clear();
+    const q = this._deferredMaterials;
+    if (q) { q.jobs.clear(); q.generation++; }
+  }
   setDdgiWgsl(wgsl = '') { if (this.ddgiWgsl !== wgsl) { this.ddgiWgsl = wgsl; this._clearCaches(); } }
   setLightmapInjector(fn) { if (this._lmInject !== fn) { this._lmInject = fn; this._clearCaches(); } }
   setLightExtInjector(fn) { if (this._lxInject !== fn) { this._lxInject = fn; this._clearCaches(); } }
@@ -433,8 +438,9 @@ export class Pipelines {
     })).then(() => undefined);
   }
 
-  _compileTrim(k, key, traits, fallbackStart) {
+  _compileTrim(k, key, traits, fallbackStart, local = false) {
     const sv = this._sunVisActive, eff = this._effTraits(k, traits);
+    const background = local && this._deferredMaterials, generation = background?.generation;
     const p = (async () => {
       if (!(await this._ensureDescribed(k))) { this.building.delete(key); return; }
       const lean = sv ? null : this._leanDesc(k, this.described[k], traits);
@@ -443,15 +449,21 @@ export class Pipelines {
       const target = lean ?? (canTrim ? trimDesc(desc, eff) : desc);
       const made = this.tagPipeline(await this.device.createRenderPipelineAsync(target), target.layout);
       await this._probeDepthBundle(target, made);
+      if (background && (generation !== background.generation || !background.live())) { this.building.delete(key); return; }
       this.small.set(key, made);
-      if (this._sunVisActive === sv) {
+      if (!local && this._sunVisActive === sv) {
         this._lastTrimmed.set(k, made);
         if (!canTrim && !lean) this.ready.set(k, made);
       }
-      this.building.delete(key); this.onReady();
+      this.building.delete(key);
+      // Bounds draws never use these specializations in a render bundle.
+      // Avoid rebuilding the entire shadow and depth cache for each arrival.
+      if (background) background.onReady();
+      else this.onReady();
     })().catch((e) => {
       this.building.delete(key);
       console.warn(`[Gelatin] The short version of the shader "${k}" does not compile, falling back: ${e.message}`);
+      if (local && generation === background?.generation) (this._failedMaterialKeys ??= new Set()).add(key);
       return fallbackStart ? this.start([k]) : undefined;
     });
     this.building.set(key, p);
@@ -464,6 +476,55 @@ export class Pipelines {
       const key = this._key(k, traits);
       return this.small.has(key) ? null : (this.building.get(key) ?? this._compileTrim(k, key, traits, true));
     })).then(() => undefined);
+  }
+
+  deferMaterials({ live, resumed, onReady }) {
+    this._deferredMaterials = { live, resumed, onReady, jobs: new Map(), busy: false, generation: 0 };
+  }
+
+  // One asynchronous specialization at a time, yielding between jobs. Only
+  // draws made after resume enqueue work, so loading views never fill the queue.
+  _scheduleMaterial(q) {
+    if (q.busy || !q.jobs.size || !q.live()) return;
+    q.busy = true;
+    const run = async () => {
+      try {
+        if (!q.live()) { q.jobs.clear(); return; }
+        for (const [key, { k, traits, scene }] of q.jobs) {
+          q.jobs.delete(key);
+          if (scene !== this.traits || key !== this._key(k, traits) || this.small.has(key)
+              || this.building.has(key) || this._failedMaterialKeys?.has(key)) continue;
+          await this._compileTrim(k, key, traits, false, true);
+          break;
+        }
+      } finally {
+        q.busy = false;
+        this._scheduleMaterial(q);
+      }
+    };
+    if (typeof globalThis.requestIdleCallback === 'function') globalThis.requestIdleCallback(run, { timeout: 250 });
+    else setTimeout(run, 16);
+  }
+
+  /** Single-material opaque draws can omit features belonging only to other
+   * materials. Keep the scene variant as the fallback for mixed draws and
+   * during compilation. Lighting, clip planes and pass features stay global. */
+  useMaterial(k, m, mesh) {
+    if (this.traits < 0 || m?.localTraits == null || mesh?.source?.tangents?.length) return this.use(k);
+    const q = this._deferredMaterials;
+    if (q && !q.resumed()) return this.use(k);
+    const traits = this.traits & (~MATERIAL_BITS | m.localTraits);
+    if (traits === this.traits) return this.use(k);
+    const key = this._key(k, traits), exact = this.small.get(key);
+    if (exact) return exact;
+    if (!this.building.has(key) && !this._failedMaterialKeys?.has(key)) {
+      if (!q) this._compileTrim(k, key, traits, false, true);
+      else if (q.jobs.get(key)?.scene !== this.traits) {
+        q.jobs.set(key, { k, traits, scene: this.traits });
+        this._scheduleMaterial(q);
+      }
+    }
+    return this.use(k);
   }
 
   /** The same for what can be left out of a frame: never rejects. */

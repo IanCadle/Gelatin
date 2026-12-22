@@ -7,7 +7,7 @@ import { createScene, geom } from '../src/index.mjs';
 install();
 const camera = { eye: [0, 3, 6], target: [0, 0, 0], up: [0, 1, 0], near: .03, far: 100 };
 
-for (const [label, gpuCull, useBundles] of [['direct', false, false], ['bundle', false, true], ['culler', true, false]]) test(`DRS matches depth prepass and opaque raster bounds (${label})`, async () => {
+for (const gpuCull of ['bounds', false, true]) test(`DRS matches depth prepass and opaque raster bounds (gpuCull=${gpuCull})`, async () => {
   const scene = createScene('outdoor');
   scene.add('solid', geom.sphere(.56, 8, 6), { color: '#cc8' });
   for (let i = 0; i < 9; i++) scene.addLight({ pos: [0, i + 1, 0], intensity: .1, range: 3 });
@@ -24,14 +24,12 @@ for (const [label, gpuCull, useBundles] of [['direct', false, false], ['bundle',
       await new Promise(resolve => setImmediate(resolve));
       await r.whenReady();
     }
-    if (useBundles) {
+    if (gpuCull === false) {
       r.device.createRenderBundleEncoder = () => ({
         setPipeline() {}, setBindGroup() {}, setVertexBuffer() {}, setIndexBuffer() {}, drawIndexed() {},
         finish() { return {}; },
       });
       r._pipes.depthOnlyBundles = true;
-    } else if (gpuCull === false) {
-      r._pipes.depthOnlyBundles = false;
     }
     r._selectionIds = new Set(['solid']);
     r._selectionPass = {
@@ -62,7 +60,7 @@ for (const [label, gpuCull, useBundles] of [['direct', false, false], ['bundle',
       r.render(camera, scale, { force: true });
       const [z, opaque] = captures;
       assert.equal(opaque?.label, 'hdr-opaque');
-      if (useBundles) assert.ok(z.bundle);
+      if (gpuCull === false) assert.ok(z.bundle);
       if (gpuCull === true) assert.equal(z.label, 'cull-z-prepass');
       assert.deepEqual(opaque.vp, scale === 1 ? undefined : [0, 0, w, h, 0, 1]);
       assert.deepEqual(opaque.sc, scale === 1 ? undefined : [0, 0, w, h]);

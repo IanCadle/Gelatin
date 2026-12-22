@@ -38,8 +38,7 @@ console.log('\n=== Whole entries, every export in use, without what they load la
 for (const [name, entry, limit] of [
   ['@gelatin/engine', 'index', 190], // v4.0 hygiene guardrail: geom, field, constraints, IR, 5-kernel WASM loader
   ['@gelatin/engine/viewer', 'viewer/index', 24],
-  ['@gelatin/engine/gpu', 'gpu/index', 78], // v4.0 + 0.4d: raised from 75 -> 78 KB (measured 75.73 KB + ~2 KB) for fixed-sun focus/landscape WGSL & per-layer shadow reuse
-
+  ['@gelatin/engine/gpu', 'gpu/index', 81], // v4.0 + 0.4d/0.4h: raised 78 -> 81 KB (measured 78.49 KB + ~2.5 KB) for batch-cull.mjs, per-material specialization & deferred variants
   ['@gelatin/engine/gltf', 'gltf/index', 55], // v4.0: HDR KTX2, meshopt COLOR, variants, animation_pointer, node_visibility (BasisU/Zstd lazy)
   ['@gelatin/engine/anim', 'anim/index', 28], // v4.0: inertialization, additive layers, bone masks, root motion, DQS, FABRIK
   ['@gelatin/engine/fx', 'fx/index', 24], // v4.0: analytical curl + compaction + depth fade + Sabine/Eyring room reverb + HRTF budget + occlusion

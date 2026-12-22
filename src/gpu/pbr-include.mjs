@@ -485,7 +485,10 @@ let bp=prepBrdf(al,rg,mt,an,cc,s0,shn,F0,nv,cr,shC,shR,shM,irK,irF,Nc,nvC,ccF0);
 var dR=evalBrdfFast(N,T,B,V,sd,dot(N,sd),bp)*(u_frame.sunColorAmb.rgb*(u_frame.sunDirPower.w*sh));
 if(G4_BOXES&&u_frame.modeParams.x==5u&&u_frame.hdriParams.w<=0.75){dR+=evalBoxes(N,T,B,V,bp);}
 let tl=min(u_frame.modeParams.z,256u);
-if(!G4_LAMPS){}else if(!G4_MANY_LAMPS||tl<=8u){for(var li=0u;li<tl;li++){dR+=evPtFast(u_frame.lights[li],wp,Ng,N,T,B,V,bp,rS);}}
+if(!G4_LAMPS){}else if(!G4_MANY_LAMPS||tl<=8u){
+let lo=u_frame.lights[7].posRange;
+if(tl<2u||tl>=8u||lo.w!=-1.0||(all(wp>=lo.xyz)&&all(wp<=u_frame.lights[7].colorPower.xyz))){
+for(var li=0u;li<tl;li++){dR+=evPtFast(u_frame.lights[li],wp,Ng,N,T,B,V,bp,rS);}}}
 else{let uv=clamp(i.clip.xy*u_frame.viewport.zw,vec2f(0.0),vec2f(0.999999));let zn=max(u_frame.camRightNear.w,0.01);let zf0=max(u_frame.camUpFar.w,zn+1.0);let lz=rzLin(i.clip.z,zn,zf0);let m0=clusterGrid[4608u];let m1=clusterGrid[4609u];
 let z0=bitcast<f32>(m0.x);let z1=bitcast<f32>(m0.y);let uM=z1>z0&&z0>=0.005;let zb=select(zn,z0,uM);let zf=select(zf0,z1,uM);let zs=select(31.0/log(max(zf/max(zb,0.01),1.001)),bitcast<f32>(m1.x),uM);
 if(!uM||m1.y!=0u||lz<=zf){let cz=select(min(1u+u32(max(log(max(lz/max(zb,0.01),1.0))*zs,0.0)),31u),0u,lz<zb);let cl=clusterGrid[min(u32(uv.x*16.0),15u)+min(u32(uv.y*9.0),8u)*16u+cz*144u];let cn=min(cl.y,64u);for(var ci=0u;ci<cn;ci++){dR+=evPtFast(clusterLights[clusterIndices[cl.x+ci]],wp,Ng,N,T,B,V,bp,rS);}}}
