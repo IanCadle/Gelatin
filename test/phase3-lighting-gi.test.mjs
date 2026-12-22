@@ -221,12 +221,12 @@ test('Phase 3 + 4A: Honest deferred hooks warn with 0 allocs, while all live Pha
   const scene = createScene({ preset: 'studio', bloomStrength: 0 });
   scene.add('floor', geom.plane(10, 10), { color: '#777' });
   scene.add('hero', geom.sphere(1, 16, 12), { color: '#e65533', roughness: 0.35 }, { pos: [0, 1, 0] });
-  scene.addGiVolume?.({ id: 'room', min: [-4, 0, -4], max: [4, 4, 4], counts: [2, 2, 2] });
   const warned = [];
   const origWarn = console.warn;
   console.warn = (...args) => { warned.push(args.join(' ')); };
   let deferredRes, memBefore;
   try {
+    scene.addGiVolume?.({ id: 'room', min: [-4, 0, -4], max: [4, 4, 4], counts: [2, 2, 2] });
     await r.setScene(scene);
     // Remaining deferred hook (legacy non-DDGI setGI) warns honestly, returns null, allocates 0 GPU bytes, and does NOT force HDR!
     memBefore = memory(dev).bytes;

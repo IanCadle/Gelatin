@@ -539,6 +539,7 @@ export interface WebGpuCinemaRendererOptions {
   ssgi?: boolean;
   ssr?: boolean;
   taa?: boolean;
+  /** Shadow mode (`true`/`false` for standard CSM, or experimental `'vsm'` / VSM config which warns once; prefer `shadows: true` with optional `shadowBounds`). */
   shadows?: boolean | 'vsm' | Record<string, unknown>;
   contactShadows?: boolean;
   /** Optional fixed world-space sun shadow volume (`SunShadowBounds`); `null` uses camera-fitted CSM. */
@@ -558,7 +559,7 @@ export interface WebGpuCinemaRendererOptions {
   xegtao?: boolean | Record<string, unknown>;
   froxelFog?: boolean | Record<string, unknown>;
   gi?: 'ddgi' | 'off' | boolean | Record<string, unknown>;
-  /** Runtime Virtual Texturing (RVT) for large procedural terrain/world blending. */
+  /** Experimental Runtime Virtual Texturing (RVT) overlay (warns once: repaints upward-facing surfaces without a per-object mask and wipes out normal shadows/lamp light; prefer standard PBR or `defineMaterial()`). */
   rvt?: boolean | Record<string, unknown>;
   /** Atmosphere backend (`'planet'` for orbital Hillaire multi-scattering atmosphere). */
   atmosphere?: 'planet' | 'legacy' | Record<string, unknown>;
@@ -571,13 +572,16 @@ export interface WebGpuCinemaRendererOptions {
   areaLights?: readonly AreaLightDesc[] | readonly AreaLightEntry[];
   dof?: boolean | Record<string, unknown>;
   reflectionProbes?: readonly Record<string, unknown>[];
+  /** Currently has no effect (warns once; standard `ssr: true` runs). */
   ssrVndf?: boolean | Record<string, unknown>;
   preSkin?: boolean | Record<string, unknown>;
   style?: SceneStyleInput;
   oceanIfft?: boolean | Record<string, unknown>;
   wboit?: boolean;
   preLightingHook?: PreLightingHook | null;
+  /** Experimental option not yet wired into live lamp shadows (warns once; renderer still uses the fixed 12-slice local shadow array with `shadows: true`). */
   localShadowAtlas?: boolean | Record<string, unknown>;
+  /** Physical camera exposure settings; warns once when computed exposure falls below the renderer's `0.05` floor. */
   cameraExposure?: Record<string, unknown>;
   /** Force baseline WebGPU 1.0 path with all optional accelerators disabled (Policy R1 CI toggle). */
   forceBaseline?: boolean;
