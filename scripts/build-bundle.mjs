@@ -38,11 +38,12 @@ console.log('\n=== Whole entries, every export in use, without what they load la
 for (const [name, entry, limit] of [
   ['@gelatin/engine', 'index', 190], // v4.0 hygiene guardrail: geom, field, constraints, IR, 5-kernel WASM loader
   ['@gelatin/engine/viewer', 'viewer/index', 24],
-  ['@gelatin/engine/gpu', 'gpu/index', 77], // v4.0: lazy code-split Phase 3/4A passes; raised 75->77 KB in 0.4a (measured 75.09 KB + ~2 KB per Section 1.6)
+  ['@gelatin/engine/gpu', 'gpu/index', 78], // v4.0 + 0.4d: raised from 75 -> 78 KB (measured 75.73 KB + ~2 KB) for fixed-sun focus/landscape WGSL & per-layer shadow reuse
+
   ['@gelatin/engine/gltf', 'gltf/index', 55], // v4.0: HDR KTX2, meshopt COLOR, variants, animation_pointer, node_visibility (BasisU/Zstd lazy)
   ['@gelatin/engine/anim', 'anim/index', 28], // v4.0: inertialization, additive layers, bone masks, root motion, DQS, FABRIK
   ['@gelatin/engine/fx', 'fx/index', 24], // v4.0: analytical curl + compaction + depth fade + Sabine/Eyring room reverb + HRTF budget + occlusion
-  ['@gelatin/engine/meshlet', 'meshlet/public', 55], // v4.0: CLOD DAG + 8-way BVH + workgroup Hi-Z (VisBuffer & DAG streaming lazy)
+  ['@gelatin/engine/meshlet', 'meshlet/public', 58], // v4.0 + 0.4d: raised from 55 -> 58 KB (measured 55.63 KB + ~2 KB) for shared fixed-sun PBR_HDR include
   ['@gelatin/engine/world', 'world/index', 55], // v1.4: FloatingOrigin64, WorldStreamer, VSM, RVT, Planetary Atmosphere, Cascaded DDGI, SW Raster, DAG Streamer
   ['@gelatin/engine/sim', 'sim/index', 48], // v4.0: 16-bin SAH BVH, GJK-Ray, DynamicAABBTree, verifyWalkability, XPBD drapeCloth/dropToRest
   ['@gelatin/engine/bake', 'bake/public', 120], // v4.0: whole entry includes offline IR/meshlet/CWBVH baker (visitor loadSceneSnapshot is measured below)

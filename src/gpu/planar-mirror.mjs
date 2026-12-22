@@ -233,6 +233,7 @@ export class PlanarMirrorManager {
       transform: o.transform ?? null,
       resolutionScale: clamp(Number(o.resolutionScale ?? 0.5), 0.125, 1.0),
       format: o.format === 'rgba8unorm' ? 'rgba8unorm' : 'rgba16float',
+      opaqueOnly: o.opaqueOnly === true,
       mipmaps: o.mipmaps != null ? Boolean(o.mipmaps) : rough > 0.02,
       roughness: rough,
       normalDistortion: Math.max(0, Number(o.normalDistortion ?? 0)),
@@ -275,29 +276,20 @@ export class PlanarMirrorManager {
     const excludeSet = new Set(cfg.excludeIds);
     if (entry.ownsObject) excludeSet.add(entry.id);
 
-    // Grazing-angle guard: switch from oblique projection skew to Wave 5 fragment clipPlanes when cosAngle < 0.08!
-    const savedClips = !posed.useOblique ? r._clipPlanes : undefined;
-    if (!posed.useOblique) {
-      const merged = savedClips ? [...savedClips.slice(0, 5), posed.clipPlane] : [posed.clipPlane];
-      r.setClipPlanes(merged);
-    }
-    let tex = null;
-    try {
-      tex = r.renderToTexture(posed.camera, time, {
-        width: w,
-        height: h,
-        texture: entry.texture,
-        format: cfg.format,
-        mipmaps: cfg.mipmaps,
-        clipPlane: posed.useOblique ? posed.clipPlane : null,
-        excludeIds: excludeSet.size ? excludeSet : null,
-        layerMask: cfg.layerMask,
-      });
-    } finally {
-      if (!posed.useOblique) {
-        r.setClipPlanes(savedClips ?? []);
-      }
-    }
+    // Clip this capture only. setClipPlanes() also discards the sun and lamp shadow maps, which
+    // redrew every one of them twice for each capture taken with a level gaze.
+    const tex = r.renderToTexture(posed.camera, time, {
+      width: w,
+      height: h,
+      texture: entry.texture,
+      format: cfg.format,
+      opaqueOnly: cfg.opaqueOnly,
+      mipmaps: cfg.mipmaps,
+      clipPlane: posed.useOblique ? posed.clipPlane : null,
+      clipPlanes: posed.useOblique ? null : [...(r._clipPlanes ?? []).slice(0, 5), posed.clipPlane],
+      excludeIds: excludeSet.size ? excludeSet : null,
+      layerMask: cfg.layerMask,
+    });
     if (!tex) return false;
 
     const texChanged = tex !== entry.texture;

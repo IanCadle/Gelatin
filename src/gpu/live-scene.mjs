@@ -93,6 +93,8 @@ export class LiveScene {
     this.hasRenderOrder = this.hasCustomLayers = false;
     this.pickLayerMasksVersion = 1;
     this.shadowVersion = 1;
+    this._transformVersion = this._globalShadowVersion = this.shadowVersion;
+    this._movedLayers = new Float64Array(32);
   }
 
   fill() {
@@ -328,7 +330,7 @@ export class LiveScene {
     let s = this.skins.get(source);
     if (!s) {
       const pose = jointsOf(source);
-      s = { source, users: 0, joints: Math.max(1, source.jointCount ?? source.joints?.length ?? (pose ? Math.floor(pose.length / 16) : 64)), _lastPose: pose?.length ? Float32Array.from(pose) : null };
+      s = { source, users: 0, wearers: new Set(), joints: Math.max(1, source.jointCount ?? source.joints?.length ?? (pose ? Math.floor(pose.length / 16) : 64)), _lastPose: pose?.length ? Float32Array.from(pose) : null };
       this.skins.set(source, s); this.openSkin(s);
     }
     return s;
@@ -337,7 +339,9 @@ export class LiveScene {
   useSkin(r, source) {
     const old = r.skin;
     r.skin = source && this.skinOf(source);
-    if (r.skin) r.skin.users++;
+    if (old === r.skin) return;
+    if (r.skin) { r.skin.users++; r.skin.wearers.add(r); }
+    if (old) old.wearers.delete(r);
     if (old && --old.users <= 0) { this.skins.delete(old.source); this.closeSkin(old); }
   }
 
@@ -367,7 +371,14 @@ export class LiveScene {
       else lp.set(pose);
     }
     if (kept !== pose) { if (kept?.length >= pose.length) for (let k = 0; k < pose.length; k++) kept[k] = pose[k]; else source.jointMatrices = Float32Array.from(pose); }
-    if (s) { this.posed(s); this.shadowVersion++; }
+    if (s) {
+      this.posed(s);
+      // A pose changes only the shadow receivers whose light sees a caster
+      // wearing this palette. The palette may also drive hidden meshes.
+      let mask = 0;
+      for (const user of s.wearers) if (user.visible && user.castShadow) mask |= user.layerMask;
+      if (mask) this.movedCaster(mask);
+    }
     return true;
   }
 
@@ -472,8 +483,29 @@ export class LiveScene {
     if (r.castShadow) { this.boundsDirty = true; this.shadowVersion++; }
   }
 
-  growShadowBox(x0, y0, z0, x1, y1, z1) {
-    this.shadowVersion++;
+  // The sun and bounds consumers still observe every revision. Remember
+  // the newest transform on each layer so separately cached lamp faces
+  // can skip unrelated moves, even across multiple frames or captures.
+  movedCaster(mask) {
+    if (this._transformVersion !== this.shadowVersion) this._globalShadowVersion = this.shadowVersion;
+    this._transformVersion = ++this.shadowVersion;
+    for (let bits = mask >>> 0; bits; bits &= bits - 1) {
+      this._movedLayers[31 - Math.clz32(bits & -bits)] = this.shadowVersion;
+    }
+  }
+
+  // Any other edit increments shadowVersion directly. A gap either here
+  // or before a subsequent move invalidates all older lamp projections.
+  unchangedCasterLayers(version, mask) {
+    if (this._transformVersion !== this.shadowVersion || version < this._globalShadowVersion || version > this.shadowVersion) return false;
+    for (let bits = mask >>> 0; bits; bits &= bits - 1) {
+      if (this._movedLayers[31 - Math.clz32(bits & -bits)] > version) return false;
+    }
+    return true;
+  }
+
+  growShadowBox(x0, y0, z0, x1, y1, z1, mask = 0xffffffff) {
+    this.movedCaster(mask);
     if (this.boundsDirty) return;
     const box = this.box;
     if (!box || this.records.size < 64) { this.boundsDirty = true; return; }
@@ -487,14 +519,14 @@ export class LiveScene {
     if (moveRecordFast(r, tm)) {
       subs(r, (s) => { s.center = r.center; s.radius = r.radius; this.movedFast(s); });
       this.movedFast(r);
-      if (r.visible && r.castShadow) { const c = r.center, q = r.radius; this.growShadowBox(c[0] - q, c[1] - q, c[2] - q, c[0] + q, c[1] + q, c[2] + q); }
+      if (r.visible && r.castShadow) { const c = r.center, q = r.radius; this.growShadowBox(c[0] - q, c[1] - q, c[2] - q, c[0] + q, c[1] + q, c[2] + q, r.layerMask); }
       return true;
     }
     const was = r.mirrored;
     try { moveRecord(r, tm); } catch (e) { return refuse(`${e.message} The object was not moved.`); }
     subs(r, (s) => { s.mirrored = r.mirrored; s.center = r.center; s.radius = r.radius; this.moved(s, r.mirrored !== was); });
     this.moved(r, r.mirrored !== was);
-    if (r.visible && r.castShadow) { this.boundsDirty = true; this.shadowVersion++; }
+    if (r.visible && r.castShadow) { this.boundsDirty = true; this.movedCaster(r.layerMask); }
     return true;
   }
 
@@ -503,7 +535,7 @@ export class LiveScene {
     if (!moveRecordPosOnly(r, x, y, z)) return refuse(`The transform of "${r.id}" needs finite [x, y, z] numbers.`);
     subs(r, (s) => { s.center = r.center; s.radius = r.radius; this.movedFast(s); });
     this.movedFast(r);
-    if (r.visible && r.castShadow) { const c = r.center, q = r.radius; this.growShadowBox(c[0] - q, c[1] - q, c[2] - q, c[0] + q, c[1] + q, c[2] + q); }
+    if (r.visible && r.castShadow) { const c = r.center, q = r.radius; this.growShadowBox(c[0] - q, c[1] - q, c[2] - q, c[0] + q, c[1] + q, c[2] + q, r.layerMask); }
     return true;
   }
 
@@ -536,6 +568,7 @@ export class LiveScene {
     const v = (m ?? 1) >>> 0;
     if (r.layerMask === v) return true;
     r.layerMask = r.obj.layerMask = v;
+    if (r.castShadow) this.shadowVersion++;
     if (v !== 1) this.hasCustomLayers = true;
     this.pickLayerMasksVersion++;
     subs(r, (s) => { s.layerMask = v; s.group = null; });

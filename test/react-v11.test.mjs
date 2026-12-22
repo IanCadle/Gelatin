@@ -36,7 +36,7 @@ function makeMockReact() {
   };
 }
 
-test('react v1.1.0: GelatinCanvas forwards all 9 v4.0 MountViewerOptions and never leaks them onto <div>', async () => {
+test('react v1.1.0: GelatinCanvas forwards all tested MountViewerOptions and never leaks them onto <div>', async () => {
   const react = makeMockReact();
   const { GelatinCanvas } = createGelatinReact(react);
 
@@ -53,6 +53,7 @@ test('react v1.1.0: GelatinCanvas forwards all 9 v4.0 MountViewerOptions and nev
     grid: { size: 20, divisions: 20 },
     forceBaseline: true,
     gpuCull: false,
+    shadowRefreshMs: 20,
     recoveryBackoffMs: 750,
     maxFieldPipelines: 12,
     onDeviceLostPermanent,
@@ -76,7 +77,7 @@ test('react v1.1.0: GelatinCanvas forwards all 9 v4.0 MountViewerOptions and nev
     assert.equal(el.props.className, 'viewport-box');
     assert.equal(el.props['data-testid'], 'g4-canvas');
 
-    // None of the 9 v4.0 viewer options may leak onto DOM <div> props
+    // None of the viewer options may leak onto DOM <div> props
     for (const key of Object.keys(v4Props)) {
       assert.equal(Object.hasOwn(el.props, key), false, `Expected "${key}" NOT to leak onto <div> props`);
     }
@@ -89,6 +90,7 @@ test('react v1.1.0: GelatinCanvas forwards all 9 v4.0 MountViewerOptions and nev
 
     assert.equal(captured.length, 1);
     const forwarded = captured[0].opts;
+    assert.equal(forwarded.shadowRefreshMs, 20);
     assert.equal(forwarded.drs, true);
     assert.equal(forwarded.targetFrameMs, 16.6);
     assert.deepEqual(forwarded.grid, { size: 20, divisions: 20 });

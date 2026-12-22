@@ -611,6 +611,13 @@ export interface Softbox {
 
 /** Fixed world-space orthographic sun shadow volume (sphere or rectangular frustum). */
 export interface SunShadowBounds {
+  /** Optional [world X, world Z, radius] fade on a fixed WebGPU map.
+   * Keep the circle inside the projection. Moving this focus does not move the map. */
+  focus?: Vec3Input;
+  /** Fixed second WebGPU cascade outside focus. Use a stable object and static
+   * shadow layers. After editing their geometry call invalidateSunShadow().
+   * Camera motion, near caster edits and changes of focus reuse this atlas. */
+  landscape?: { center: Vec3Input; radius: number; back?: number; near?: number; far?: number; layerMask?: number };
   /** World-space focus point in metres (defaults to `[0, 0, 0]`). */
   center?: Vec3Input;
   /** Half-width in metres for a square frustum (ignored when `left`/`right`/`bottom`/`top` are set). */
@@ -802,11 +809,15 @@ export interface SceneObjectEntry {
 }
 
 export interface SceneScatterOptions {
+  layerMask?: number;
+  renderOrder?: number;
   name?: string;
   pickId?: number;
   boundsRadius?: number;
   /** Metres; 0 (the default) draws at any distance. */
   maxDistance?: number;
+  /** WebGPU shadow visibility mask. Defaults to the camera layerMask. */
+  shadowLayerMask?: number;
   castShadow?: boolean;
   visible?: boolean;
   userData?: unknown;
@@ -832,6 +843,8 @@ export interface SceneScatterEntry {
   count: number;
   boundsRadius: number;
   maxDistance: number;
+  /** WebGPU shadow visibility mask. Defaults to the camera layerMask. */
+  shadowLayerMask?: number;
   castShadow: boolean;
   visible: boolean;
   userData?: unknown;

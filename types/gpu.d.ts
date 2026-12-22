@@ -219,6 +219,9 @@ export interface PlanarMirrorOptions {
   /** Offscreen reflection target resolution scale in `[0.125, 1.0]` (default `0.5`). */
   resolutionScale?: number;
   format?: 'rgba16float' | 'rgba8unorm';
+  /** Capture opaque meshes, scatter and sky in linear HDR without transparency or post effects.
+   * Requires rgba16float, MSAA 1 and no stencil. Other modes use the regular capture. Default false. */
+  opaqueOnly?: boolean;
   /** Generate GPU mipmaps for roughness-based glossy reflection blur (default `roughness > 0.02`). */
   mipmaps?: boolean;
   /** Surface roughness in `[0, 1]` driving mipmap blur level (default `0`). */
@@ -587,6 +590,8 @@ export interface WebGpuCinemaRendererOptions {
   forceBaseline?: boolean;
   /** Force automatic GPU compute frustum/Hi-Z culling + `drawIndexedIndirect` regardless of scene object count. */
   gpuCull?: boolean;
+  /** Minimum interval for fixed sun map updates from moving objects. Default 0. */
+  shadowRefreshMs?: number;
   /** Exponential-backoff delays (ms) for TDR device-loss recovery (default `[200, 600, 1500]`). */
   recoveryBackoffMs?: readonly number[];
   /** Maximum cached custom field material pipelines before LRU eviction. */
@@ -1141,6 +1146,9 @@ export interface RenderToTextureOptions {
   texture?: ExternalTextureSource | GpuRenderToTextureHandle | null;
   /** Color target format (`'rgba8unorm'` default, or `'rgba16float'` for linear HDR reflections). */
   format?: 'rgba8unorm' | 'rgba16float' | string;
+  /** Draw only opaque meshes, scatter and sky for single-target rgba16float with MSAA 1 and no stencil.
+   * Other configurations use the regular capture. Default false. */
+  opaqueOnly?: boolean;
   /** Generate full mipmap chain on GPU after rendering (default `false`). */
   mipmaps?: boolean;
   /** Optional world-space oblique near clip plane `[nx, ny, nz, d]` keeping `dot(N, P) + d >= 0`. */

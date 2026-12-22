@@ -5,7 +5,7 @@ import { extractReversedZFrustumPlanes } from './frustum.mjs';
 import { shadowSphere, sunAreas, sunMatrix } from './sun-shadow.mjs';
 import { traitBits, rememberShaderCode } from './pbr-include.mjs';
 import { hasLightExt, MAX_LOCAL_SHADOWS, MAX_UNIFORM_LIGHTS, packLights } from './light-pack.mjs';
-import { hasCustomRenderState } from './pipelines.mjs';
+import { bindPipelineGroups23, hasCustomRenderState } from './pipelines.mjs';
 import { CLUSTER_COUNT, CLUSTER_MAX_LIGHTS, FRAME_UNIFORM_BYTES, MAX_CLUSTER_LIGHTS } from './shaders-core.mjs';
 import { bakeReflectionProbesOp, runMrtRtt, runRenderToCubemapOp } from './cubemap-probes.mjs';
 
@@ -255,6 +255,14 @@ export function renderLocalShadowsOp(r, enc, ctx) {
   const w = r._world, lists = w.lists, pipes = r._pipes, mats = r._lightMatrices;
   const ox = r._rteActive ? r._rteOrigin[0] : 0, oy = r._rteActive ? r._rteOrigin[1] : 0, oz = r._rteActive ? r._rteOrigin[2] : 0;
   const shVer = w.shadowVersion;
+  // A change to a wind material does not bump shadowVersion. Check the
+  // potentially moving layers once, before any per-light frustum work.
+  const hasDeformer = r._working('compute').some((c) => c.deformsShadowCasters);
+  let windMask = 0;
+  for (const it of lists.shadow) if (it.n && it.hasWind) windMask |= it.layerMask ?? 1;
+  for (const sc of w.scatter) {
+    if (!sc.hidden && sc.castShadow && sc.material?.look?.wind > 0.001) windMask |= sc.obj?.shadowLayerMask ?? sc.layerMask ?? 1;
+  }
   let calls = 0, allLocalReady = true;
   for (let k = 0; k < count; k++) {
     let entry = cache[k];
@@ -265,23 +273,28 @@ export function renderLocalShadowsOp(r, enc, ctx) {
     for (let i = 0; !matChanged && i < 16; i++) {
       if (Math.abs(mats[off + i] - entry.mat[i]) > 1e-6) { matChanged = true; break; }
     }
+    const cached = entry.valid && !matChanged && !r._localShadowInvalid && !entry.dynamic && !hasDeformer
+      && (entry.shadowVer === shVer || w.unchangedCasterLayers?.(entry.shadowVer, sliceMask));
+    if (cached && !(windMask & sliceMask)) {
+      r._shadowStats.localCacheHits++;
+      continue;
+    }
     if (matChanged) {
       for (let i = 0; i < 16; i++) entry.mat[i] = mats[off + i];
       entry.layerMask = sliceMask;
       extractReversedZFrustumPlanes(entry.mat, entry.planes);
     }
-    const hasDeformer = r._working('compute').some((c) => c.deformsShadowCasters);
     const { culled, hasDynamic: itemDyn } = filterShadowItemsOp(r, lists.shadow, entry.planes, r._shVisTmp, sliceMask);
     let hasDynamic = itemDyn || hasDeformer;
     if (!hasDynamic && w.scatter.length) {
       for (let i = 0; i < w.scatter.length; i++) {
         const sc = w.scatter[i];
-        if (!sc.hidden && sc.castShadow && sc.material?.look?.wind > 0.001 && scatterInFrustumOp(sc, entry.planes, ox, oy, oz)) {
+        if (!sc.hidden && sc.castShadow && ((sc.obj?.shadowLayerMask ?? sc.layerMask ?? 1) & sliceMask) && sc.material?.look?.wind > 0.001 && scatterInFrustumOp(sc, entry.planes, ox, oy, oz)) {
           hasDynamic = true; break;
         }
       }
     }
-    if (entry.valid && !matChanged && !r._localShadowInvalid && entry.shadowVer === shVer && !hasDynamic) {
+    if (cached && !hasDynamic) {
       r._shadowStats.localCacheHits++;
       continue;
     }
@@ -290,16 +303,17 @@ export function renderLocalShadowsOp(r, enc, ctx) {
     r._shadowStats.localCulled += culled;
     const allReady = r._shVisTmp.every((it) => Boolean((r._preSkinActive && it.sk && r._preSkin?.outCur) || pipes.use(r.hasClipPlanes && CLIP_SH_RE.test(it.pipe) ? `${it.pipe}Clip` : it.pipe)))
       && w.scatter.every((sc) => sc.hidden || !sc.shadow || Boolean(pipes.use(sc.shadow)));
-    if (allReady && !r._aside) {
+    if (allReady && (!r._aside || r._shareRttShadows)) {
       entry.valid = true;
       entry.shadowVer = shVer;
+      entry.dynamic = hasDynamic;
     } else {
       entry.valid = false;
       allLocalReady = false;
     }
   }
   for (let k = count; k < cache.length; k++) if (cache[k]) cache[k].valid = false;
-  if (allLocalReady && !r._aside) r._localShadowInvalid = false;
+  if (allLocalReady && (!r._aside || r._shareRttShadows)) r._localShadowInvalid = false;
   return calls;
 }
 
@@ -314,7 +328,18 @@ export function updateSunShadows(r, e, sun, eyeRel, targetRel, useRte, ox, oy, o
     || (r._world?.scatter?.some((sc) => !sc.hidden && sc.castShadow && (sc.material?.look?.wind ?? 0) > 0.001) ?? false)
   );
   const windMoved = hasWindCasters && (Math.abs((r._time ?? 0) - (r._lastShadowTime ?? -1e9)) > 1e-4 || Math.abs(windSpd - (r._lastShadowWind ?? -1)) > 1e-4);
-  if (r._aside && r._staticSunCount > 0 && !r._sunShadowInvalid && !windMoved && r._lastShadowVer === r._world.shadowVersion && r._lastShadowSize === r._shadowSize && !sunMoved) {
+  // A fixed light-space projection can reuse its last depth map briefly
+  // while casters move. New lighting, origin changes and manual invalidation
+  // still take effect on the very next frame.
+  const reuseMs = Math.min(100, Math.max(0, Number(r.opts?.shadowRefreshMs) || 0));
+  const dt = (r._time - r._lastShadowTime) * 1000;
+  if (reuseMs > 0 && e.shadowBounds && !cfgChanged && !sunMoved && !r._rteShifted &&
+      !r._sunShadowInvalid && r._staticSunCount > 0 && r._lastShadowSize === r._shadowSize &&
+      dt >= 0 && dt < reuseMs && !r._working('compute').some((c) => c.deformsShadowCasters)) {
+    sun0.set(r._lastSunMat0); sun1.set(r._lastSunMat1);
+    return { singleCascade: r._activeSunCascades === 1, sharpRadius: r._lastSharpR || 1, sharpAhead: r._lastSharpA || 1, wideRadius: r._lastWideR || 1, sunDirty: false };
+  }
+  if (r._aside && !cfgChanged && !r._rteShifted && r._staticSunCount > 0 && !r._sunShadowInvalid && !windMoved && r._lastShadowVer === r._world.shadowVersion && r._lastShadowSize === r._shadowSize && !sunMoved) {
     sun0.set(r._lastSunMat0); sun1.set(r._lastSunMat1);
     return { singleCascade: r._activeSunCascades === 1, sharpRadius: r._lastSharpR || 1, sharpAhead: r._lastSharpA || 1, wideRadius: r._lastWideR || 1, sunDirty: false };
   }
@@ -337,6 +362,15 @@ export function updateSunShadows(r, e, sun, eyeRel, targetRel, useRte, ox, oy, o
       ...(hasBox ? { left: fb.left, right: fb.right, bottom: fb.bottom, top: fb.top } : null),
       singleCascade: fb.singleCascade !== false,
     };
+    const land = fb.landscape;
+    if (land?.radius > 0 && land.center && fb.focus?.[2] > 0) {
+      const radius = land.radius, back = land.back ?? radius * 1.2;
+      sharp.singleCascade = false;
+      wide = {
+        center: [land.center[0] - ox, land.center[1] - oy, land.center[2] - oz],
+        radius, back, near: land.near ?? 0.5, far: land.far ?? 2 * back,
+      };
+    }
   } else {
     const rawBox = r._world.shadowBox();
     const shiftedBox = useRte
@@ -359,7 +393,15 @@ export function updateSunShadows(r, e, sun, eyeRel, targetRel, useRte, ox, oy, o
     extractReversedZFrustumPlanes(sun1, r._sunPlanes[1]);
     r._clipGrids?.[1]?.update(wide, sun, r._shadowSize);
   }
-  let changed = r._sunShadowInvalid || r._lastShadowVer !== r._world.shadowVersion || r._lastShadowSize !== r._shadowSize || sunMoved;
+  // The two maps use different caster lists. Only the local map tracks live
+  // edits and wind. Never retain a partial bake from a cold pipeline or
+  // another view (including a clipped reflection capture).
+  const landscape = !singleCascade && fb?.landscape;
+  r._reuseLandscape = !!(landscape && landscape === r._bakedLandscape &&
+    !sunMoved && !r._sunShadowInvalid && !r._rteShifted && r._lastShadowSize === r._shadowSize &&
+    (!r._aside || r._shareRttShadows) && r._bakedLandscapeView === r._sunSlices?.[1] &&
+    sun1.every((v, i) => v === r._lastSunMat1[i]));
+  let changed = r._sunShadowInvalid || r._lastShadowVer !== r._world.shadowVersion || r._lastShadowSize !== r._shadowSize || sunMoved || (landscape && !r._reuseLandscape);
   if (!changed) {
     for (let i = 0; i < 16; i++) {
       if (Math.abs(sun0[i] - r._lastSunMat0[i]) > 1e-6 || (!singleCascade && Math.abs(sun1[i] - r._lastSunMat1[i]) > 1e-6)) { changed = true; break; }
@@ -690,21 +732,51 @@ function getRttMipState(r, format) {
   return { pipe, bgl: r._rttMip.bgl, sampler: r._rttMip.sampler };
 }
 
-/** Synchronous 1x direct/linear render straight into an offscreen renderToTexture target. */
-export function drawToRtt(r, enc, to, lists, opts, clearValue) {
-  if (!r._rttDepth || r._rttDepth.width !== to.width || r._rttDepth.height !== to.height) {
-    r._rttDepth?.destroy();
-    r._rttDepth = r._texture(to.width, to.height, 'depth32float', GPUTextureUsage.RENDER_ATTACHMENT, 1);
-    r._rttDepthView = r._rttDepth.createView();
+// Two mirrors at different scales can alternate every frame. Keep their
+// cleared depth attachments hot, with at most 32 MiB held in the spare slot.
+function rttDepthView(r, width, height) {
+  const entries = r._rttDepths;
+  const active = entries[0], spare = entries[1];
+  if (active?.texture.width === width && active.texture.height === height) return active.view;
+  const hit = spare?.texture.width === width && spare.texture.height === height;
+  if (active && active.texture.width * active.texture.height > 8 * 1024 * 1024) {
+    active.texture.destroy();
+    if (hit) entries.length = 1;
+  } else if (active) {
+    if (spare && !hit) spare.texture.destroy();
+    entries[1] = active;
   }
+  if (hit) entries[0] = spare;
+  else {
+    const texture = r._texture(width, height, 'depth32float', GPUTextureUsage.RENDER_ATTACHMENT, 1);
+    entries[0] = { texture, view: texture.createView() };
+  }
+  return entries[0].view;
+}
+
+/** Synchronous 1x direct/linear render straight into an offscreen renderToTexture target. */
+export function drawToRtt(r, enc, to, lists, opts, clearValue, opaqueHdr = false) {
+  const depthView = rttDepthView(r, to.width, to.height);
   let calls = 0;
   const solid = enc.beginRenderPass({
+    label: opaqueHdr ? 'rtt-opaque-hdr' : 'rtt-direct',
     colorAttachments: [{ view: to.createView({ baseMipLevel: 0, mipLevelCount: 1 }), clearValue, loadOp: opts.clear === false ? 'load' : 'clear', storeOp: 'store' }],
-    depthStencilAttachment: { view: r._rttDepthView, depthClearValue: 0, depthLoadOp: 'clear', depthStoreOp: 'discard' },
+    depthStencilAttachment: { view: depthView, depthClearValue: 0, depthLoadOp: 'clear', depthStoreOp: 'discard' },
   });
   solid.setBindGroup(0, r._bg.mainScene);
-  calls += r._draw(solid, lists.main, false, to.format);
-  const skyP = r._pipes.rtt('sky', to.format);
+  if (opaqueHdr) {
+    // The target matches the ordinary 1x HDR pipelines. Keep their full
+    // materials and field bindings, and use an isolated depth attachment.
+    calls += r._draw(solid, lists.main);
+    const mask = r._activeLayerMask, getG3 = (l) => r._getGroup3ForLayout(l);
+    solid.setBindGroup(0, r._bg.mainScene);
+    calls += r._drawScatter(solid, (sc) => ((sc.layerMask ?? 1) & mask) ? sc.pipe : null, (sc, p) => {
+      if (!bindPipelineGroups23(solid, r._pipes, p, sc.uniformGroup, r._bg.empty, getG3)) return false;
+      solid.setBindGroup(1, sc.drawGroup);
+      solid.drawIndexedIndirect(sc.draw, 0);
+    });
+  } else calls += r._draw(solid, lists.main, false, to.format);
+  const skyP = opaqueHdr ? r._pipes.use('sky') : r._pipes.rtt('sky', to.format);
   if (skyP) { solid.setPipeline(skyP); solid.setBindGroup(0, r._bg.sky); solid.draw(3); calls++; }
   solid.end();
   return calls;
@@ -778,6 +850,7 @@ export function runRtt(r, camera, time, opts = {}, homeOf) {
 
   const main = r._camera, savedTime = r._time, savedPrevTime = r._prevTime, savedPose = r._lastPose;
   const savedHasDepth = r._hasDepth, savedSunInvalid = r._sunShadowInvalid, savedLocalInvalid = r._localShadowInvalid, savedStaticSun = r._staticSunCount, savedSunDirty = r._sunShadowDirty;
+  const savedBounds = r._lastShadowBounds, savedRange = r._lastShadowRange;
   const savedTaaReset = r._taaReset, savedTaaIndex = r._taaIndex;
   const savedSun0 = r._sunMatrices[0].slice(), savedSun1 = r._sunMatrices[1].slice();
   const steady = r._steadyViewProj.slice(), previous = r._prevViewProj?.slice() ?? null, prev64 = r._prevViewProj64?.slice() ?? null;
@@ -786,9 +859,20 @@ export function runRtt(r, camera, time, opts = {}, homeOf) {
   if (Array.isArray(clipPlanes) && clipPlanes.length) runSetClipPlanes(r, clipPlanes);
   r._aside = true;
   r._asideExclude = exSet?.size ? exSet : null;
+  // Oblique near-plane projection changes only the camera, not light space.
+  // Share a completed fixed projection only if the capture sees the same
+  // casters at the same time. A change of origin below cancels sharing.
+  const alteredCasters = excludedRecs.some((rec) => rec.castShadow)
+    || Boolean(savedScatter?.some((sc) => sc.castShadow && exSet.has(sc.id)));
+  r._shareRttShadows = Boolean(main && time === savedTime && opts?.opaqueOnly && !opts.stencil
+    && r._settings.environment.shadowBounds && !r._clipPlanes?.length && !alteredCasters
+    && !r._rteActive && !r._worldPasses?.vsmActive && !w.skinned?.some((item) => item.castShadow && item.visible)
+    && !r._working('shadow').length && !r._working('compute').some((c) => c.deformsShadowCasters));
   r._rttClobberedDepth = false;
+  let submitted = false;
   try {
-    r.render(renderCam, time, { force: true, viewport: [0, 0, ...size], targetTexture: to, targetFormat: fmt, ...(layerMask != null ? { layerMask: layerMask >>> 0 } : null) });
+    submitted = r.render(renderCam, time, { force: true, viewport: [0, 0, ...size], targetTexture: to, targetFormat: fmt,
+      opaqueOnly: opts?.opaqueOnly === true && !opts.stencil, ...(layerMask != null ? { layerMask: layerMask >>> 0 } : null) });
     if (mipLevelCount > 1) {
       const { pipe, bgl, sampler } = getRttMipState(r, fmt);
       const enc = d.createCommandEncoder();
@@ -821,9 +905,15 @@ export function runRtt(r, camera, time, opts = {}, homeOf) {
     if (savedScatter) w.scatter = savedScatter;
     r._camera = main; r._time = savedTime; r._prevTime = savedPrevTime; r._lastPose = savedPose;
     r._steadyViewProj.set(steady); r._prevViewProj = previous; r._prevViewProj64 = prev64;
-    r._hasDepth = r._rttClobberedDepth ? false : savedHasDepth; r._rttClobberedDepth = false; r._sunShadowInvalid = savedSunInvalid; r._localShadowInvalid = savedLocalInvalid; r._staticSunCount = savedStaticSun; r._sunShadowDirty = savedSunDirty;
+    r._hasDepth = r._rttClobberedDepth ? false : savedHasDepth; r._rttClobberedDepth = false;
     r._taaReset = savedTaaReset; r._taaIndex = savedTaaIndex;
-    r._sunMatrices[0].set(savedSun0); r._sunMatrices[1].set(savedSun1);
+    if (!submitted || !r._shareRttShadows) {
+      r._lastShadowBounds = savedBounds; r._lastShadowRange = savedRange;
+      r._sunShadowInvalid = savedSunInvalid; r._localShadowInvalid = savedLocalInvalid; r._staticSunCount = savedStaticSun; r._sunShadowDirty = savedSunDirty;
+      r._sunMatrices[0].set(savedSun0); r._sunMatrices[1].set(savedSun1);
+      if (r._shareRttShadows || r._rteShifted) r.invalidateSunShadow();
+    }
+    r._shareRttShadows = false;
   }
   if (gpuTexture) {
     const view = to.createView({ baseMipLevel: 0, mipLevelCount });
@@ -1649,7 +1739,8 @@ export function buildCapabilitiesOp(r, AOV_NAMES, MAX_CLUSTER_LIGHTS) {
 /** Exact per-category VRAM breakdown + upload byte counters + optional GPU timestamp timings (`30.01`, `31.01`, `02.02`). */
 export function buildTelemetryOp(r, AOV_NAMES, KINDS) {
   const s = r._settings, w = r._world, c = r._counts;
-  let targetB = texBytes(r._rttDepth);
+  let targetB = 0;
+  for (const entry of r._rttDepths) targetB += texBytes(entry.texture);
   for (const [k, v] of Object.entries(r._rt ?? {})) if (!k.endsWith('v') && v && v.width) targetB += texBytes(v);
   const shadowB = texBytes(r._sunShadow) + texBytes(r._localShadow);
   const textureB = arraySetBytes(r.pbrBaker) + arraySetBytes(r._textures?.arrays)
@@ -2775,10 +2866,20 @@ export function writeLightsOp(r, localShadowSize = 512) {
   }
 }
 
+// CPU-fed compact scatter windows reserve spare slots for dense areas.
+// A zero uniform scale collapses the whole object. Ignore only the unused
+// suffix, retaining record indices and holes, including mirrored instances.
+export function shadowDrawCount(s) {
+  let n = s.count;
+  if (s.words) while (n && !(s.words[n * 8 - 5] & 0x7fffffff)) n--;
+  return n;
+}
+
 /** Cold `_drawShadow()` moved to lazy `renderer-ops.mjs` (runs synchronously via `opsMod`). */
 export function drawShadowOp(r, enc, slot, view, ctx, planes = null, prefiltered = null, layerMask = null) {
   const shPlanes = planes ?? (slot < 2 ? r._sunPlanes[slot] : null);
-  const shMask = (layerMask ?? (slot < 2 ? (r._settings.environment?.sunLayerMask ?? 1) : 1)) >>> 0;
+  const outerMask = slot === 1 ? r._settings.environment?.shadowBounds?.landscape?.layerMask : null;
+  const shMask = (layerMask ?? outerMask ?? (slot < 2 ? (r._settings.environment?.sunLayerMask ?? 1) : 1)) >>> 0;
   let drawList = prefiltered, allVisible = false;
   if (!drawList) {
     if (shPlanes) {
@@ -2801,10 +2902,17 @@ export function drawShadowOp(r, enc, slot, view, ctx, planes = null, prefiltered
     calls = r._draw(p, drawList, false, null, false, { isShadow: true, layerMask: shMask });
   }
   const ox = r._rteActive ? r._rteOrigin[0] : 0, oy = r._rteActive ? r._rteOrigin[1] : 0, oz = r._rteActive ? r._rteOrigin[2] : 0;
+  const trim = slot === 0 && r._settings.environment?.shadowBounds?.landscape && !r._working('compute').length;
   calls += r._drawScatter(
     p,
-    (s) => ((s.layerMask != null && ((s.layerMask & shMask) === 0)) || (slot === 1 && s.mesh.bounds.radius < r._farTexel * 0.5) || (shPlanes && !scatterInFrustumOp(s, shPlanes, ox, oy, oz)) ? null : s.shadow),
-    (s) => { p.setBindGroup(1, s.shadowGroup); p.drawIndexed(s.mesh.count, s.count, s.mesh.firstIndex, s.mesh.baseVertex, 0); },
+    (s) => ((((s.obj?.shadowLayerMask ?? s.layerMask ?? 1) & shMask) === 0) || (slot === 1 && s.mesh.bounds.radius < r._farTexel * 0.5) || (shPlanes && !scatterInFrustumOp(s, shPlanes, ox, oy, oz)) ? null : s.shadow),
+    (s) => {
+      const count = trim ? shadowDrawCount(s) : s.count;
+      if (count) {
+        p.setBindGroup(1, s.shadowGroup);
+        p.drawIndexed(s.mesh.count, count, s.mesh.firstIndex, s.mesh.baseVertex, 0);
+      }
+    },
   );
   if (slot < 2) for (const c of r._working('shadow')) {
     p.setPipeline(c.pipeline);
@@ -3644,6 +3752,7 @@ export function writeFrameOp(r, cam, time, viewport) {
   r._trueAltitudeY64 = Number(eye[1] ?? 0);
   r._rteShifted = rteChanged;
   if (rteChanged) {
+    if (r._aside) r._shareRttShadows = false;
     if (r._world.setRteOrigin(ox, oy, oz)) {
       for (const sc of r._world._allScatter) r._uploadBytesFrame += sc.words.byteLength;
     }
@@ -3752,6 +3861,13 @@ export function writeFrameOp(r, cam, time, viewport) {
     singleCascade ? 1e9 : sharpAhead + sharpRadius * 0.85, e.shadowNormalBias ?? clamp(wideRadius * 0.002, 0.00015, 0.068), 0.00075, singleCascade ? 1.0 : sharpRadius * 0.3,
     aoOn ? (aoInA ? 2 : 1) : 0, xe ? (e.ssaoStrength || 1.0) : (s.ssao ? e.ssaoStrength : 0), xe ? (xe.aoOnly ? 0 : (xe.giGain ?? 1.0)) : (s.ssgi ? e.ssgiStrength : 0), e.ssaoRadius,
   ], 288);
+  // A negative split encodes the landscape radius. The horizontal focus
+  // can move freely between updates to the local atlas.
+  const focusXZ = (singleCascade || e.shadowBounds?.landscape) && e.shadowBounds?.focus;
+  if (focusXZ && Number.isFinite(focusXZ[0]) && Number.isFinite(focusXZ[1]) && focusXZ[2] > 0) {
+    if (!singleCascade) f[288] = -wideRadius;
+    f[289] = focusXZ[0] - ox; f[290] = focusXZ[1] - oz; f[291] = -focusXZ[2];
+  }
   f.set(r._prevViewProj, 296);
   const taauUp = Boolean(tu && !tu.disposed && !r._aside);
   f.set([
