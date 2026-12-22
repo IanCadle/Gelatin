@@ -5,7 +5,7 @@ import { warnOnce } from '../core/index.mjs';
 import { COMMON_WGSL, G0_F, G0_FM, G1_I, V_COL } from './shaders-core.mjs';
 import { traitBits, traitConstants, filterStageConstants } from './pbr-include.mjs';
 import { RangeAllocator } from './scene-records.mjs';
-import { hasCustomRenderState, resolveBlendState } from './pipelines.mjs';
+import { bindPipelineGroups23, hasCustomRenderState, resolveBlendState } from './pipelines.mjs';
 
 export const PRE_SKIN_UNIFORM_BYTES = 112; // 7 x vec4
 export const MAX_SLAB_BYTES = 134217728;   // 128 MiB WebGPU 1.0 baseline maxStorageBufferBindingSize
@@ -493,6 +493,7 @@ export class PreSkinSystem {
       multisample: { count: rttFormat ? 1 : sc },
     };
     p = this.device.createRenderPipeline(desc);
+    pipes.tagPipeline?.(p, desc.layout);
     this._drawPipes.set(cacheKey, p);
     return p;
   }
@@ -513,17 +514,19 @@ export class PreSkinSystem {
     const fmt = it.mesh.indexFormat ?? 'uint32';
     pass.setIndexBuffer(fmt === 'uint16' ? world.indexBuffer16 : world.indexBuffer, fmt);
     pass.setBindGroup(1, miBg);
-    const g3Bg = opts?.g3Bg ?? (opts?.useLx ? opts.lightExtBg : null);
-    if (it.uniforms) pass.setBindGroup(2, it.uniforms);
-    else if (g3Bg && opts?.emptyBg) pass.setBindGroup(2, opts.emptyBg);
-    if (g3Bg) pass.setBindGroup(3, g3Bg);
+    const getG3 = opts?.getGroup3ForLayout ?? ((layout) => {
+      const bg = opts?.g3Bg ?? (opts?.useLx ? opts.lightExtBg : null);
+      return bg && (!bg.layout || bg.layout === layout) ? bg : null;
+    });
     pass.setVertexBuffer(1, world.vertexBuffer, it.mesh.baseVertex * 48);
     pass.setVertexBuffer(2, world.extraBuffer, it.mesh.baseVertex * 16);
     const look = opts?.look;
     const setSt = Boolean(!opts?.isShadow && !opts?.isPick && !rttFormat && look?.stencil && opts?.dsFmt === 'depth24plus-stencil8');
     let calls = 0;
     for (let pIdx = 0; pIdx < madePipes.length; pIdx++) {
-      pass.setPipeline(madePipes[pIdx]);
+      const mp = madePipes[pIdx];
+      if (!bindPipelineGroups23(pass, pipes, mp, it.uniforms, opts?.emptyBg, getG3)) continue;
+      pass.setPipeline(mp);
       if (setSt) {
         pass.setStencilReference?.((look.stencil.reference ?? 0) & 0xff);
         if (!opts?.isTransparent && look.stencil.writeMask) opts.onStencilWrite?.(look.stencil.writeMask & 0xff);

@@ -2,10 +2,10 @@
 import { BLOOM_UNIFORM_BYTES, SSAO_BLUR_UNIFORM_BYTES } from './shaders-core.mjs';
 import { OCEAN_WAVES } from './ocean.mjs';
 import { traitBits } from './pbr-include.mjs';
+import { bindPipelineGroups23 } from './pipelines.mjs';
 import { applyPendingHistoryResetsOp, runPostRenderPasses, runStageComputes, snapshotMotionInstancesOp } from './renderer-ops.mjs';
 
 const ANISO_COAT_BITS = traitBits({ ANISO: true, COAT: true, KHR_EXT: true });
-const LIGHT_EXT_BIT = traitBits({ LIGHT_EXT: true });
 
 export const MOTION_AOV_WGSL = `@group(0)@binding(0)var mvTex:texture_2d<f32>;
 struct MvAovOut{@builtin(position)pos:vec4f,@location(0)uv:vec2f};
@@ -326,7 +326,7 @@ export function bindHdrGroups(r, { g, part, frame, materials, ext, main, xA, xO,
 export function renderHdrPath(r, c) {
   const { enc, lists, opts, viewport, eye, msaa, seeThrough, smooth, useGpuCull, clearValue, wantZPrepass, drawCulledMain, drawCustom, worldDepth, custom, computes, layerMask = 1 } = c;
   const rt = r._rt, bg = r._bg, pipes = r._pipes, s = r._settings, e = s.environment, width = r.width, height = r.height;
-  const hasOrder = Boolean(r._world?.hasRenderOrder), g3Bg = r._getGroup3Bg ? r._getGroup3Bg() : (bg.lightExt && (pipes.traits & LIGHT_EXT_BIT) ? bg.lightExt : null);
+  const hasOrder = Boolean(r._world?.hasRenderOrder), getG3 = (l) => r._getGroup3ForLayout(l);
   const ext = r._ext, vsmOn = Boolean(r._worldPasses?.vsmActive), rvtOn = Boolean(r._worldPasses?.rvtActive);
   const ao = (s.ssao || s.ssgi) && smooth, ssr = r._has('ssr'), taa = r._has('taa') && !viewport, hasCustom = custom.length > 0;
   const customNeedsOpq = computes.some((x) => x.needsOpaqueColor) || custom.some((x) => x.needsOpaqueColor);
@@ -429,11 +429,9 @@ export function renderHdrPath(r, c) {
   if (lists.lines?.length) { solid.setBindGroup(0, bg.mainScene); calls += r._draw(solid, lists.lines, false, null, false, { layerMask }); }
   if (lists.points?.length) { solid.setBindGroup(0, bg.mainScene); calls += r._draw(solid, lists.points, false, null, false, { layerMask }); }
   solid.setBindGroup(0, bg.mainScene);
-  calls += r._drawScatter(solid, (sc) => ((sc.layerMask != null && ((sc.layerMask & layerMask) === 0)) ? null : sc.pipe), (sc) => {
+  calls += r._drawScatter(solid, (sc) => ((sc.layerMask != null && ((sc.layerMask & layerMask) === 0)) ? null : sc.pipe), (sc, p) => {
+    if (!bindPipelineGroups23(solid, pipes, p, sc.uniformGroup, bg.empty, getG3)) return false;
     solid.setBindGroup(1, sc.drawGroup);
-    if (sc.uniformGroup) solid.setBindGroup(2, sc.uniformGroup);
-    else if (g3Bg && bg.empty) solid.setBindGroup(2, bg.empty);
-    if (g3Bg) solid.setBindGroup(3, g3Bg);
     solid.drawIndexedIndirect(sc.draw, 0); triangles += Math.round((sc.mesh.count / 3) * sc.visible);
   });
   calls += drawCustom(solid, 'postOpaque', true);
@@ -768,7 +766,9 @@ export function renderHdrPath(r, c) {
     (async () => {
       if (!(await pipes._ensureDescribed('pO'))) return;
       const { _c: compute, ...desc } = pipes._desc(pipes.described.pO, pipes.traits);
-      pipes.ready.set('pO', await (compute ? pipes.device.createComputePipelineAsync(desc) : pipes.device.createRenderPipelineAsync(desc)));
+      const made = await (compute ? pipes.device.createComputePipelineAsync(desc) : pipes.device.createRenderPipelineAsync(desc));
+      if (!compute) pipes.tagPipeline(made, desc.layout);
+      pipes.ready.set('pO', made);
       pipes.onReady();
     })().catch(() => { /* best-effort background warmup */ });
   }

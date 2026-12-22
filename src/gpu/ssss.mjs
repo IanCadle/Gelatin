@@ -17,10 +17,10 @@
 //   4. Pass 2 (`ssss-blur-h`): 9-tap Jimenez depth + view-normal bilateral horizontal blur (`stencil == 1`, `rt.ssssDiff -> rt.ssssTmp`).
 //   5. Pass 3 (`ssss-blur-v-composite`): 9-tap vertical blur + signed additive delta `(blur(D) - D) * matStrength` onto `rt.h` (`stencil == 1`).
 import { traitBits, traitConstants, filterStageConstants } from './pbr-include.mjs';
+import { bindPipelineGroups23 } from './pipelines.mjs';
 import { patchPreSkinVertexScalarWgsl, VB_PRESKIN, VB_PRESKIN_SCALAR } from './pre-skin.mjs';
 
 const KHR_EXT_BIT = traitBits({ KHR_EXT: true });
-const LIGHT_EXT_BIT = traitBits({ LIGHT_EXT: true });
 const TRIM_FS_RE = /^fs_(pbr|sky|meshlet|glass|wboit_accum|shadow_catcher)/;
 const SKIN_TO_BASE = { pSO: 'pO', pSOCW: 'pOCW', pSC: 'pC', pSD: 'pD', pSCCW: 'pCCW', pSDCW: 'pDCW' };
 
@@ -426,6 +426,7 @@ export class SsssPass {
       delete desc.fragment;
     }
     p = this.device.createRenderPipeline(desc);
+    pipes.tagPipeline?.(p, desc.layout);
     this._msaaMaskPipes.set(key, p);
     return p;
   }
@@ -496,6 +497,7 @@ export class SsssPass {
       },
       multisample: { count: 1 },
     });
+    pipes.tagPipeline?.(p, base.layout);
     this._diffPipes.set(key, p);
     return p;
   }
@@ -517,7 +519,7 @@ export class SsssPass {
   _drawSkinList(pass, r, skinItems, getPipe) {
     const w = r._world, bg = r._bg, pipes = r._pipes;
     const preSkin = r._preSkinActive ? r._preSkin : null;
-    const g3Bg = r._getGroup3Bg ? r._getGroup3Bg() : (bg.lightExt && (pipes.traits & LIGHT_EXT_BIT) ? bg.lightExt : null);
+    const getG3 = r._getGroup3ForLayout ? (l) => r._getGroup3ForLayout(l) : null;
     pass.setBindGroup(0, bg.mainScene);
     pass.setStencilReference(1);
     let calls = 0;
@@ -526,12 +528,10 @@ export class SsssPass {
       const usePs = Boolean(preSkin?.outCur && it.sk);
       const pipe = getPipe(it, look, usePs);
       if (!pipe) continue;
+      if (!bindPipelineGroups23(pass, pipes, pipe, it.uniforms, bg.empty, getG3)) continue;
       const fmt = it.mesh.indexFormat ?? 'uint32';
       pass.setIndexBuffer(fmt === 'uint16' ? w.indexBuffer16 : w.indexBuffer, fmt);
       pass.setPipeline(pipe);
-      if (it.uniforms) pass.setBindGroup(2, it.uniforms);
-      else if (g3Bg && bg.empty) pass.setBindGroup(2, bg.empty);
-      if (g3Bg) pass.setBindGroup(3, g3Bg);
       if (usePs) {
         pass.setBindGroup(1, bg.mi);
         pass.setVertexBuffer(1, w.vertexBuffer, it.mesh.baseVertex * 48);
