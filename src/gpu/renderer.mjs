@@ -118,7 +118,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     this._liveTex = this._liveTexLoading = this._planarMirrors = this._selectionPass = this._selectionIds = this._selectionOpts = null;
     this._fullWarmed = false;
     this._preferDirect = false;
-    this._sunShadowDirty = true; this._sunShadowInvalid = true; this._staticSunCount = 0;
+    this._sunShadowDirty = true; this._sunShadowInvalid = true; this._localShadowInvalid = true; this._staticSunCount = 0;
     this._lastSunMat0 = new Float32Array(16); this._lastSunMat1 = new Float32Array(16); this._lastSunDir = new Float32Array(3);
     this._lastShadowVer = -1; this._lastShadowSize = 0; this._depthInDv = false;
     this._rttDepth = null; this._rttDepthView = null;
@@ -235,7 +235,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
   getPrevViewProj() { return this._prevViewProj ?? this._steadyViewProj; }
   hasValidPrevDepth() { return Boolean(!this._aside && this._hasDepth && (this._rt.odv || (this._settings.msaa === 1 && this._rt.dv))); }
   isSunShadowDirty() { return Boolean(this._sunShadowDirty); }
-  invalidateSunShadow() { this._sunShadowInvalid = true; this._staticSunCount = 0; for (const c of this._localShadowCache) if (c) c.valid = false; }
+  invalidateSunShadow() { this._sunShadowInvalid = true; this._localShadowInvalid = true; this._staticSunCount = 0; for (const c of this._localShadowCache) if (c) c.valid = false; }
   resetTAA() { this._taaReset = true; this._ext?.resetHistory?.(); }
   flushPendingPositions() { this._world?.flushPendingPositions?.(); }
 
@@ -441,7 +441,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
   _makePipes(layouts = null) {
     const p = new Pipelines(this.device, {
       msaa: this._settings.msaa, swapFormat: this.swapFormat, depthFormat: this._depthFormat, layouts, maxFieldPipelines: this.opts.maxFieldPipelines ?? 64,
-      onReady: () => { this._invalidateBundles(); if (this._staticSunCount === 0) this.invalidateSunShadow(); this.opts.onNeedsFrame?.(); },
+      onReady: () => { this._invalidateBundles(); if (this._staticSunCount === 0) this._sunShadowInvalid = true; this.opts.onNeedsFrame?.(); },
     });
     if (opsMod?.injectLightmapWgsl) p.setLightmapInjector(opsMod.injectLightmapWgsl);
     if (this._lightCookiesMod?.injectLightExtWgsl) p.setLightExtInjector(this._lightCookiesMod.injectLightExtWgsl);
@@ -889,7 +889,10 @@ export class WebGpuCinemaRenderer extends SceneEdits {
       }
     }
     if (this._localShadows > 0 && opsMod) calls += opsMod.renderLocalShadowsOp(this, enc, ctx);
-    else if (this._localShadowCache.length) for (const c of this._localShadowCache) if (c) c.valid = false;
+    else if (this._localShadowCache.length) {
+      for (const c of this._localShadowCache) if (c) c.valid = false;
+      this._localShadowInvalid = true;
+    }
     if (computes.length && opsMod) calls += opsMod.runStageComputes(this, enc, 'preOpaque', ctx);
 
     const worldDepth = Boolean(this._worldPasses?.needsDepth && !this._aside);

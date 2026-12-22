@@ -2,8 +2,12 @@
 
 ## Unreleased
 
+<<<<<<< HEAD
 - Added one-time honest warnings (and updated `llms.txt` and JSDoc) for experimental or non-effective options: `shadows: 'vsm'` / `setVsm()`, `rvt` / `setRvt()`, `scene.addGiVolume()` / `setGI({ volumes })`, `localShadowAtlas`, `ssrVndf` (no-op), and `cameraExposure` requests clamped by the `0.05` composite exposure floor.
 - Fixed the `defineMaterial()` channel name in the `CHANGELOG.md` migration table (`specular` instead of `specularFactor`/`specularColor`).
+=======
+- Fixed local lamp shadow map caching in night/indoor scenes (when sun shadows are disabled or `shadowStrength: 0`) by tracking `_localShadowInvalid` separately from `_sunShadowInvalid`, avoiding redundant per-frame local shadow redraws when lamps and shadow casters are still.
+>>>>>>> b608369 (fix(gpu): track _localShadowInvalid separately from sun shadow invalidation (F12))
 
 ## v1.7.4 — Full Safari 26 / iOS 26 WebGPU Compatibility & Engine Hardening
 
