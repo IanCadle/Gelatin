@@ -488,6 +488,7 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
   async init(canvas = null, opts = {}) {
     if (canvas?.getContext) this.canvas = canvas;
     Object.assign(this.opts, opts);
+    if (opts && typeof opts === 'object') this._warnOptions(opts);
     if (opts.anisotropy !== undefined) this._anisotropy = normalizeAnisotropy(opts.anisotropy);
     if (!this.canvas) throw new Error('WebGL 2 needs a canvas.');
     const { antialias, preserveDrawingBuffer, powerPreference } = this.opts;

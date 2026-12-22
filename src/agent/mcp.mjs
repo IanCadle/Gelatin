@@ -1006,8 +1006,10 @@ function collectOmittedFeatures(backend, scene, environmentOverride) {
     for (const m of [layer.material ?? wornMaterial(scene, layer)].flat()) if (m) materials.add(m);
   }
   for (const m of materials) {
-    const heightAst = m.fieldGraph?.ast?.height;
-    checkInput(heightAst ? { ...m, height: heightAst.op !== 'const' } : m);
+    const fg = m.fieldGraph, heightAst = fg?.ast?.height;
+    const posOff = Boolean(fg && (fg.hasVertexStage || fg.wgslVertex || fg.ast?.positionOffset));
+    const sc = Boolean(m.shadowCatcher || m.layer === 'shadow-catcher');
+    checkInput(heightAst || posOff || sc ? { ...m, ...(heightAst ? { height: heightAst.op !== 'const' } : null), ...(posOff ? { positionOffset: true } : null), ...(sc ? { shadowCatcher: true } : null) } : m);
   }
   return [...omitted].sort();
 }
