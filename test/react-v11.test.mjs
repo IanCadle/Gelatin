@@ -57,6 +57,10 @@ test('react v1.1.0: GelatinCanvas forwards all tested MountViewerOptions and nev
     compactTextures: true,
     maxExternalTextureSize: 1024,
     shadowRefreshMs: 20,
+    contactShadows: true,
+    taaMotionWeight: 0.48,
+    taaJitterScale: 0.5,
+    edgeSmoothing: true,
     recoveryBackoffMs: 750,
     maxFieldPipelines: 12,
     onDeviceLostPermanent,
@@ -93,7 +97,7 @@ test('react v1.1.0: GelatinCanvas forwards all tested MountViewerOptions and nev
 
     assert.equal(captured.length, 1);
     const forwarded = captured[0].opts;
-    for (const name of ['compactTextures', 'maxExternalTextureSize', 'shadowRefreshMs', 'deferMaterialVariants']) {
+    for (const name of ['compactTextures', 'maxExternalTextureSize', 'shadowRefreshMs', 'deferMaterialVariants', 'contactShadows', 'taaMotionWeight', 'taaJitterScale', 'edgeSmoothing']) {
       assert.equal(forwarded[name], v4Props[name]);
     }
     assert.equal(forwarded.drs, true);

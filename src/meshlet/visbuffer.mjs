@@ -498,7 +498,7 @@ export const VISBUF_RESOLVE_DIRECT_SKY_WGSL = `${VISBUF_RESOLVE_PRE}
  * Preserves native hardware `dpdx`/`dpdy` on `fo.height` & field outputs!
  */
 export function buildVisBufferFieldResolveWgsl(fieldWgsl, mrt = true, directTonemap = false, opts = {}) {
-  const ev = compileMeshletFieldEval(fieldWgsl, opts, { pos: 'wp', ng: 'Ng', uv: 'uv', attr: 'attr', mat: 'm' });
+  const ev = compileMeshletFieldEval(fieldWgsl, opts, { pos: 'wp', ng: 'Ng', uv: 'uv', attr: 'attr', mat: 'm', materialId: 'matId' });
   const retType = mrt ? 'VisResolveMrt' : '@location(0) vec4f';
   const retExpr = mrt
     ? 'return VisResolveMrt(outCol, vec4f(N * 0.5 + 0.5, 1.0), mv);'

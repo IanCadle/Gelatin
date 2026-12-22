@@ -356,7 +356,7 @@ export function buildCustomFieldBakeWgsl(customWgsl, ext = null) {
   if (/\bfn\s+g4_eval_material\b/.test(s)) {
     const inBody = /\bstruct\s+G4FieldInput\s*\{([^}]*)\}/.exec(s)?.[1] ?? '';
     const bakeMap = {
-      pos: 'wp', normal: 'vec3f(0.0,1.0,0.0)', uv: 'uv', time: '0.0', curvature: '0.0', cavity: '1.0', thickness: '1.0',
+      pos: 'wp', normal: 'vec3f(0.0,1.0,0.0)', uv: 'uv', time: '0.0', materialId: 'u_bake.layerId', curvature: '0.0', cavity: '1.0', thickness: '1.0',
       viewDir: 'vec3f(0.0,1.0,0.0)', cameraPos: 'vec3f(0.0,2.0,0.0)', tangent: 'vec4f(1.0,0.0,0.0,1.0)', worldTan: 'vec4f(1.0,0.0,0.0,1.0)', uv1: 'uv', localPos: 'wp',
     };
     const bakeArgs = [];
@@ -364,7 +364,7 @@ export function buildCustomFieldBakeWgsl(customWgsl, ext = null) {
       const fnm = fm[1], ftp = fm[2].trim();
       if (fnm === 'vCol' || fnm === 'vertexColor') bakeArgs.push(ftp.startsWith('vec3') ? 'vec3f(1.0)' : 'vec4f(1.0)');
       else if (fnm in bakeMap) bakeArgs.push(bakeMap[fnm]);
-      else bakeArgs.push(ftp.startsWith('vec4') ? 'vec4f(0.0)' : ftp.startsWith('vec3') ? 'vec3f(0.0)' : ftp.startsWith('vec2') ? 'vec2f(0.0)' : '0.0');
+      else bakeArgs.push(ftp.startsWith('vec4') ? 'vec4f(0.0)' : ftp.startsWith('vec3') ? 'vec3f(0.0)' : ftp.startsWith('vec2') ? 'vec2f(0.0)' : ftp === 'u32' ? '0u' : ftp === 'i32' ? '0' : ftp === 'bool' ? 'false' : '0.0');
     }
     const a = bakeArgs.length ? bakeArgs.join(',') : 'wp,vec3f(0.0,1.0,0.0),uv,0.0,0.0,1.0,1.0';
     let uniInit = '';

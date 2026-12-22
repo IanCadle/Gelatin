@@ -3331,7 +3331,7 @@ export async function bootRendererOp(r, loadHdrFrame, textureSlots) {
 
   const pipes = r._makePipes();
   const prewarm = (r.opts.prewarmPipelines ?? []).filter((k) => pipes.hasKnownName(k));
-  const eagerHdr = Boolean(s.ssao || s.ssgi || s.ssr || s.taa || s.contactShadows || s.aov !== 0 || (r.opts.environment != null && s.environment.bloomStrength > 0.001));
+  const eagerHdr = Boolean(s.ssao || s.ssgi || s.ssr || s.taa || s.contactShadows || r.opts?.edgeSmoothing || s.aov !== 0 || (r.opts.environment != null && s.environment.bloomStrength > 0.001));
   const [baker] = await Promise.all([
     baking,
     eagerHdr ? loadHdrFrame() : null,
@@ -3839,7 +3839,7 @@ export function writeFrameOp(r, cam, time, viewport) {
   if (tu) { const j = tu.getJitter(r._frame, drsW, drsH); r._taauJitter = j; jx = j.ndcX; jy = j.ndcY; }
   else {
     r._taauJitter = null;
-    if (taa) { const k = r._frame & 15; jx = (HALTON_X[k] - 0.5) * (2 / drsW); jy = (HALTON_Y[k] - 0.5) * (2 / drsH); }
+    if (taa) { const k = r._frame & 15, spread = r.opts?.taaJitterScale ?? 1; jx = (HALTON_X[k] - 0.5) * (2 * spread / drsW); jy = (HALTON_Y[k] - 0.5) * (2 * spread / drsH); }
   }
   if (jx || jy) for (let c = 0; c < 16; c += 4) { vp[c] += jx * steady[c + 3]; vp[c + 1] += jy * steady[c + 3]; }
   mat4.invert(vp, r._invViewProj);
@@ -3914,9 +3914,19 @@ export function writeFrameOp(r, cam, time, viewport) {
   }
   f.set(r._prevViewProj, 296);
   const taauUp = Boolean(tu && !tu.disposed && !r._aside);
+  // Depth reprojection follows the opaque hit behind transparent glass.
+  // Promptly retire stale reflected colour under translation or rotation.
+  let response = 0.1;
+  if (taa && !r._aside && last && r.opts?.taaMotionWeight > 0.1) {
+    const delta = Math.max(vec3.dist(eye, last.eye) * 125, vec3.dist(ahead, last.ahead) * 450);
+    response += Math.min(1, delta) * (Math.min(0.5, r.opts.taaMotionWeight) - 0.1);
+  }
   f.set([
     hdri ? e.hdriIntensity : skyBaked ? 1.0 : 0, hdri ? e.hdriRotation : 0, hdri ? Math.max(0, (hdri.mipCount || 6) - 1) : skyBaked ? Math.max(0, r._skyBaker.mipCount - 1) : 0, hdri ? (e.hdriBackground ? 2 : 1) : skyBaked ? 0.5 : 0,
-    r._has('ssr') ? e.ssrStrength : 0, taauUp ? -1 : (taa ? (r._taaReset ? 1 : 0.1) : 0), jx, jy,
+    r._has('ssr') ? e.ssrStrength : 0, taauUp ? -1 : (taa ? (r._taaReset ? 1 : response) : 0),
+    // With temporal sampling off, the unused horizontal jitter slot toggles
+    // the spatial resolve. Never change the camera projection for this pass.
+    !taa && !tu && r.opts?.edgeSmoothing ? 1 : jx, jy,
     prevT, Math.max(0, time - prevT), drsActive ? drsW / r.width : 1.0, drsActive ? drsH / r.height : 1.0,
   ], 312);
   r._packClipPlanes(ox, oy, oz, useRte);

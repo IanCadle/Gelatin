@@ -87,9 +87,10 @@ export function compileMeshletFieldEval(fieldOrGraph, opts = {}, vars = {}) {
   const gradFn = opts?.heightGradFn || graph?.heightGradFn || (s.match(/\bfn\s+([A-Za-z0-9_]+_height_grad)\s*\(/)?.[1] ?? null);
   const hasAnalyticGrad = Boolean(gradFn && new RegExp(`\\bfn\\s+${gradFn}\\b`).test(s));
 
-  const { pos = 'i.worldPos', ng = 'Ng', uv = 'i.uv', attr = 'i.attr', mat = 'm' } = vars;
+  const { pos = 'i.worldPos', ng = 'Ng', uv = 'i.uv', attr = 'i.attr', mat = 'm', materialId = 'i.mdata.x' } = vars;
   const fiMap = {
     pos, normal: ng, uv, time: 'u_frame.camPosTime.w',
+    materialId,
     curvature: `${attr}.x`, cavity: `${attr}.y`, thickness: `${attr}.w`,
     viewDir: 'Vf', cameraPos: 'u_frame.camPosTime.xyz',
     tangent: 'vec4f(0.0)', worldTan: 'vec4f(0.0)', uv1: uv, localPos: pos, vertexScalar: '0.0',
@@ -103,7 +104,7 @@ export function compileMeshletFieldEval(fieldOrGraph, opts = {}, vars = {}) {
       const fnm = fm[1], ftp = fm[2].trim();
       if (fnm === 'vCol' || fnm === 'vertexColor') fiArgs.push(ftp.startsWith('vec3') ? 'vec3f(1.0)' : 'vec4f(1.0)');
       else if (fnm in fiMap) fiArgs.push(fiMap[fnm]);
-      else fiArgs.push(ftp.startsWith('vec4') ? 'vec4f(0.0)' : ftp.startsWith('vec3') ? 'vec3f(0.0)' : ftp.startsWith('vec2') ? 'vec2f(0.0)' : '0.0');
+      else fiArgs.push(ftp.startsWith('vec4') ? 'vec4f(0.0)' : ftp.startsWith('vec3') ? 'vec3f(0.0)' : ftp.startsWith('vec2') ? 'vec2f(0.0)' : ftp === 'u32' ? '0u' : ftp === 'i32' ? '0' : ftp === 'bool' ? 'false' : '0.0');
     }
   }
   const uniSetup = hU

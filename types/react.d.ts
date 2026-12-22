@@ -81,6 +81,14 @@ export interface GelatinCanvasProps {
   compactTextures?: boolean;
   /** Cap uncompressed external material textures at a power of two, 256 through 2048. Defaults to 2048. */
   maxExternalTextureSize?: number;
+  /** Enable screen-space short-ray sun contact shadows on WebGPU (default `false`). */
+  contactShadows?: boolean;
+  /** TAA current-frame weight at full motion, 0.1 to 0.5. Defaults to 0.1. */
+  taaMotionWeight?: number;
+  /** Multiplier for the Halton sub-pixel TAA jitter spread (default `1`). */
+  taaJitterScale?: number;
+  /** Opt-in single-frame spatial edge smoothing in composite when TAA and TAAU are off (default `false`). */
+  edgeSmoothing?: boolean;
   recoveryBackoffMs?: number;
   maxFieldPipelines?: number;
   onDeviceLostPermanent?: (info: { reason?: string; message?: string; attempts?: number }) => void;

@@ -303,7 +303,8 @@ export function buildCustomFieldPbrWgsl(fieldWgsl, mode = 'mesh', opts = {}) {
   const synUv1 = !hIn && hasIn('uv1');
   const synLocal = !hIn && hasIn('localPos');
   const synVScalar = !hIn && hasIn('vertexScalar');
-  const pre = (!hIn ? `struct G4FieldInput{pos:vec3f,normal:vec3f,uv:vec2f,time:f32,curvature:f32,cavity:f32,thickness:f32,viewDir:vec3f,cameraPos:vec3f${synTan ? ',tangent:vec4f' : ''}${synUv1 ? ',uv1:vec2f' : ''}${synLocal ? ',localPos:vec3f' : ''}${synVScalar ? ',vertexScalar:f32' : ''},vCol:vec4f};\n` : '') +
+  const synMatId = !hIn && hasIn('materialId');
+  const pre = (!hIn ? `struct G4FieldInput{pos:vec3f,normal:vec3f,uv:vec2f,time:f32,curvature:f32,cavity:f32,thickness:f32,viewDir:vec3f,cameraPos:vec3f${synTan ? ',tangent:vec4f' : ''}${synUv1 ? ',uv1:vec2f' : ''}${synLocal ? ',localPos:vec3f' : ''}${synVScalar ? ',vertexScalar:f32' : ''}${synMatId ? ',materialId:u32' : ''},vCol:vec4f};\n` : '') +
     (!hOut ? 'struct G4MaterialOut{color:vec3f,roughness:f32,metallic:f32,height:f32,emissive:vec3f,clearcoat:f32};\n' : '');
   const hU = /\bstruct\s+G4FieldUniforms\b/.test(s);
   const hAo = hasOut('ao'), hNo = hasOut('normalOffset'), hNrm = hasOut('normal'), hOp = hasOut('opacity');
@@ -396,6 +397,7 @@ export function buildCustomFieldPbrWgsl(fieldWgsl, mode = 'mesh', opts = {}) {
   // Build positional G4FieldInput(...) in exact struct declaration order (supports classic 7/9/10-field & Phase-0 13-field structs!).
   const fiMap = {
     pos: 'i.worldPos', normal: 'Ng', uv: 'i.uv', time: 'u_frame.camPosTime.w',
+    materialId: 'i.materialId',
     curvature: 'i.attr.x', cavity: 'i.attr.y', thickness: 'i.attr.w',
     viewDir: 'Vf', cameraPos: 'u_frame.camPosTime.xyz',
     tangent: 'wtF', worldTan: 'wtF', uv1: 'i.uv1', localPos: 'i.localPos',
@@ -408,6 +410,7 @@ export function buildCustomFieldPbrWgsl(fieldWgsl, mode = 'mesh', opts = {}) {
     if (synUv1) fiArgs.push('i.uv1');
     if (synLocal) fiArgs.push('i.localPos');
     if (synVScalar) fiArgs.push('i.vScalar');
+    if (synMatId) fiArgs.push('i.materialId');
     fiArgs.push('i.vCol');
   } else {
     fiArgs = [];
@@ -415,7 +418,7 @@ export function buildCustomFieldPbrWgsl(fieldWgsl, mode = 'mesh', opts = {}) {
       const fnm = fm[1], ftp = fm[2].trim();
       if (fnm === 'vCol' || fnm === 'vertexColor') fiArgs.push(ftp.startsWith('vec3') ? 'i.vCol.rgb' : 'i.vCol');
       else if (fnm in fiMap) fiArgs.push(fiMap[fnm]);
-      else fiArgs.push(ftp.startsWith('vec4') ? 'vec4f(0.0)' : ftp.startsWith('vec3') ? 'vec3f(0.0)' : ftp.startsWith('vec2') ? 'vec2f(0.0)' : '0.0');
+      else fiArgs.push(ftp.startsWith('vec4') ? 'vec4f(0.0)' : ftp.startsWith('vec3') ? 'vec3f(0.0)' : ftp.startsWith('vec2') ? 'vec2f(0.0)' : ftp === 'u32' ? '0u' : ftp === 'i32' ? '0' : ftp === 'bool' ? 'false' : '0.0');
     }
   }
   const fiDecl = `let fi=G4FieldInput(${fiArgs.join(',')});`;
