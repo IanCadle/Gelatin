@@ -423,8 +423,8 @@ export class LiveTextureManager {
       const mat = rec?.material ?? world.findMaterial?.(targetOrSource);
       const set = mat?.textures;
       if (set) {
-        const slots = slot ? [slot] : ['baseColor', 'emissive', 'lightmap', 'normal', 'mr', 'occ', 'trans', 'aniso', 'thick'];
-        const slotAlias = { baseColorTexture: 'baseColor', emissiveTexture: 'emissive', lightmapTexture: 'lightmap', normalTexture: 'normal', metallicRoughnessTexture: 'mr', occlusionTexture: 'occ', transmissionTexture: 'trans', anisotropyTexture: 'aniso', thicknessTexture: 'thick' };
+        const slots = slot ? [slot] : ['baseColor', 'emissive', 'lightmap', 'normal', 'mr', 'occ', 'trans', 'aniso', 'thick', 'sheenColor', 'sheenRough', 'irid', 'iridThick'];
+        const slotAlias = { baseColorTexture: 'baseColor', emissiveTexture: 'emissive', lightmapTexture: 'lightmap', normalTexture: 'normal', metallicRoughnessTexture: 'mr', occlusionTexture: 'occ', transmissionTexture: 'trans', anisotropyTexture: 'aniso', thicknessTexture: 'thick', sheenColorTexture: 'sheenColor', sheenRoughnessTexture: 'sheenRough', iridescenceTexture: 'irid', iridescenceThicknessTexture: 'iridThick' };
         for (const sl of slots) {
           const k = slotAlias[sl] ?? sl;
           const src = set[k];

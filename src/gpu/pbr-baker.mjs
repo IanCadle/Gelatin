@@ -224,6 +224,8 @@ fn vmfRough(baseRough:f32,avgN:vec3f)->f32{
 // - flag & 2: pack ORM (R=occ if flag&4 else 1, G=rough, B=metal, A=trans if flag&16 else 1)
 // - flag & 32: pack aux layer (RGB=aniso if flag&64 else (1,0.5,1), A=thick.g if flag&128 else 1)
 // - flag & 256: opaque scan, pack signed relief into unused alpha
+// - flag & 512: pack sheen slice (RGB=sheenColor [lin2srgb if flag&1], A=sheenRoughness.a linear)
+// - flag & 1024: pack iridescence slice (R=irid.r, G=iridThick.g, BA=1.0)
 export const EXT_PACK_WGSL = `struct EP{sz:u32,fl:u32,p0:u32,p1:u32};@group(0)@binding(0)var<uniform>u:EP;@group(0)@binding(1)var aT:texture_2d<f32>;@group(0)@binding(2)var bT:texture_2d<f32>;@group(0)@binding(3)var sp:sampler;@group(0)@binding(4)var dT:texture_storage_2d<rgba8unorm,write>;@group(0)@binding(5)var cT:texture_2d<f32>;
 fn scanValley(uv:vec2f,stepUv:vec2f)->f32{let u=vec2f(stepUv.x,0.);let v=vec2f(0.,stepUv.y);let x=textureSampleLevel(bT,sp,fract(uv-u),0.).x-textureSampleLevel(bT,sp,fract(uv+u),0.).x;let y=textureSampleLevel(bT,sp,fract(uv+v),0.).y-textureSampleLevel(bT,sp,fract(uv-v),0.).y;return x+y;}
 fn scanRelief(uv:vec2f,center:vec3f)->f32{let pitch=vec2f(1.)/vec2f(textureDimensions(bT,0));let cavity=scanValley(uv,1.5*pitch)*.62+scanValley(uv,5.5*pitch)*.38;let d=vec2f(3.5)/vec2f(textureDimensions(aT,0));let e=vec2f(-d.x,d.y);let mean=(textureSampleLevel(aT,sp,fract(uv+d),0.).rgb+textureSampleLevel(aT,sp,fract(uv-d),0.).rgb+textureSampleLevel(aT,sp,fract(uv+e),0.).rgb+textureSampleLevel(aT,sp,fract(uv-e),0.).rgb)*.25;let contrast=dot(mean-center,vec3f(.213,.715,.072));return clamp(.5+.8*cavity+1.5*contrast,0.,1.);}
@@ -232,7 +234,9 @@ fn lin2srgb(c:vec3f)->vec3f{let x=clamp(c,vec3f(0.0),vec3f(1.0));return select(1
 if((u.fl&1u)!=0u){o=vec4f(lin2srgb(a.rgb),a.a);}
 if((u.fl&256u)!=0u){o.a=scanRelief(uv,a.rgb);}
 if((u.fl&2u)!=0u){let b=textureSampleLevel(bT,sp,uv,0.0);let tr=select(1.0,textureSampleLevel(cT,sp,uv,0.0).r,(u.fl&16u)!=0u);o=vec4f(select(1.0,b.r,(u.fl&4u)!=0u),a.g,a.b,tr);}
-if((u.fl&32u)!=0u){let an=select(vec3f(1.0,0.5,1.0),a.rgb,(u.fl&64u)!=0u);let th=select(1.0,textureSampleLevel(bT,sp,uv,0.0).g,(u.fl&128u)!=0u);o=vec4f(an,th);}textureStore(dT,vec2i(g.xy),o);}`;
+if((u.fl&32u)!=0u){let an=select(vec3f(1.0,0.5,1.0),a.rgb,(u.fl&64u)!=0u);let th=select(1.0,textureSampleLevel(bT,sp,uv,0.0).g,(u.fl&128u)!=0u);o=vec4f(an,th);}
+if((u.fl&512u)!=0u){o=vec4f(select(a.rgb,lin2srgb(a.rgb),(u.fl&1u)!=0u),textureSampleLevel(bT,sp,uv,0.0).a);}
+if((u.fl&1024u)!=0u){o=vec4f(a.r,textureSampleLevel(bT,sp,uv,0.0).g,1.0,1.0);}textureStore(dT,vec2i(g.xy),o);}`;
 
 // Texture creation helpers enforcing WebGPU 1.0 legality:
 // - Albedo: rgba8unorm + viewFormats:['rgba8unorm-srgb'], sampling view specifies usage: GPUTextureUsage.TEXTURE_BINDING
@@ -606,8 +610,8 @@ export async function bakeHoistedMaterial(device, fieldGraphOrMat, opts = {}) {
   return bakeProceduralMaterialArrays(device, [mat], { size: opts.size ?? 512, layers: [], tileSizeMetres: opts.tileSizeMetres ?? 1.0 });
 }
 
-// External pack flags: 0 = pass-through sRGB; 1 = linear->sRGB; 2 = ORM; 6 = ORM+occ; 18 = ORM+trans; 22 = ORM+occ+trans; 96 = aniso; 160 = thick; 224 = aniso+thick.
-const EXT_FLAGS = [0, 1, 2, 6, 18, 22, 96, 160, 224, 256, 257];
+// External pack flags: 0 = pass-through sRGB; 1 = linear->sRGB; 2 = ORM; 6 = ORM+occ; 18 = ORM+trans; 22 = ORM+occ+trans; 96 = aniso; 160 = thick; 224 = aniso+thick; 256/257 = scanRelief; 512/513 = sheen; 1024 = iridescence.
+const EXT_FLAGS = [0, 1, 2, 6, 18, 22, 96, 160, 224, 256, 257, 512, 513, 1024];
 
 function getExtCtx(device, baker) {
   if (baker._extCtx) return baker._extCtx;
@@ -785,9 +789,10 @@ export function createExternalMaterialArrays(device, baker, extSpecs, opts = {})
   }
 
   // Native GPU block-compressed 2D texture array fast paths (BC7/BC5/BC3/BC1/ETC2/ASTC) when !includeBase (`P0-1`, `18.01–18.08`).
-  const compAlb = !includeBase ? detectNativeCompressedArray(device, extSpecs, (s) => [s.baseColor, s.hasEmissive ? s.emissive : null], size, mipCount) : null;
+  const compAlb = !includeBase && extSpecs.every((s) => !s.sheenColor && !s.sheenRough)
+    ? detectNativeCompressedArray(device, extSpecs, (s) => [s.baseColor, s.hasEmissive ? s.emissive : null], size, mipCount) : null;
   const compNrm = !includeBase ? detectNativeCompressedArray(device, extSpecs, (s) => [s.normal, s.ccNormal], size, mipCount) : null;
-  const compOrm = !includeBase && extSpecs.every((s) => !s.occ && !s.trans && !s.aniso && !s.thick)
+  const compOrm = !includeBase && extSpecs.every((s) => !s.occ && !s.trans && !s.aniso && !s.thick && !s.irid && !s.iridThick)
     ? detectNativeCompressedArray(device, extSpecs, (s) => [s.mr], size, mipCount)
     : null;
 
@@ -802,7 +807,7 @@ export function createExternalMaterialArrays(device, baker, extSpecs, opts = {})
   const ormMipBuf = halfOrm ? buildMipUniBuf(device, ormSize, ormMips) : null;
   const fits = (s) => {
     const end = s.baseLayer + (s.size ?? 1);
-    if (s.mr || s.occ || s.trans || s.aniso || s.thick) return end <= ormLayers && end <= normalLayers;
+    if (s.mr || s.occ || s.trans || s.aniso || s.thick || s.irid || s.iridThick) return end <= ormLayers && end <= normalLayers;
     if (s.normal || s.ccNormal) return end <= normalLayers;
     return true;
   };
@@ -825,7 +830,7 @@ export function createExternalMaterialArrays(device, baker, extSpecs, opts = {})
   let uniBuf = null;
   if (needUncompCtx) {
     const ud = new ArrayBuffer(EXT_FLAGS.length * 256);
-    for (let i = 0; i < EXT_FLAGS.length; i++) new Uint32Array(ud, i * 256, 2).set([i >= 2 && i <= 8 ? ormSize : size, EXT_FLAGS[i]]);
+    for (let i = 0; i < EXT_FLAGS.length; i++) new Uint32Array(ud, i * 256, 2).set([(EXT_FLAGS[i] & (2 | 32 | 1024)) !== 0 ? ormSize : size, EXT_FLAGS[i]]);
     uniBuf = device.createBuffer({ label: 'ext-pack-uniforms', size: ud.byteLength, usage: UNIF });
     device.queue.writeBuffer(uniBuf, 0, ud);
   }
@@ -872,8 +877,12 @@ export function createExternalMaterialArrays(device, baker, extSpecs, opts = {})
     const eT = (!compAlb && s.hasEmissive && s.baseLayer + 1 < totalLayers) ? upTex2D(device, s.emissive, temps, cache) : null;
     const anT = (!compOrm && (s.aniso || s.thick) && s.baseLayer + 1 < totalLayers) ? upTex2D(device, s.aniso, temps, cache) : null;
     const thT = (!compOrm && (s.aniso || s.thick) && s.baseLayer + 1 < totalLayers) ? upTex2D(device, s.thick, temps, cache) : null;
+    const shCT = (!compAlb && s.sheenOffset && s.baseLayer + s.sheenOffset < totalLayers) ? upTex2D(device, s.sheenColor, temps, cache) : null;
+    const shRT = (!compAlb && s.sheenOffset && s.baseLayer + s.sheenOffset < totalLayers) ? upTex2D(device, s.sheenRough, temps, cache) : null;
+    const irT = (!compOrm && s.iridOffset && s.baseLayer + s.iridOffset < totalLayers) ? upTex2D(device, s.irid, temps, cache) : null;
+    const irThT = (!compOrm && s.iridOffset && s.baseLayer + s.iridOffset < totalLayers) ? upTex2D(device, s.iridThick, temps, cache) : null;
 
-    const needCompute = Boolean(!compAlb || (!compOrm && (mT || oT || tT || anT || thT)));
+    const needCompute = Boolean(!compAlb || (!compOrm && (mT || oT || tT || anT || thT || irT || irThT)));
     if (needCompute) {
       const p = enc.beginComputePass({ label: 'ext-mat-pack' });
       p.setPipeline(ctx.pipeline);
@@ -902,6 +911,11 @@ export function createExternalMaterialArrays(device, baker, extSpecs, opts = {})
           pk(emEncodeLin ? 1 : 0, eT?.view ?? ctx.wV, ctx.wV, ctx.wV, albedoArray, s.baseLayer + 1, true);
           albM.push([albedoArray, s.baseLayer + 1, false]);
         }
+        if (s.sheenOffset && s.baseLayer + s.sheenOffset < totalLayers && (shCT || shRT)) {
+          const shEncodeLin = Boolean(shCT && (s.sheenColor?.srgb === false || shCT.hardwareSrgb));
+          pk(shEncodeLin ? 12 : 11, shCT?.view ?? ctx.wV, shRT?.view ?? ctx.wV, ctx.wV, albedoArray, s.baseLayer + s.sheenOffset, true);
+          albM.push([albedoArray, s.baseLayer + s.sheenOffset, false]);
+        }
       }
       if (!compOrm) {
         if (mT || oT || tT) {
@@ -916,6 +930,11 @@ export function createExternalMaterialArrays(device, baker, extSpecs, opts = {})
           pk(anT && thT ? 8 : thT ? 7 : 6, anT?.view ?? ctx.wV, thT?.view ?? ctx.wV, ctx.wV, ormArray, s.baseLayer + 1, false);
           if (!compNrm && !ccNT) { normJobs.push([ctx.nV, s.baseLayer + 1]); nrmM.push([normalArray, s.baseLayer + 1]); }
           ormM.push([ormArray, normalArray, s.baseLayer + 1]);
+        }
+        if (s.iridOffset && s.baseLayer + s.iridOffset < totalLayers && (irT || irThT)) {
+          pk(13, irT?.view ?? ctx.wV, irThT?.view ?? ctx.wV, ctx.wV, ormArray, s.baseLayer + s.iridOffset, false);
+          if (!compNrm) { normJobs.push([ctx.nV, s.baseLayer + s.iridOffset]); nrmM.push([normalArray, s.baseLayer + s.iridOffset]); }
+          ormM.push([ormArray, normalArray, s.baseLayer + s.iridOffset]);
         }
       } else if (!compNrm && nT) {
         normJobs.push([nT.view, s.baseLayer]);
@@ -1010,15 +1029,15 @@ export function createExternalMaterialArrays(device, baker, extSpecs, opts = {})
       if (!fits(spec)) return false;
       const canCompress = (src) => Boolean(!includeBase && src?.compressed && src?.gpuFormat && COMPRESSED_FORMAT_FEATURE[src.gpuFormat] && device.features?.has?.(COMPRESSED_FORMAT_FEATURE[src.gpuFormat]));
       if (compAlb) {
-        if (spec.baseColor && (!spec.baseColor.compressed || spec.baseColor.gpuFormat !== compAlb.format || spec.baseColor.width !== size || spec.baseColor.height !== size)) return false;
-      } else if (canCompress(spec.baseColor)) return false;
+        if (spec.sheenColor || spec.sheenRough || (spec.baseColor && (!spec.baseColor.compressed || spec.baseColor.gpuFormat !== compAlb.format || spec.baseColor.width !== size || spec.baseColor.height !== size))) return false;
+      } else if (canCompress(spec.baseColor) && !spec.sheenColor && !spec.sheenRough) return false;
       if (compNrm) {
         if (spec.normal && (!spec.normal.compressed || spec.normal.gpuFormat !== compNrm.format || spec.normal.width !== size || spec.normal.height !== size)) return false;
         if (spec.ccNormal && (!spec.ccNormal.compressed || spec.ccNormal.gpuFormat !== compNrm.format || spec.ccNormal.width !== size || spec.ccNormal.height !== size)) return false;
       } else if (canCompress(spec.normal) || canCompress(spec.ccNormal)) return false;
       if (compOrm) {
-        if (spec.occ || spec.trans || spec.aniso || spec.thick || (spec.mr && (!spec.mr.compressed || spec.mr.gpuFormat !== compOrm.format || spec.mr.width !== size || spec.mr.height !== size))) return false;
-      } else if (canCompress(spec.mr) && !spec.occ && !spec.trans && !spec.aniso && !spec.thick) return false;
+        if (spec.occ || spec.trans || spec.aniso || spec.thick || spec.irid || spec.iridThick || (spec.mr && (!spec.mr.compressed || spec.mr.gpuFormat !== compOrm.format || spec.mr.width !== size || spec.mr.height !== size))) return false;
+      } else if (canCompress(spec.mr) && !spec.occ && !spec.trans && !spec.aniso && !spec.thick && !spec.irid && !spec.iridThick) return false;
       return true;
     },
     updateSpec(spec) {

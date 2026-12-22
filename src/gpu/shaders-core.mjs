@@ -44,10 +44,12 @@ return vec4f(evalSkyRadiance(dir,u_frame,true),0.0);}
 // Normal textures use rg8unorm (2 B/px, WebGPU 1.0 legal) and reconstruct Z analytically via COMMON_WGSL recN().
 export const PBR_FS_CORE = `${PBR_HDR}${MESH_VSOUT}
 struct TexUv{uv:vec2f,gx:vec2f,gy:vec2f};struct TexNO{o:vec4f,n:vec3f};
-fn slotUv(i:MeshVsOut,us:f32,d0:vec4f,d1:vec4f,slot:u32)->TexUv{let mid=i.materialId;let gx=matSlotUvD(slotPick(d0.xy,d1.xy,mid,slot),us,mid,slot);let gy=matSlotUvD(slotPick(d0.zw,d1.zw,mid,slot),us,mid,slot);
-return TexUv(matSlotUv(slotPick(i.uv,i.uv1,mid,slot),us,mid,slot,max(max(abs(gx.x),abs(gx.y)),max(abs(gy.x),abs(gy.y)))),gx,gy);}
+fn slotUvAt(i:MeshVsOut,us:f32,d0:vec4f,d1:vec4f,tc:u32,xf:u32)->TexUv{let mid=i.materialId;let gx=matSlotUvD(slotPick(d0.xy,d1.xy,mid,tc),us,mid,xf);let gy=matSlotUvD(slotPick(d0.zw,d1.zw,mid,tc),us,mid,xf);
+return TexUv(matSlotUv(slotPick(i.uv,i.uv1,mid,tc),us,mid,xf,max(max(abs(gx.x),abs(gx.y)),max(abs(gy.x),abs(gy.y)))),gx,gy);}
+fn slotUv(i:MeshVsOut,us:f32,d0:vec4f,d1:vec4f,slot:u32)->TexUv{return slotUvAt(i,us,d0,d1,slot,slot);}
 fn baseUv(i:MeshVsOut,us:f32,d0:vec4f,d1:vec4f)->TexUv{if(G4_KHR_EXT){return slotUv(i,us,d0,d1,0u);}let gx=matUvD(d0.xy,us,i.materialId);let gy=matUvD(d0.zw,us,i.materialId);return TexUv(matUv(i.uv,us,i.materialId,max(max(abs(gx.x),abs(gx.y)),max(abs(gy.x),abs(gy.y)))),gx,gy);}
 fn sampA(uExt:bool,lu:u32,b:TexUv)->vec4f{if(uExt){return textureSampleGrad(extAlbedoTex,texSampler,b.uv,lu,b.gx,b.gy);}return textureSampleGrad(albedoTex,texSampler,b.uv,lu,b.gx,b.gy);}
+fn sampO(uExt:bool,lu:u32,b:TexUv)->vec4f{if(uExt){return textureSampleGrad(extOrmTex,texSampler,b.uv,lu,b.gx,b.gy);}return textureSampleGrad(ormTex,texSampler,b.uv,lu,b.gx,b.gy);}
 fn sampNO(mf:u32,lu:u32,n:TexUv,m:TexUv,o:TexUv)->TexNO{var s=TexNO(vec4f(1.0),vec3f(0.0,0.0,1.0));
 if((mf&16u)!=0u){if((mf&64u)==0u){s.n=recN(textureSampleGrad(extNormalTex,texSampler,n.uv,lu,n.gx,n.gy).xy);}if((mf&128u)==0u){s.o=textureSampleGrad(extOrmTex,texSampler,m.uv,lu,m.gx,m.gy);if(G4_KHR_EXT&&any(o.uv!=m.uv)){s.o.r=textureSampleGrad(extOrmTex,texSampler,o.uv,lu,o.gx,o.gy).r;}}}
 else{if((mf&64u)==0u){s.n=recN(textureSampleGrad(normalTex,texSampler,n.uv,lu,n.gx,n.gy).xy);}if((mf&128u)==0u){s.o=textureSampleGrad(ormTex,texSampler,m.uv,lu,m.gx,m.gy);if(G4_KHR_EXT&&any(o.uv!=m.uv)){s.o.r=textureSampleGrad(ormTex,texSampler,o.uv,lu,o.gx,o.gy).r;}}}return s;}
@@ -144,6 +146,9 @@ if(useBvl){em+=al*(1.0-mt)*i.vCol.rgb*INV_PI;}
 if((xF&8u)!=0u&&ht){em+=al*(1.0-mt)*textureSampleLevel(extAlbedoTex,texSampler,i.uv1,lu,0.0).rgb*INV_PI;}
 var anMap=vec3f(1.0,0.5,1.0);
 if(G4_KHR_EXT&&G4_ANISO&&ht&&(mf&1048576u)!=0u){let tA=slotUv(i,us,d0,d1,6u);if(uExt){anMap=textureSampleGrad(extOrmTex,texSampler,tA.uv,lu+1u,tA.gx,tA.gy).rgb;}else{anMap=textureSampleGrad(ormTex,texSampler,tA.uv,lu+1u,tA.gx,tA.gy).rgb;}}
+if(G4_KHR_EXT&&ht){let kb=i.materialId*16u;if(kb+15u<arrayLength(&matExt)){let kf=u32(round(max(matExt[kb+15u].x,0.0)));let shO=kf&3u;let irO=(kf>>2u)&3u;
+if(shO>0u){let aMx=select(textureNumLayers(albedoTex),textureNumLayers(extAlbedoTex),uExt);if(lu+shO<aMx){let shS=select(0u,5u,(kf&256u)!=0u);let shT=select(10u,9u,(kf&16u)!=0u);let s0=sampA(uExt,lu+shO,slotUvAt(i,us,d0,d1,shT,shS));var shA=s0.a;if((kf&48u)==48u){let um=uvMask(i.materialId);if(((um>>9u)&1u)!=((um>>10u)&1u)){shA=sampA(uExt,lu+shO,slotUvAt(i,us,d0,d1,10u,shS)).a;}}g4_shMap=vec4f(select(vec3f(1.0),s0.rgb,(kf&16u)!=0u),select(1.0,shA,(kf&32u)!=0u));}}
+if(irO>0u){let oMx=select(textureNumLayers(ormTex),textureNumLayers(extOrmTex),uExt);if(lu+irO<oMx){let irS=select(0u,5u,(kf&512u)!=0u);let irT=select(12u,11u,(kf&64u)!=0u);let o0=sampO(uExt,lu+irO,slotUvAt(i,us,d0,d1,irT,irS));var irG=o0.g;if((kf&192u)==192u){let um=uvMask(i.materialId);if(((um>>11u)&1u)!=((um>>12u)&1u)){irG=sampO(uExt,lu+irO,slotUvAt(i,us,d0,d1,12u,irS)).g;}}g4_irMap=vec2f(select(1.0,o0.r,(kf&64u)!=0u),select(1.0,irG,(kf&128u)!=0u));}}}}
 let pv=PbrVsOut(i.clip,i.worldPos,i.worldNorm,i.uv,i.attr,i.worldRad,i.materialId,i.pickId,i.instSeed);
 let res=shadePbrSurfaceEx(pv,m,Ng,N,dx,dy,ux,uy,al,sqrt(clamp(rg*rg+gAa,0.0009,0.9604)),mt,cc,cr,ao,em,vT,vB,hasVT,anMap);
 if(isBlend){return vec4f(select(res.rgb,res.rgb/max(u_frame.renderParams.x,0.05),res.a<-0.5),select(alpha,1.0,u_frame.modeParams.y!=0u));}

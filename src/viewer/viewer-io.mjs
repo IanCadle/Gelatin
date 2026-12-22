@@ -824,7 +824,7 @@ vec3 o=mix(b,envSky(vec3(R.x,max(R.y,.015),R.z),.25),fS(nv,vec3(.02)).r)+E[2].rg
 o=air(o);if(!STUDIO){float q=smoothstep(min(E[7].y*.11,54.),min(E[7].y*.3,118.),s);o=mix(o,sky(d,false),clamp(max(q*q,(1.-smoothstep(0.,.09,abs(d.y)))*smoothstep(38.,96.,s)),0.,1.));}fc=show(max(o,vec3(0.)),1.);}`;
 
 // O(1) rational AgX inverse (zero loops, <0.0012 error across [0,1]).
-export const GL_GLASS_FS = `uniform sampler2D bg;uniform vec2 px;uniform int back;
+export const GL_GLASS_FS = `uniform sampler2D bg;uniform vec2 px;uniform int back;uniform vec4 uSpec;
 mat3 gFrame(vec3 N,vec3 dx,vec3 dy,vec2 ux,vec2 uy){vec3 q=cross(dy,N),p=cross(N,dx),T=q*ux.x+p*uy.x,B=-(q*ux.y+p*uy.y);float t2=dot(T,T),b2=dot(B,B);return mat3(t2>1e-30?T*inversesqrt(t2):vec3(0.),b2>1e-30?B*inversesqrt(b2):vec3(0.),N);}
 vec3 gBg(vec2 u,float l){if(l<.02)return textureLod(bg,u,0.).rgb;vec2 d=px*exp2(l)*1.15;
 return textureLod(bg,u,l).rgb*.25+(textureLod(bg,u+vec2(-d.x,-d.y),l).rgb+textureLod(bg,u+vec2(d.x,-d.y),l).rgb+textureLod(bg,u+vec2(-d.x,d.y),l).rgb+textureLod(bg,u+vec2(d.x,d.y),l).rgb)*.125+(textureLod(bg,u+vec2(d.x*1.5,0.),l).rgb+textureLod(bg,u+vec2(-d.x*1.5,0.),l).rgb+textureLod(bg,u+vec2(0.,d.y*1.5),l).rgb+textureLod(bg,u+vec2(0.,-d.y*1.5),l).rgb)*.0625;}
@@ -842,7 +842,9 @@ float rgRaw=clamp(M[0].w*((tm&2u)!=0u?texture(uOrmMap,muvS(2,(um&2u)!=0u)).g:1.)
 if(A!=0&&A!=9){fc=A==8?vec4(0.,0.,0.,1.):vec4(aov(bc,N,rgRaw,at.x,at.y),1.);return;}
 float thM=(tm&64u)!=0u?texture(uThickMap,muvS(5,(um&32u)!=0u)).g:max(at.w,.25);
 float ir=max(M[1].w,1.05),tr=M[6].x,q=M[6].y*max(wSc,1e-4)*thM,nv=max(dot(N,V),1e-4),f0s=(ir-1.)/(ir+1.),Fs=fD(nv,ir);
-float irK=M[12].x;vec3 Fv=irK>.001?mix(vec3(Fs),evalIrid(1.,M[12].y,nv,M[12].w,vec3(f0s*f0s)),irK):vec3(Fs);vec2 uv=gl_FragCoord.xy*px;
+float spF=clamp(uSpec.w,0.,1.),gx=clamp(1.-nv,0.,1.),gx2=gx*gx;vec3 sc=max(uSpec.rgb,vec3(0.)),f0v=min(vec3(f0s*f0s)*sc,vec3(1.))*spF;
+vec3 Fv=(spF<.9999||any(greaterThan(abs(sc-vec3(1.)),vec3(1e-4))))?f0v+(vec3(spF)-f0v)*(gx2*gx2*gx):vec3(Fs);
+float irK=M[12].x;if(irK>.001)Fv=mix(Fv,evalIrid(1.,M[12].y,nv,M[12].w,f0v),irK);vec2 uv=gl_FragCoord.xy*px;
 if(back>0){fc=show(undo(texture(bg,uv).rgb)+envG(N,V,clamp(rgRaw,.02,.65),ir,Fv)*.28*tr*exp(-M[7].rgb*max(q,.005))*bc,1.);return;}
 float rg=clamp(rgRaw,.02,.85),th=max(q,.004),dp=clamp(M[2].w,0.,.18);
 vec2 o=vec2(dot(N,E[14].xyz),dot(N,E[15].xyz))*((ir-1.)*clamp(th*.35+.035,.015,.16)*(1.-nv*.55));

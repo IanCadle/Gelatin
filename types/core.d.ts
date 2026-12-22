@@ -391,9 +391,9 @@ export interface MaterialInput {
   iridescenceIor?: number;
   /** KHR_materials_iridescence thin-film thickness `[minNm, maxNm]` (default `[100, 400]`). */
   iridescenceThicknessRange?: number | Vec2Input;
-  /** KHR_materials_specular dielectric specular factor in `[0, 1]` (default `1`). */
+  /** KHR_materials_specular dielectric specular factor in `[0, 1]` (default `1`; scales dielectric F0 and grazing F90 across WebGPU, Meshlet, WebGL 2, and Software). */
   specularFactor?: number;
-  /** KHR_materials_specular dielectric F0 colour tint (linear RGB, default `[1, 1, 1]`). */
+  /** KHR_materials_specular dielectric F0 colour tint (linear RGB, default `[1, 1, 1]`; honoured across WebGPU, Meshlet, WebGL 2, and Software). */
   specularColor?: ColorInput;
   /** Built-in procedural texture, by name or layer index. `'none'` means no texture. */
   texture?: string | number;
@@ -409,9 +409,13 @@ export interface MaterialInput {
   anisotropyTexture?: TextureInput | null;
   thicknessTexture?: TextureInput | null;
   clearcoatNormalTexture?: TextureInput | null;
+  /** KHR_materials_sheen colour map (sRGB `.rgb`, multiplies `sheenColor` on WebGPU and Meshlet; WebGL 2 and Software warn once). */
   sheenColorTexture?: TextureInput | null;
+  /** KHR_materials_sheen roughness map (linear `.a`, multiplies `sheenRoughness` on WebGPU and Meshlet; WebGL 2 and Software warn once). */
   sheenRoughnessTexture?: TextureInput | null;
+  /** KHR_materials_iridescence strength map (linear `.r`, multiplies `iridescence` on WebGPU and Meshlet; WebGL 2 and Software warn once). */
   iridescenceTexture?: TextureInput | null;
+  /** KHR_materials_iridescence thickness map (linear `.g`, blends `iridescenceThicknessRange[0..1]` on WebGPU and Meshlet; WebGL 2 and Software warn once). */
   iridescenceThicknessTexture?: TextureInput | null;
   /** Dedicated baked RGB lightmap texture (independent of `emissiveTexture`, defaults to `uv1` / `UV2`). */
   lightmapTexture?: TextureInput | null;

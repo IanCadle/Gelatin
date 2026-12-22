@@ -644,7 +644,7 @@ test('Pipelines._key separates lean zero-HDRI direct pipelines from full HDRI pi
 test('Wave 9 Battle Test C root fixes: grazing IBL energy conservation, dynamic horizon fog, crisp SSAO, VisBuffer AOVs, CLOD Hi-Z/cone culling & single-batch gpuCull gate', async () => {
   // 1. Grazing-angle IBL energy conservation (kills 1px black outlines on rough shadowed surfaces!)
   const leanPbr = buildLeanDirectPbrWgsl(traitBits({ SKY: 1, SHADOW: 1 }), false);
-  assert.ok(PBR_SHADING_INCLUDE_WGSL.includes('let FssEss=(F0*bp.ab.x+vec3f(bp.ab.y))*bp.ms;'), 'shadePbrSurface uses FssEss multi-scatter energy conservation');
+  assert.ok(PBR_SHADING_INCLUDE_WGSL.includes('let FssEss=(F0*bp.ab.x+vec3f(f90*bp.ab.y))*bp.ms;'), 'shadePbrSurface uses FssEss multi-scatter energy conservation');
   assert.ok(!PBR_SHADING_INCLUDE_WGSL.includes('(vec3f(1.0)-fSch(nv,F0))*(1.0-mt)*al*di'), 'shadePbrSurface removes smooth-Fresnel grazing black hole');
   assert.ok(leanPbr.includes('let FssEss=(F0*ab.x+vec3f(ab.y))*ms;'), 'lean direct PBR uses FssEss energy conservation');
   assert.ok(!leanPbr.includes('(vec3f(1.0)-fSch(nv,F0))'), 'lean direct PBR removes smooth-Fresnel grazing black hole');
@@ -802,9 +802,9 @@ test('Wave 12 P0: 4x MSAA -> setTAA(true) recreates 1x depth BEFORE _bind() and 
 });
 
 test('Wave 12 P0/P1/P2: WebGPU per-slot UV transforms, sheen, iridescence, anisotropyTexture, thicknessTexture, vertex TANGENT & glass bleed guard', async () => {
-  // 1. MAT_EXT_BYTES = 224 (56 floats), per-slot UV transforms, sheen, iridescence & thin-walled thickness=0
-  assert.equal(MAT_EXT_FLOATS, 56);
-  assert.equal(MAT_EXT_BYTES, 224);
+  // 1. MAT_EXT_BYTES = 256 (64 floats), per-slot UV transforms, sheen, iridescence, specular & thin-walled thickness=0
+  assert.equal(MAT_EXT_FLOATS, 64);
+  assert.equal(MAT_EXT_BYTES, 256);
   const thinGlass = normalizeMaterial({ id: 'thin', layer: 'glass', transmission: 1, thickness: 0, ior: 1.5 });
   const gpuGlass = packMaterialGpu(thinGlass, new Float32Array(40));
   assert.equal(gpuGlass[29], 0, 'thin-walled glTF glass preserves thickness === 0 (never clamped up to 0.001)');

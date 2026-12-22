@@ -17,6 +17,8 @@ const MAPS = {
   baseColorTexture: 'baseColor', normalTexture: 'normal', metallicRoughnessTexture: 'mr',
   occlusionTexture: 'occ', emissiveTexture: 'emissive', lightmapTexture: 'lightmap', transmissionTexture: 'trans',
   anisotropyTexture: 'aniso', thicknessTexture: 'thick', clearcoatNormalTexture: 'ccNormal',
+  sheenColorTexture: 'sheenColor', sheenRoughnessTexture: 'sheenRough',
+  iridescenceTexture: 'irid', iridescenceThicknessTexture: 'iridThick',
 };
 
 const sourcesOf = (set) => Object.values(MAPS).map((k) => set[k]).filter(Boolean);
@@ -70,16 +72,16 @@ function plannedPageBytes(specs, side, baseCount, spare, tight, halfOrm, device)
   let ext = 0, normals = baseCount, orm = baseCount;
   for (const s of specs) {
     ext += s.size;
-    const packed = Boolean(s.mr || s.occ || s.trans || s.aniso || s.thick);
+    const packed = Boolean(s.mr || s.occ || s.trans || s.aniso || s.thick || s.irid || s.iridThick);
     if (packed || s.normal || s.ccNormal) normals += s.size;
     if (packed) orm += s.size;
   }
   const colour = Math.max(1, baseCount + ext + spare);
   const nLayers = tight ? Math.max(1, normals) : colour;
   const oLayers = tight ? Math.max(1, orm) : colour;
-  const cAlb = baseCount ? 0 : uniformCompBpp(specs, (s) => [s.baseColor, s.hasEmissive ? s.emissive : null], side, device);
+  const cAlb = !baseCount && specs.every((s) => !s.sheenColor && !s.sheenRough) ? uniformCompBpp(specs, (s) => [s.baseColor, s.hasEmissive ? s.emissive : null], side, device) : 0;
   const cNrm = baseCount ? 0 : uniformCompBpp(specs, (s) => [s.normal, s.ccNormal], side, device);
-  const cOrm = !baseCount && specs.every((s) => !s.occ && !s.trans && !s.aniso && !s.thick) ? uniformCompBpp(specs, (s) => [s.mr], side, device) : 0;
+  const cOrm = !baseCount && specs.every((s) => !s.occ && !s.trans && !s.aniso && !s.thick && !s.irid && !s.iridThick) ? uniformCompBpp(specs, (s) => [s.mr], side, device) : 0;
   const albPart = (cAlb || 4) * colour;
   const nrmPart = (cNrm || 2) * (cNrm ? colour : nLayers);
   const ormPart = (cOrm || 4) * (halfOrm && !cOrm ? 0.25 : 1) * (cOrm ? colour : oLayers);
@@ -140,9 +142,15 @@ export class MaterialTextures {
       const scanRelief = packedScan(mat.look, maps);
       for (const s of this.sets) if (s.scanRelief === scanRelief && Object.values(MAPS).every((k) => sameSource(s[k], maps[k]))) { set = s; break; }
       if (!set) {
-        const hasEm = Boolean(maps.emissive), hasLm = Boolean(maps.lightmap), hasAux = Boolean(hasEm || hasLm || maps.aniso || maps.thick || maps.ccNormal);
+        const hasEm = Boolean(maps.emissive), hasLm = Boolean(maps.lightmap);
+        const hasSheenTex = Boolean(maps.sheenColor || maps.sheenRough), hasIridTex = Boolean(maps.irid || maps.iridThick);
+        const hasAnisoThick = Boolean(maps.aniso || maps.thick);
         const lmOff = hasLm ? (hasEm ? 2 : 1) : 0;
-        set = { ...maps, scanRelief, hasEmissive: hasEm, hasLightmap: hasLm, lightmapOffset: lmOff, hasAux, isCutout: false, alphaCutoff: 0, size: (hasEm && hasLm) ? 3 : hasAux ? 2 : 1, baseLayer: -1, users: 0, stale: true, noRoom: false, settled: false, label: id };
+        const sheenOff = hasSheenTex ? (1 + (hasEm ? 1 : 0) + (hasLm ? 1 : 0)) : 0;
+        const iridOff = hasIridTex ? ((hasAnisoThick || maps.ccNormal) ? 2 : 1) : 0;
+        const hasAux = Boolean(hasEm || hasLm || hasSheenTex || hasIridTex || hasAnisoThick || maps.ccNormal);
+        const size = Math.max(1, hasEm ? 2 : 1, lmOff + 1, sheenOff + 1, (hasAnisoThick || maps.ccNormal) ? 2 : 1, iridOff + 1);
+        set = { ...maps, scanRelief, hasEmissive: hasEm, hasLightmap: hasLm, lightmapOffset: lmOff, sheenOffset: sheenOff, iridOffset: iridOff, hasAux, isCutout: false, alphaCutoff: 0, size, baseLayer: -1, users: 0, stale: true, noRoom: false, settled: false, label: id };
         this.sets.add(set);
       }
       if ((mat.look.alphaCutoff ?? 0) > 0.001) {
@@ -226,6 +234,12 @@ export class MaterialTextures {
         layer: s.baseLayer,
         scanRelief: s.scanRelief && this.hasImage(s.baseColor) && this.hasImage(s.normal),
         lightmapOffset: s.lightmapOffset || 0,
+        sheenOffset: s.sheenOffset || 0,
+        iridOffset: s.iridOffset || 0,
+        hasSheenColor: Boolean(s.sheenColor),
+        hasSheenRough: Boolean(s.sheenRough),
+        hasIridTex: Boolean(s.irid),
+        hasIridThick: Boolean(s.iridThick),
         flags: 1 | (s.hasEmissive ? 2 : 0) | (this.smallArrays ? (!s.small ? 16 : 0) : this.separate ? 16 : 0) | (s.trans ? 32 : 0) | (s.normal ? 0 : 64) | (s.mr || s.occ ? 0 : 128) | (s.aniso ? 1048576 : 0) | (s.thick ? 2097152 : 0) | (s.ccNormal ? 4194304 : 0),
       } : null;
       // These bits are otherwise part of the opacity field. Keep opacity
@@ -235,7 +249,10 @@ export class MaterialTextures {
         if (detail.surfaceMicro && s.normal) images.flags |= 512;
         if (detail.terrainClip && this.smallArrays && this.clipLayer >= 0) images.flags |= 1024;
       }
-      if (m.images?.layer === images?.layer && m.images?.flags === images?.flags && m.images?.lightmapOffset === images?.lightmapOffset && m.images?.scanRelief === images?.scanRelief) continue;
+      if (m.images?.layer === images?.layer && m.images?.flags === images?.flags && m.images?.lightmapOffset === images?.lightmapOffset && m.images?.scanRelief === images?.scanRelief
+          && m.images?.sheenOffset === images?.sheenOffset && m.images?.iridOffset === images?.iridOffset
+          && m.images?.hasSheenColor === images?.hasSheenColor && m.images?.hasSheenRough === images?.hasSheenRough
+          && m.images?.hasIridTex === images?.hasIridTex && m.images?.hasIridThick === images?.hasIridThick) continue;
       m.images = images; changed.push(m);
     }
     return { replaced, changed, baked };
@@ -297,7 +314,7 @@ export class MaterialTextures {
             while (smallSize < maxSmall && smallSize < 1024) smallSize <<= 1;
             smallSize = Math.min(1024, smallSize);
           }
-          const halfOrm = rawSize === 2048 && large.every((s) => !s.trans && !s.aniso && !s.thick &&
+          const halfOrm = rawSize === 2048 && large.every((s) => !s.trans && !s.aniso && !s.thick && !s.irid && !s.iridThick &&
             [s.mr, s.occ].every((src) => !src || this.sizeOf(src) <= 1024));
           const largeComp = large.some((s) => sourcesOf(s).some((src) => src.compressed && hasCompFeat(this.device, src.gpuFormat) && this.sizeOf(src) === rawSize));
           const largeBytes = plannedPageBytes(large, rawSize, 0, 0, true, halfOrm, this.device);
@@ -358,7 +375,7 @@ export class MaterialTextures {
         const tight = !plan.hasComp || split;
         let normalLayers = Math.max(1, pageBase), ormLayers = Math.max(1, pageBase);
         if (tight) {
-          const rank = (s) => (s.mr || s.occ || s.trans || s.aniso || s.thick ? 0 : s.normal || s.ccNormal ? 1 : 2);
+          const rank = (s) => (s.mr || s.occ || s.trans || s.aniso || s.thick || s.irid || s.iridThick ? 0 : s.normal || s.ccNormal ? 1 : 2);
           specs.sort((a, b) => rank(a) - rank(b));
           let at = pageBase;
           for (const s of specs) {
@@ -371,7 +388,7 @@ export class MaterialTextures {
           let at = pageBase;
           for (const s of specs) { s.baseLayer = at; at += s.size; }
         }
-        const halfOrm = !isSmallPage && split && sz === 2048 && !includePageBase && specs.every((s) => !s.trans && !s.aniso && !s.thick &&
+        const halfOrm = !isSmallPage && split && sz === 2048 && !includePageBase && specs.every((s) => !s.trans && !s.aniso && !s.thick && !s.irid && !s.iridThick &&
           [s.mr, s.occ].every((src) => !src || this.sizeOf(src) <= 1024));
         return bakerModCache.createExternalMaterialArrays(this.device, this.baker, specs, {
           size: sz, includeBase: includePageBase, halfOrm,
@@ -427,7 +444,6 @@ export class MaterialTextures {
         }
       }
     }
-
     previous?.destroy();
     this.layers = new RangeAllocator(this.arrays.layerCount); this.layers.alloc(this.smallArrays ? this.arrays.layerCount : next);
     this.rebuildCount++;

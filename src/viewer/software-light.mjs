@@ -178,16 +178,21 @@ export function createLight(env, cam, time) {
     const coatAdd = m.clearcoatMode === 'additive';
     const rawSss = clamp(ext?.sss ?? m.sss ?? 0, 0, 1), thOv = ext?.thickness;
     const sss = rawSss > 0.005 ? rawSss : (m.ssss && thOv != null ? clamp(m.ssssStrength ?? 1, 0, 1) : 0);
-    const f0d = clamp(0.04 * max(ext?.specular ?? 1, 0), 0, 0.99);
+    const ior = max(m.ior ?? 1.5, 1), iF = (ior - 1) / (ior + 1), iF0 = iF * iF;
+    const spF = ext?.specular != null ? 1 : clamp(m.specularFactor ?? 1, 0, 1);
+    const spC = m.specularColor;
+    const f90 = ext?.specular != null ? 1 : spF + (1 - spF) * metal;
+    const f0Ext = ext?.specular != null ? clamp(0.04 * max(ext.specular, 0), 0, 0.99) : -1;
     const shC = ext?.sheenColor ?? m.sheenColor, shR = clamp(ext?.sheenRough ?? m.sheenRoughness ?? 0.5, 0.07, 1);
     const shM = shC ? max(shC[0], shC[1], shC[2]) : 0;
     const essV = ggxAB(rough, nv, abV), ms = 1 / essV - 1;
     const essA1 = ggxAB(rough, 0.45970084, abA1), essA2 = ggxAB(rough, 0.88807383, abA2), msA1 = 1 / essA1 - 1, msA2 = 1 / essA2 - 1;
     for (let i = 0; i < 3; i++) {
+      const f0d = f0Ext >= 0 ? f0Ext : Math.min(iF0 * max(spC ? spC[i] : 1, 0), 1) * spF;
       const f0 = f0d + (albedo[i] - f0d) * metal;
       F0[i] = f0;
-      Ev[i] = clamp((f0 * abV[0] + abV[1]) * (1 + f0 * ms), 0, 0.999);
-      Eavg[i] = 0.5 * (clamp((f0 * abA1[0] + abA1[1]) * (1 + f0 * msA1), 0, 0.999) + clamp((f0 * abA2[0] + abA2[1]) * (1 + f0 * msA2), 0, 0.999));
+      Ev[i] = clamp((f0 * abV[0] + f90 * abV[1]) * (1 + f0 * ms), 0, 0.999);
+      Eavg[i] = 0.5 * (clamp((f0 * abA1[0] + f90 * abA1[1]) * (1 + f0 * msA1), 0, 0.999) + clamp((f0 * abA2[0] + f90 * abA2[1]) * (1 + f0 * msA2), 0, 0.999));
       out[i] = 0; through[i] = 0;
     }
     let cEssV = 1, cMs = 1, cEv = 0, cEavg = 0;
@@ -235,8 +240,8 @@ export function createLight(env, cam, time) {
       }
     }
     for (let i = 0; i < 3; i++) {
-      const f = F0[i] + (1 - F0[i]) * fresnel, mc = 1 + F0[i] * ms;
-      const El = nl > 0 ? clamp((F0[i] * abL[0] + abL[1]) * (1 + F0[i] * msL), 0, 0.999) : 0;
+      const f = F0[i] + (f90 - F0[i]) * fresnel, mc = 1 + F0[i] * ms;
+      const El = nl > 0 ? clamp((F0[i] * abL[0] + f90 * abL[1]) * (1 + F0[i] * msL), 0, 0.999) : 0;
       const diffW = (1 - Ev[i]) * (1 - El) / max(1 - Eavg[i], 1e-3);
       const baseDir = nl > 0 ? ((diffW * (1 - metal) * albedo[i] / PI * dOn + f * shine * mc * sOn) * nl * shAtten + (shM > 0.001 ? shC[i] * shDirect * sOn : 0)) : 0;
       out[i] = (baseDir * keep + coatShine + albedo[i] * through[i]) * sunColor[i] * sunIntensity * dimmed;
@@ -275,7 +280,7 @@ export function createLight(env, cam, time) {
         bShD = dCh(shR, max((nx * h0x + ny * h0y + nz * h0z) / h0l, 0)) * vSh(nv, max(nl0, 0.01)) * nl0;
       }
       for (let i = 0; i < 3; i++) {
-        const bCol = (((1 - Ev[i]) * (1 - metal) * albedo[i] / PI * base * dOn + (F0[i] + (1 - F0[i]) * f5) * spec * (1 + F0[i] * ms) * sOn) * bShA + (shM > 0.001 ? shC[i] * bShD * sOn : 0)) * keepB + gloss * sOn;
+        const bCol = (((1 - Ev[i]) * (1 - metal) * albedo[i] / PI * base * dOn + (F0[i] + (f90 - F0[i]) * f5) * spec * (1 + F0[i] * ms) * sOn) * bShA + (shM > 0.001 ? shC[i] * bShD * sOn : 0)) * keepB + gloss * sOn;
         out[i] += bCol * b.color[i] * b.intensity;
       }
     }
@@ -296,7 +301,7 @@ export function createLight(env, cam, time) {
       if (!coatAdd) iblKeep = 1 - coat * cEv;
     }
     for (let i = 0; i < 3; i++) {
-      const fE = clamp((F0[i] * eScale + eBias) * (1 + F0[i] * ms), 0, 1);
+      const fE = clamp((F0[i] * eScale + f90 * eBias) * (1 + F0[i] * ms), 0, 1);
       let ibl = max(1 - fE, 0) * (1 - metal) * albedo[i] * e[i] * ao * dOn + r0[i] * fE * open * sOn;
       if (shM > 0.001) ibl = ibl * (1 - shM * shEv) + shC[i] * shEv * shEnv[i] * open * sOn;
       out[i] += ambient * (ibl * iblKeep + r1[i] * coatScale * sOn) + (aov === 0 ? glowing[i] : 0);
