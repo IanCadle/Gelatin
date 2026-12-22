@@ -85,7 +85,7 @@ export interface GelatinCanvasProps {
   anisotropy?: 4 | 8 | 16;
   /** Number of automatic sun shadow cascades on WebGPU (`2 | 3 | 4`, default `2` in 1.x; automatic bounds only). Four 4096 maps at 16 bits use 128 MiB. */
   sunCascades?: 2 | 3 | 4;
-  /** Enable screen-space short-ray sun contact shadows on WebGPU (default `false`). */
+  /** Enable direct-sun-only screen-space contact shadows in the surface shader on WebGPU (default `false`; no-op on WebGL 2 / Software; leaves lamps, emissives, haze, glass, water, meshlets, mirrors/side views, and `sunIntensity <= 0` untouched). */
   contactShadows?: boolean;
   /** Opt-in WebGPU GGX VNDF importance-sampled glossy SSR (uses the lazy 2-target surface G-buffer). */
   ssrVndf?: boolean | Record<string, unknown>;

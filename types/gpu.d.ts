@@ -587,6 +587,7 @@ export interface WebGpuCinemaRendererOptions {
   taa?: boolean;
   /** Shadow mode (`true`/`false` for standard CSM, or experimental `'vsm'` / VSM config which warns once; prefer `shadows: true` with optional `shadowBounds`). */
   shadows?: boolean | 'vsm' | Record<string, unknown>;
+  /** Enable direct-sun-only screen-space contact shadows in the surface shader (default `false`; WebGPU only, no-op on WebGL 2 / Software; leaves lamps, emissives, haze, glass, water, meshlets, mirrors/side views, and `sunIntensity <= 0` untouched). */
   contactShadows?: boolean;
   /** Optional fixed world-space sun shadow volume (`SunShadowBounds`); `null` uses camera-fitted CSM. */
   shadowBounds?: SunShadowBounds | null;

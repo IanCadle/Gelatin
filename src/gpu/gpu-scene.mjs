@@ -223,7 +223,7 @@ export class GpuScene extends LiveScene {
     this.groups = new Map(); this.skinned = []; this.crowdSkinGroup = null; this.lists = null; this.triangles = 0; this.opaqueInstanceCount = 0; this._nextSlot = 0; this._freeGroups = [];
     this._layoutVer = 0; this._posPlans = new WeakMap(); this._dirtyPosPlans = new Set(); this.scatterVersion = 0;
     this.texturesDirty = true; this.skinGroupsStale = false;
-    this.bundlesDirty = true; this.cullDirty = true; this.hasLines = false; this.hasPoints = false; this.hasOverlay = false; this.hasStencil = false; this.hasWind = false; this.hasExtFieldTextures = false; this._lightExtActive = false; this._sunVisActive = false; this.motionActive = false; this.hasCsrDeform = false; this.hasManyMorphs = false;
+    this.bundlesDirty = true; this.cullDirty = true; this.hasLines = false; this.hasPoints = false; this.hasOverlay = false; this.hasStencil = false; this.hasWind = false; this.hasExtFieldTextures = false; this._lightExtActive = false; this._sunVisActive = false; this._contactShadowActive = false; this.motionActive = false; this.hasCsrDeform = false; this.hasManyMorphs = false;
     this._pickMasks = null; this._pickMasksVer = 0; this._iScratch = null; this._i16Scratch = null;
     this.traits = 0;
     this.waits = new Set();
@@ -1089,7 +1089,12 @@ export class GpuScene extends LiveScene {
       const own = l.fieldGraph?.wgsl && kind !== 'water' ? this.ownPipes(m, sk ? 'skinned' : 'mesh') : null;
       if (own) {
         g.pipe = own.name((variant === 'both' ? 'cutout' : variant) + cw); g.uniforms = m.uniformGroup; key = `${g.pipe}${g.uniforms ? m.slot : ''}`;
-        wireDisplaced(own, kind !== 'blend' && kind !== 'wboit', kind !== 'blend' && kind !== 'wboit');
+        if (hasFieldVertex(l.fieldGraph)) {
+          wireDisplaced(own, kind !== 'blend' && kind !== 'wboit', kind !== 'blend' && kind !== 'wboit');
+        } else if (kind !== 'blend' && kind !== 'wboit' && !sk && !holes && !l.hashedAlpha) {
+          // Still, solid, code-made (defineMaterial) opaque meshes share the standard vertex-only early depth pass.
+          g.zPre = variant === 'opaque' ? `zPreO${cw}` : 'zPreD';
+        }
       }
     }
     if (g.list === 'overlay') this.hasOverlay = true;

@@ -166,7 +166,7 @@ function zPreKeyFor(it, zpreMap, hasGlobalClip) {
   if (!it.n || it.sk || it.back) return null;
   if (it.uniforms && !it.zPre) return null;
   const look = it.r?.material?.look;
-  if (look?.depthWrite === false || look?.depthTest === false || itemHasPom(it)) return null;
+  if (look?.depthWrite === false || look?.depthTest === false || look?.polygonOffset || look?.hashedAlpha || itemHasPom(it)) return null;
   const base = it.zPre || zpreMap[it.pipe];
   if (!base) return null;
   return itemHasClip(it, hasGlobalClip) ? `${base}Clip` : base;
@@ -175,8 +175,10 @@ function zPreKeyFor(it, zpreMap, hasGlobalClip) {
 export function prepZPrepass(r, lists, maxUniformLights, zpreMap) {
   const s = r._settings, w = r._world, pipes = r._pipes;
   const hasGlobalClip = (r._clipPlanes?.length ?? 0) > 0;
+  const contactSun = Boolean(s.contactShadows && s.aov === 0 && !r._aside && s.environment.sunIntensity > 1e-4);
   const want = lists.main.length > 0 && (
-    s.lights.length > maxUniformLights
+    contactSun
+    || s.lights.length > maxUniformLights
     || (s.msaa <= 1 && lists.main.length >= 24 && w.triangles >= 40000 && (Boolean(r._shadowArea) || s.lights.length > 0 || (w.traits & ANISO_COAT_BITS) !== 0))
   ) && lists.main.some((it) => Boolean(zPreKeyFor(it, zpreMap, hasGlobalClip)));
   if (want) {
@@ -185,9 +187,27 @@ export function prepZPrepass(r, lists, maxUniformLights, zpreMap) {
       const zk = zPreKeyFor(it, zpreMap, hasGlobalClip);
       if (zk && !pipes.ready.has(zk) && !pipes.building.has(zk) && !zNeed.includes(zk)) zNeed.push(zk);
     }
+    if (contactSun) {
+      if (s.msaa > 1 && !pipes.ready.has('dRes') && !pipes.building.has('dRes')) zNeed.push('dRes');
+      else if (s.msaa <= 1 && r._stencilActive && !pipes.ready.has('dCopy1x') && !pipes.building.has('dCopy1x')) zNeed.push('dCopy1x');
+    }
     if (zNeed.length) pipes.start(zNeed.slice());
   }
   return want;
+}
+
+/** True when all pipelines & single-sample target needed to run the early-depth contact-shadow copy are ready right now. */
+export function isContactEarlyDepthReady(r, lists, zpreMap) {
+  const s = r._settings, pipes = r._pipes;
+  if (!s.contactShadows || s.aov !== 0 || r._aside || s.environment.sunIntensity <= 1e-4 || !pipes || !r._rt?.odv) return false;
+  if (s.msaa > 1 && !(pipes.ready.has('dRes') || pipes.described.dRes)) return false;
+  if (s.msaa <= 1 && r._stencilActive && !(pipes.ready.has('dCopy1x') || pipes.described.dCopy1x)) return false;
+  const hasGlobalClip = (r._clipPlanes?.length ?? 0) > 0;
+  for (const it of lists.main) {
+    const zk = zPreKeyFor(it, zpreMap, hasGlobalClip);
+    if (zk && (pipes.ready.has(zk) || pipes.use(zk))) return true;
+  }
+  return false;
 }
 
 /** Tiny inline 1x1 neutral ocean fallback (< 256 B VRAM) allocated lazily on first HDR bind. */
@@ -290,7 +310,13 @@ export async function runSetPost(r, name) {
   const need = name === 'taa' ? ['taa', 'taaComp', 'comp']
     : name === 'ssr' ? (wantVndf ? ['comp'] : ['ssr', 'ssrBlr', 'comp'])
     : (name === 'ssao' || name === 'ssgi') ? (r._settings.ssgi ? ['sGen', 'sBlr', 'comp'] : ['sGenR8', 'sBlrR8', 'comp'])
+    : name === 'contactShadows' ? ['comp', ...(r._settings.msaa > 1 ? ['dRes'] : r._stencilActive ? ['dCopy1x'] : [])]
     : [name, 'comp'];
+  if (name === 'contactShadows' && r._pipes) {
+    const wantCs = Boolean(r._settings.contactShadows && r._settings.aov === 0 && r._settings.environment.sunIntensity > 1e-4);
+    r._pipes.setContactShadowActive?.(wantCs);
+    if (r._world) r._world._contactShadowActive = wantCs;
+  }
   if (r._settings.msaa > 1) {
     need.push('dRes');
     if (r._wantSurfaceGbuf?.()) need.push('gbufRes');
@@ -315,7 +341,7 @@ export async function runSetPost(r, name) {
 export function ensureHdrTargets(r, needTransDepth = false) {
   const rt = r._rt, settings = r._settings, width = r.width, height = r.height, halves = r._halves;
   const lists = r._world?.lists, ext = r._ext, vsmOn = Boolean(r._worldPasses?.vsmActive);
-  const needWboit = Boolean(lists?.wboit?.length || r._strands?.hasSoftTips), needMotion = r._motionRequests > 0, needContact = Boolean(settings.contactShadows || vsmOn);
+  const needWboit = Boolean(lists?.wboit?.length || r._strands?.hasSoftTips), needMotion = r._motionRequests > 0, needContact = Boolean(vsmOn);
   const needTrBg = Boolean(lists && (lists.water.length > 0 || lists.glass.length > 0));
   const seeThrough = Boolean(lists && (lists.water.length + lists.glass.length + lists.blend.length + (lists.wboit?.length ?? 0) > 0))
     || Boolean(r._strands?.hasSoftTips) || r._working('render').some((c) => c.stage === 'transparent');
@@ -329,7 +355,8 @@ export function ensureHdrTargets(r, needTransDepth = false) {
   const wantSsss = Boolean(r._worldHasSsss?.());
   // Lazy `oc` / `od` allocation (`P0-5`, `26.05`): save up to ~95 MiB at 4K when refraction / SSGI / depth-copy are unused!
   const needOc = needTrBg || (settings.ssgi && seeThrough) || customNeedsOpq || Boolean(r._preLightingHook) || Boolean(ext?.needsOpaqueColor);
-  const needOd = msaa > 1 || needTrBg || ao || xeActive || needContact || wantSsss || r._visProviders.size > 0 || Boolean(r._preLightingHook) || Boolean(r._worldPasses?.needsDepth) || Boolean(ext?.needsDepth) || customNeedsDepth || r._depthRequests > 0 || (r._stencilActive && (needMotion || settings.ssr || settings.taa));
+  const contactSun = Boolean(settings.contactShadows && settings.aov === 0 && e.sunIntensity > 1e-4);
+  const needOd = msaa > 1 || needTrBg || ao || xeActive || contactSun || vsmOn || wantSsss || r._visProviders.size > 0 || Boolean(r._preLightingHook) || Boolean(r._worldPasses?.needsDepth) || Boolean(ext?.needsDepth) || customNeedsDepth || r._depthRequests > 0 || (r._stencilActive && (needMotion || settings.ssr || settings.taa));
   let added = false;
   if (msaa > 1 && !rt.hm) { target('hm', width, height, 'rgba16float', DRAW, msaa); added = true; }
   if (!rt.h) { target('h', width, height, 'rgba16float', DRAW | READ | SRC | DST); added = true; }
@@ -510,14 +537,15 @@ export function renderHdrPath(r, c) {
   const customNeedsOpq = computes.some((x) => x.needsOpaqueColor) || custom.some((x) => x.needsOpaqueColor);
   const customNeedsDepth = computes.some((x) => x.needsDepth) || custom.some((x) => x.needsDepth);
   const ssssOn = Boolean(!r._aside && smooth && r._ssss && r._worldHasSsss?.() && rt.ssssDiffv && rt.ssssTmpv && r._stencilActive);
-  const needsDepth = seeThrough || ao || ssr || taa || s.contactShadows || ssssOn || r._depthRequests > 0 || r._motionRequests > 0 || r._visProviders.size > 0 || Boolean(r._preLightingHook) || Boolean(r._oceanIfft) || worldDepth || customNeedsDepth || Boolean(ext?.needsDepth);
+  const contactSun = Boolean(s.contactShadows && smooth && !r._aside && e.sunIntensity > 1e-4);
+  const needsDepth = seeThrough || ao || ssr || taa || contactSun || ssssOn || r._depthRequests > 0 || r._motionRequests > 0 || r._visProviders.size > 0 || Boolean(r._preLightingHook) || Boolean(r._oceanIfft) || worldDepth || customNeedsDepth || Boolean(ext?.needsDepth);
   const needTrBg = lists.water.length > 0 || lists.glass.length > 0;
   const part = r._part;
   // AO and its bilateral blur run before blend/WBOIT. Sample the stored opaque
   // attachments directly only when no intervening pass needs the snapshots.
   const directAo = ao && r.opts.gpuCull === 'bounds' && !msaa && !r._stencilActive && !needTrBg
     && !hasCustom && !computes.length && !ext && !r._preLightingHook && !r._visProviders.size
-    && !r._oceanIfft && !worldDepth && !vsmOn && !rvtOn && !s.contactShadows && !r._strands?.hasActive
+    && !r._oceanIfft && !worldDepth && !vsmOn && !rvtOn && !contactSun && !r._strands?.hasActive
     && !r._depthRequests && !r._motionRequests && !(r._motionPass && rt.mvv) && !r._aside && !viewport && !part
     && bg.directAo && bg.directAo.depth === (rt.dDepthV ?? rt.dv) && bg.directAo.color === rt.hv;
   // Split `needOcCopy` from `needOdCopy`: SSAO-only (`ssgi: false`) with wboit/blend skips `rgba16float` `h -> oc` copy completely (`P0-5`)!
@@ -545,92 +573,148 @@ export function renderHdrPath(r, c) {
     if (!r._aside) calls += r._strands.encodeDom(enc, r);
   }
 
-  // Optional vertex-only opaque Z-prepass under heavy clustered lighting (> 8 lights) eliminates 2x-4x overdraw via HW Early-Z!
+  // Early opaque Z-prepass (for surface contact shadows when sun is up, > 8 clustered lamps, or large non-MSAA scenes).
+  const stOn = Boolean(r._stencilActive);
   let prepassRan = false;
-  if (wantZPrepass && !r._stencilActive) {
+  if (wantZPrepass) {
     // Opaque loads this same depth attachment. Its raster bounds must match
     // even when replaying a bundle recorded at another render scale.
     let zCalls = 0;
     const camMask = (layerMask ?? 1) >>> 0;
     const hasGlobalClip = (r._clipPlanes?.length ?? 0) > 0;
     const ex = r._asideExclude;
+    const pO = pipes.use('zPreO'), pOCW = pipes.use('zPreOCW'), pD = pipes.use('zPreD');
+    const pOClip = pipes.use('zPreOClip'), pOCWClip = pipes.use('zPreOCWClip'), pDClip = pipes.use('zPreDClip');
+    const isExcluded = (it) => Boolean(ex && it.r && (ex.has(it.r.id) || (it.r.parent && ex.has(it.r.parent.id)) || (it.n > 1 && it.r.group?.records?.every((x) => x.visible === false || ex.has(x.id) || (x.parent && ex.has(x.parent.id))))));
+    const zKey = (it, inBundle = false) => {
+      if (!inBundle && it.n === 1 && it.r?.visible === false) return null;
+      if ((((it.layerMask ?? 1) >>> 0) & camMask) === 0) return null;
+      if (isExcluded(it)) return null;
+      return zPreKeyFor(it, ZPRE_MAP_HDR, hasGlobalClip);
+    };
+    const zEligible = (it, inBundle = false) => Boolean(zKey(it, inBundle));
+    const zPipe = (it, inBundle = false) => {
+      const k = zKey(it, inBundle);
+      if (!k) return null;
+      if (k === 'zPreO') return pO;
+      if (k === 'zPreOCW') return pOCW;
+      if (k === 'zPreD') return pD;
+      if (k === 'zPreOClip') return pOClip;
+      if (k === 'zPreOCWClip') return pOCWClip;
+      if (k === 'zPreDClip') return pDClip;
+      return pipes.use(k);
+    };
+    const zDepthAtt = (loadOp = 'clear') => ({
+      view: rt.dv, depthClearValue: 0, depthLoadOp: loadOp, depthStoreOp: 'store',
+      ...(stOn ? { stencilClearValue: 0, stencilLoadOp: 'clear', stencilStoreOp: 'discard' } : null),
+    });
     if (useGpuCull && r._culler) {
       zCalls = r._culler.drawDepthPrepass(enc, rt.dv, r._world, bg.mainScene, { layerMask: camMask, hasGlobalClip, exclude: ex, applyViewport: applyDrsVp });
-    } else {
-      const pO = pipes.use('zPreO'), pOCW = pipes.use('zPreOCW'), pD = pipes.use('zPreD');
-      const pOClip = pipes.use('zPreOClip'), pOCWClip = pipes.use('zPreOCWClip'), pDClip = pipes.use('zPreDClip');
-      const isExcluded = (it) => Boolean(ex && it.r && (ex.has(it.r.id) || (it.r.parent && ex.has(it.r.parent.id)) || (it.n > 1 && it.r.group?.records?.every((x) => x.visible === false || ex.has(x.id) || (x.parent && ex.has(x.parent.id))))));
-      const zKey = (it, inBundle = false) => {
-        if (!inBundle && it.n === 1 && it.r?.visible === false) return null;
-        if ((((it.layerMask ?? 1) >>> 0) & camMask) === 0) return null;
-        if (isExcluded(it)) return null;
-        return zPreKeyFor(it, ZPRE_MAP_HDR, hasGlobalClip);
+      // Also draw non-culled still/displaced defineMaterial casters into the same early depth buffer.
+      const culledItems = new Set(r._culler.batches.map((b) => b.item));
+      const extraZ = lists.main.filter((it) => !culledItems.has(it) && zPipe(it, false));
+      if (extraZ.length) {
+        const zp = enc.beginRenderPass({ label: 'hdr-z-prepass', colorAttachments: [], depthStencilAttachment: zDepthAtt(zCalls > 0 ? 'load' : 'clear') });
+        applyDrsVp(zp);
+        zp.setBindGroup(0, bg.mainScene); zp.setBindGroup(1, bg.mi);
+        zp.setVertexBuffer(0, r._world.vertexBuffer); zp.setVertexBuffer(1, r._world.extraBuffer);
+        let curP = null, curFmt = null;
+        for (const it of extraZ) {
+          const dp = zPipe(it, false);
+          if (!dp || !bindPipelineGroups23(zp, pipes, dp, it.uniforms, bg.empty, null)) continue;
+          const fmt = it.mesh.indexFormat ?? 'uint32';
+          if (fmt !== curFmt) { curFmt = fmt; zp.setIndexBuffer(fmt === 'uint16' ? r._world.indexBuffer16 : r._world.indexBuffer, fmt); }
+          if (dp !== curP) { curP = dp; zp.setPipeline(dp); }
+          zp.drawIndexed(it.mesh.count, it.n, it.mesh.firstIndex, it.mesh.baseVertex, it.first);
+          zCalls++;
+        }
+        zp.end();
+      }
+    } else if (lists.main.some((it) => zPipe(it, false))) {
+      const emitZ = (t, inBundle = false) => {
+        t.setBindGroup(0, bg.mainScene); t.setBindGroup(1, bg.mi);
+        t.setVertexBuffer(0, r._world.vertexBuffer); t.setVertexBuffer(1, r._world.extraBuffer);
+        let curP = null, curFmt = null, zc = 0;
+        for (const it of lists.main) {
+          // Thin detail contributes little to occlusion. Its normal opaque
+          // draw still tests and writes depth with the same full mesh.
+          if (r.opts.gpuCull === 'bounds' && it.mesh?.source?.depthPrepass === false) continue;
+          const dp = zPipe(it, inBundle);
+          if (!dp) continue;
+          if (!bindPipelineGroups23(t, pipes, dp, it.uniforms, bg.empty, null)) continue;
+          const fmt = it.mesh.indexFormat ?? 'uint32';
+          if (fmt !== curFmt) { curFmt = fmt; t.setIndexBuffer(fmt === 'uint16' ? r._world.indexBuffer16 : r._world.indexBuffer, fmt); }
+          if (dp !== curP) { curP = dp; t.setPipeline(dp); }
+          t.drawIndexed(it.mesh.count, it.n, it.mesh.firstIndex, it.mesh.baseVertex, it.first);
+          zc++;
+        }
+        return zc;
       };
-      const zEligible = (it, inBundle = false) => Boolean(zKey(it, inBundle));
-      const zPipe = (it, inBundle = false) => {
-        const k = zKey(it, inBundle);
-        if (!k) return null;
-        if (k === 'zPreO') return pO;
-        if (k === 'zPreOCW') return pOCW;
-        if (k === 'zPreD') return pD;
-        if (k === 'zPreOClip') return pOClip;
-        if (k === 'zPreOCWClip') return pOCWClip;
-        if (k === 'zPreDClip') return pDClip;
-        return pipes.use(k);
-      };
-      if (lists.main.some((it) => zPipe(it, false))) {
-        const emitZ = (t, inBundle = false) => {
-          t.setBindGroup(0, bg.mainScene); t.setBindGroup(1, bg.mi);
-          t.setVertexBuffer(0, r._world.vertexBuffer); t.setVertexBuffer(1, r._world.extraBuffer);
-          let curP = null, curFmt = null, zc = 0;
-          for (const it of lists.main) {
-            // Thin detail contributes little to occlusion. Its normal opaque
-            // draw still tests and writes depth with the same full mesh.
-            if (r.opts.gpuCull === 'bounds' && it.mesh?.source?.depthPrepass === false) continue;
-            const dp = zPipe(it, inBundle);
-            if (!dp) continue;
-            if (!bindPipelineGroups23(t, pipes, dp, it.uniforms, bg.empty, null)) continue;
-            const fmt = it.mesh.indexFormat ?? 'uint32';
-            if (fmt !== curFmt) { curFmt = fmt; t.setIndexBuffer(fmt === 'uint16' ? r._world.indexBuffer16 : r._world.indexBuffer, fmt); }
-            if (dp !== curP) { curP = dp; t.setPipeline(dp); }
-            t.drawIndexed(it.mesh.count, it.n, it.mesh.firstIndex, it.mesh.baseVertex, it.first);
-            zc++;
-          }
-          return zc;
-        };
-        const hasPendingPipe = lists.main.some((it) => zEligible(it, true) && !zPipe(it, true));
-        if (r.opts.gpuCull !== 'bounds' && typeof r.device.createRenderBundleEncoder === 'function' && pipes.depthOnlyBundles !== false && !ex && !hasPendingPipe) {
-          const zKey = `${camMask}:${hasGlobalClip ? 1 : 0}`;
-          let cached = r._bundles.zPre?.get(zKey);
-          if (!cached) {
-            const bEnc = r.device.createRenderBundleEncoder({ colorFormats: [], depthStencilFormat: r._depthFormat ?? 'depth32float', sampleCount: s.msaa });
-            const zc = emitZ(bEnc, true);
-            cached = { bundle: bEnc.finish(), calls: zc };
-            (r._bundles.zPre ??= new Map()).set(zKey, cached);
-          }
-          zCalls = cached.calls;
-          if (zCalls > 0) {
-            const zp = enc.beginRenderPass({ label: 'hdr-z-prepass', colorAttachments: [], depthStencilAttachment: { view: rt.dv, depthClearValue: 0, depthLoadOp: 'clear', depthStoreOp: 'store' } });
-            applyDrsVp(zp);
-            zp.executeBundles([cached.bundle]);
-            zp.end();
-          }
-        } else {
-          const zp = enc.beginRenderPass({ label: 'hdr-z-prepass', colorAttachments: [], depthStencilAttachment: { view: rt.dv, depthClearValue: 0, depthLoadOp: 'clear', depthStoreOp: 'store' } });
+      const hasPendingPipe = lists.main.some((it) => zEligible(it, true) && !zPipe(it, true));
+      if (r.opts.gpuCull !== 'bounds' && typeof r.device.createRenderBundleEncoder === 'function' && pipes.depthOnlyBundles !== false && !ex && !hasPendingPipe) {
+        const zBKey = `${camMask}:${hasGlobalClip ? 1 : 0}`;
+        let cached = r._bundles.zPre?.get(zBKey);
+        if (!cached) {
+          const bEnc = r.device.createRenderBundleEncoder({ colorFormats: [], depthStencilFormat: r._depthFormat ?? 'depth32float', sampleCount: s.msaa });
+          const zc = emitZ(bEnc, true);
+          cached = { bundle: bEnc.finish(), calls: zc };
+          (r._bundles.zPre ??= new Map()).set(zBKey, cached);
+        }
+        zCalls = cached.calls;
+        if (zCalls > 0) {
+          const zp = enc.beginRenderPass({ label: 'hdr-z-prepass', colorAttachments: [], depthStencilAttachment: zDepthAtt('clear') });
           applyDrsVp(zp);
-          zCalls = emitZ(zp, false);
+          zp.executeBundles([cached.bundle]);
           zp.end();
         }
+      } else {
+        const zp = enc.beginRenderPass({ label: 'hdr-z-prepass', colorAttachments: [], depthStencilAttachment: zDepthAtt('clear') });
+        applyDrsVp(zp);
+        zCalls = emitZ(zp, false);
+        zp.end();
       }
     }
     if (zCalls > 0) { prepassRan = true; calls += zCalls; }
+  }
+
+  // Single-sample copy/resolve of early depth into rt.od for direct-sun surface contact shadows (4x MSAA uses dRes; 1x stencil uses dCopy1x; 1x depth32float uses copyTextureToTexture).
+  const wantEarlyContactCopy = Boolean(r._contactShadowBitReady && rt.od && rt.odv);
+  if (wantEarlyContactCopy) {
+    if (prepassRan) {
+      if (msaa) {
+        const drPipe = pipes.use('dRes') ?? (pipes.described.dRes ? pipes.get('dRes') : null);
+        if (drPipe && bg.dRes) {
+          const ep = enc.beginRenderPass({ label: 'early-depth-resolve', colorAttachments: [], depthStencilAttachment: { view: rt.odv, depthClearValue: 0, depthLoadOp: 'clear', depthStoreOp: 'store' } });
+          applyDrsVp(ep);
+          ep.setPipeline(drPipe); ep.setBindGroup(0, bg.dRes); ep.draw(3); calls++;
+          ep.end();
+        } else {
+          pipes.start(['dRes']);
+        }
+      } else if (stOn) {
+        const cpPipe = pipes.use('dCopy1x') ?? (pipes.described.dCopy1x ? pipes.get('dCopy1x') : null);
+        if (cpPipe && bg.dCopy1x) {
+          const ep = enc.beginRenderPass({ label: 'early-depth-copy', colorAttachments: [], depthStencilAttachment: { view: rt.odv, depthClearValue: 0, depthLoadOp: 'clear', depthStoreOp: 'store' } });
+          applyDrsVp(ep);
+          ep.setPipeline(cpPipe); ep.setBindGroup(0, bg.dCopy1x); ep.draw(3); calls++;
+          ep.end();
+        } else {
+          pipes.start(['dCopy1x']);
+        }
+      } else {
+        enc.copyTextureToTexture({ texture: rt.d }, { texture: rt.od }, [width, height, 1]);
+      }
+    } else {
+      // No early-depth casters rendered on this frame: clear rt.od so stale prior-frame depth cannot cast ghosts.
+      const clr = enc.beginRenderPass({ label: 'early-depth-clear', colorAttachments: [], depthStencilAttachment: { view: rt.odv, depthClearValue: 0, depthLoadOp: 'clear', depthStoreOp: 'store' } });
+      clr.end();
+    }
   }
 
   const wantCullPass2 = Boolean(useGpuCull && !msaa && r._culler?.hasPass2Pending);
   if (r._aside) r._rttClobberedDepth = true;
   const gbufActive = Boolean(pipes._gbufActive && rt.gb0v && rt.gb1v && (!msaa || (rt.gb0mv && rt.gb1mv)));
   const hasUserPostOpaque = gbufActive && custom.some((x) => x.stage === 'postOpaque' && !x.desc?.builtinOpaqueGbuf);
-  const stOn = Boolean(r._stencilActive);
   const keepStencilAfterP2 = stOn && (msaa || seeThrough || hasCustom || ssssOn);
   const keepStencil = keepStencilAfterP2 || (stOn && (wantCullPass2 || hasUserPostOpaque));
   const gbClear = { r: 0, g: 0, b: 0, a: 0 };
@@ -745,7 +829,7 @@ export function renderHdrPath(r, c) {
   const size = [drsW, drsH, 1], fullSize = [width, height, 1];
   // When msaa === 1 and only TAA/SSR/postProcess need depth (no water/glass/AO/contact/preLighting/inline depth reads), read rt.dDepthV directly — skip the 8.3 MB depth copy!
   const inlineDepthCustom = r._working('render').some((x) => x.needsDepth && (x.stage === 'postOpaque' || x.stage === 'transparent'));
-  const needOdCopy = Boolean(rt.od && needsDepth && (msaa || needTrBg || (ao && !directAo) || ssssOn || Boolean(ext?.xegtaoView) || s.contactShadows || vsmOn || rvtOn || activeVis.length > 0 || Boolean(r._preLightingHook) || worldDepth || inlineDepthCustom || Boolean(ext?.needsDepth) || (stOn && (r._motionRequests > 0 || ssr || taa))));
+  const needOdCopy = Boolean(rt.od && needsDepth && (msaa || needTrBg || (ao && !directAo) || ssssOn || Boolean(ext?.xegtaoView) || vsmOn || rvtOn || activeVis.length > 0 || Boolean(r._preLightingHook) || worldDepth || inlineDepthCustom || Boolean(ext?.needsDepth) || (stOn && (r._motionRequests > 0 || ssr || taa))));
   if (needOdCopy) {
     if (msaa) {
       const p = enc.beginRenderPass({ label: 'depth-resolve', colorAttachments: [], depthStencilAttachment: { view: rt.odv, depthClearValue: 0, depthLoadOp: 'clear', depthStoreOp: 'store' } });
@@ -853,9 +937,8 @@ export function renderHdrPath(r, c) {
     if (mc > 0 && ext) ext.stats.motion++;
   }
   if (s.aov === 10 && rt.mvv && rt.hv) calls += runMotionAovPass(r, enc, rt.mvv, rt.hv, drsVp, width, height);
-  if (s.contactShadows && rt.csv && bg.ssContact) calls += fullscreenPass(r, enc, rt.csv, 'ssContact', bg.ssContact, 'clear', drsVp, width, height, 'contact-shadow', 'contactShadow');
   if (vsmOn && rt.csv && !r._aside) {
-    calls += r._worldPasses.encodeVsmShadow(enc, { depthView: aoDepth, targetView: rt.csv, blendMul: Boolean(s.contactShadows), width, height, drsW, drsH });
+    calls += r._worldPasses.encodeVsmShadow(enc, { depthView: aoDepth, targetView: rt.csv, blendMul: false, width, height, drsW, drsH });
   }
 
   if (ext?.xegtaoView && smooth && !r._aside) {
@@ -1090,7 +1173,7 @@ export function renderHdrPath(r, c) {
   if (taa && !ext?.state?.taau && bg.taa?.[r._taaIndex]) {
     const to = 1 - r._taaIndex, histOut = to ? rt.tBv : rt.tAv;
     // Allow fused 2-target MRT TAA + AO/SSGI + mild bloom + AgX composite (`26.04`)!
-    const canFuseTaaComp = smooth && !s.contactShadows && !vsmOn && !ext?.hasPostEffects && !oceanUnderwater && !drsActive
+    const canFuseTaaComp = smooth && !vsmOn && !ext?.hasPostEffects && !oceanUnderwater && !drsActive
       && opts.targetTexture === undefined && !viewport && opts.clear !== false && (!wantBloom || e.bloomStrength <= 0.45);
     const taaCompPipe = canFuseTaaComp ? pipes.use('taaComp') : null;
     if (taaCompPipe) {
@@ -1121,16 +1204,18 @@ export function renderHdrPath(r, c) {
   }
   if (r._motionPass && !r._aside && !r._preSkinActive) snapshotMotionInstancesOp(r, enc, r._world);
   const warmGb = Boolean(pipes._gbufActive && pipes._isGbufKey('pO'));
+  const warmSv = pipes._sunVisActive, warmCs = pipes._contactShadowActive;
+  const warmG3 = (warmSv ? 1 : 0) | (warmCs ? 2 : 0);
   const warmReady = warmGb ? pipes._gbufReady : pipes.ready;
-  const warmBk = `${'pO'}${pipes._sunVisActive ? '\0sv' : ''}${warmGb ? '\0gb' : ''}`;
+  const warmBk = `pO${warmG3 ? `\0g${warmG3}` : ''}${warmGb ? '\0gb' : ''}`;
   if (!r._fullWarmed && !r._aside && r._frame >= 1 && lists.main.some((it) => it.pipe === 'pO') && !warmReady.has('pO') && !pipes.building.has(warmBk)) {
     r._fullWarmed = true;
     (async () => {
       if (!(await pipes._ensureDescribed('pO'))) return;
-      const { _c: compute, ...desc } = pipes._desc(pipes.described.pO, pipes.traits, pipes._sunVisActive, warmGb);
+      const { _c: compute, ...desc } = pipes._desc(pipes.described.pO, pipes.traits, warmSv, warmCs, warmGb);
       const made = await (compute ? pipes.device.createComputePipelineAsync(desc) : pipes.device.createRenderPipelineAsync(desc));
       if (!compute) pipes.tagPipeline(made, desc.layout);
-      warmReady.set('pO', made);
+      if (pipes._sunVisActive === warmSv && pipes._contactShadowActive === warmCs) warmReady.set('pO', made);
       pipes.onReady();
     })().catch(() => { /* best-effort background warmup */ });
   }

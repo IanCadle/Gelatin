@@ -121,13 +121,13 @@ test('1.7a: half-size mirror with 9 lamps, glass, SSAO, and contact shadows draw
   const comp = mirrorPasses[compIdx];
 
   assert.ok(zPre, '9-lamp mirror capture runs Z-prepass');
-  assert.ok(opaque && depthRes && contact && ssaoGen && ssaoB0 && ssaoB1 && trans && comp, 'all HDR passes ran during mirror capture');
+  assert.equal(contact, undefined, '6.3: obsolete fullscreen contact-shadow pass must not run in mirror captures');
+  assert.ok(opaque && depthRes && ssaoGen && ssaoB0 && ssaoB1 && trans && comp, 'all HDR passes ran during mirror capture');
 
   for (const [name, p] of [
     ['z-prepass', zPre],
     ['hdr-opaque', opaque],
     ['depth-resolve', depthRes],
-    ['contact-shadow', contact],
     ['hdr-transparent', trans],
     ['post-composite', comp],
   ]) {

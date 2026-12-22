@@ -44,14 +44,14 @@ function makeHeavyFieldScene(customField) {
     // Distinct mesh per object keeps 25 separate batches (lists.main.length >= 24, >= 40k tris).
     const hiMesh = sphere(1 + i * 0.01, 32, 28); // ~1792 tris * 25 = 44,800 >= 40,000 tris
     const mat = customField
-      ? defineMaterial((f) => ({ color: f.mix([0.2, 0.5, 0.8], [0.8, 0.4, 0.2], f.uv.x), roughness: 0.45 }))
+      ? defineMaterial((f) => ({ color: f.mix([0.2, 0.5, 0.8], [0.8, 0.4, 0.2], f.uv.x), roughness: 0.45, height: f.uv.x.mul(0.5) }), { relief: 'pom' })
       : { color: '#6688aa', roughness: 0.45 };
     scene.add(`obj_${i}`, hiMesh, mat, { pos: [(i % 5) * 2.5, 0, Math.floor(i / 5) * 2.5] });
   }
   return scene;
 }
 
-test('1. Empty zPre skip: HDR scene with >=24 custom fieldGraph meshes opens 0 empty depth-only passes, while opaque pO still runs zPre', async () => {
+test('1. Empty zPre skip: HDR scene with >=24 POM fieldGraph meshes opens 0 empty depth-only passes, while opaque pO still runs zPre', async () => {
   resetFakeGpu();
   installFakeGpu();
   try {

@@ -383,7 +383,7 @@ export interface MountViewerOptions {
   antialias?: boolean;
   msaa?: 1 | 4;
   ssao?: boolean;
-  /** Enable screen-space short-ray sun contact shadows on WebGPU (default `false`). */
+  /** Enable direct-sun-only screen-space contact shadows in the surface shader on WebGPU (default `false`; no-op on WebGL 2 / Software; leaves lamps, emissives, haze, glass, water, meshlets, mirrors/side views, and `sunIntensity <= 0` untouched). */
   contactShadows?: boolean;
   ssgi?: boolean;
   ssr?: boolean;

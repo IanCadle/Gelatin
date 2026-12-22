@@ -18,7 +18,7 @@ import { buildMeshletHierarchy, attachMeshletRuntime } from '../src/meshlet/inde
 
 const CAMERA = { eye: [0, 3, 8], target: [0, 0, 0], fovDeg: 45, near: 0.1, far: 300 };
 
-test('v1.1 P0-3: contactShadows wired into COMPOSITE_AGX_WGSL & DynamicSkyBaker skips unread 3D aerial-persp dispatch', async () => {
+test('v1.1 P0-3 / 6.3: contactShadows runs in surface shader (bit 21 + early depth, composite bit 26 VSM-only) & DynamicSkyBaker skips unread 3D aerial-persp dispatch', async () => {
   assert.match(COMPOSITE_AGX_WGSL, /@binding\(6\)var csT:texture_2d<f32>/);
   assert.match(COMPOSITE_AGX_WGSL, /modeParams\.w&\(1u<<26u\)/);
 
@@ -31,9 +31,10 @@ test('v1.1 P0-3: contactShadows wired into COMPOSITE_AGX_WGSL & DynamicSkyBaker 
   await r.whenTexturesReady();
   log.calls.length = 0;
   r.render(CAMERA, 0, { force: true });
-  assert.equal((r._fU[99] & (1 << 26)) !== 0, true, 'bit 26 signals active contactShadows to COMPOSITE_AGX_WGSL');
-  const compEntry6 = r._bg.comp[0].entries.find((e) => e.binding === 6);
-  assert.equal(compEntry6?.resource, r._rt.csv, 'composite bind group binding 6 binds rt.csv');
+  assert.equal((r._fU[99] & (1 << 21)) !== 0, true, 'bit 21 signals direct-sun surface contactShadows when sun is up');
+  assert.equal((r._fU[99] & (1 << 26)) !== 0, false, 'composite bit 26 stays off for contactShadows (VSM only)');
+  assert.equal(r._rt.cs ?? null, null, 'contactShadows no longer allocates fullscreen r8unorm rt.cs');
+  assert.ok(r._rt.odv, 'contactShadows binds single-sample early depth rt.odv');
   r.dispose();
 
   // DynamicSkyBaker skips unread cs_atmo_aerial_persp in bakeIfNeeded(), keeps explicit bakeAerialPerspective()
