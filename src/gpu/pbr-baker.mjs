@@ -108,7 +108,7 @@ struct FqOut{@builtin(position)pos:vec4f,@location(0)uv:vec2f};
 @fragment fn fs_ext_norm(i:FqOut)->@location(0)vec4f{let n=textureSampleLevel(sT,sp,i.uv,0.0);return vec4f(n.xy,0.0,1.0);}`;
 
 // 16x16 workgroup 4-mip Albedo downsampler (<= 4 storage textures, 4 KB var<workgroup> <= 16 KB, linear-space filtering -> sRGB encode,
-// plus Castano alpha-coverage preservation & premultiplied-alpha RGB weighting for cutout foliage when u.p0 > 0u (`18.07`)).
+// plus premultiplied-alpha RGB weighting when u.p0 > 0u; cutout alpha coverage is preserved per mip by MIP_COV_WGSL).
 export const MIP_ALBEDO_WG_WGSL = `struct MP{srcW:u32,mips:u32,p0:u32,p1:u32};
 @group(0)@binding(0)var<uniform>u:MP;
 @group(0)@binding(1)var srcTex:texture_2d<f32>;
@@ -124,10 +124,7 @@ fn combAlb(a:vec4f,b:vec4f,c:vec4f,d:vec4f)->vec4f{
   if(u.p0==0u){return(a+b+c+d)*0.25;}
   let wa=a.a+b.a+c.a+d.a;
   let rgb=select((a.rgb+b.rgb+c.rgb+d.rgb)*0.25,(a.rgb*a.a+b.rgb*b.a+c.rgb*c.a+d.rgb*d.a)/max(wa,1e-4),wa>1e-4);
-  let avgA=wa*0.25;let cut=f32(u.p0)*0.001;
-  let cov=(select(0.0,1.0,a.a>=cut)+select(0.0,1.0,b.a>=cut)+select(0.0,1.0,c.a>=cut)+select(0.0,1.0,d.a>=cut))*0.25;
-  let outA=select(avgA,clamp(max(avgA*1.18,mix(avgA,cov,0.55)),0.0,1.0),avgA>0.001&&avgA<0.999);
-  return vec4f(rgb,outA);
+  return vec4f(rgb,wa*0.25);
 }
 @compute @workgroup_size(16,16,1)fn cs_mip_albedo_wg(@builtin(global_invocation_id)gid:vec3u,@builtin(local_invocation_id)lid:vec3u,@builtin(workgroup_id)wid:vec3u){
   let mx=vec2i(i32(max(u.srcW,1u))-1);
@@ -159,8 +156,117 @@ fn combAlb(a:vec4f,b:vec4f,c:vec4f,d:vec4f)->vec4f{
   }
 }`;
 
+// Per-mip whole-picture alpha-coverage preservation (Castano 2010): counts 4x4 bilinear subsamples passing alphaCutoff
+// on mip 0, binary-searches a per-mip alpha scale over [0, 16] to match mip-0 coverage, then rescales that mip's alpha.
+const COV_SEARCH_STEPS = 12;
+export const MIP_COV_WGSL = `struct CP{w:u32,srcW:u32,cutQ:u32,mode:u32};
+@group(0)@binding(0)var<uniform>u:CP;
+@group(0)@binding(1)var srcTex:texture_2d<f32>;
+@group(0)@binding(2)var<storage,read_write>cov:array<atomic<u32>,4>;
+@group(0)@binding(3)var dstTex:texture_storage_2d<rgba8unorm,write>;
+var<workgroup>wgSum:atomic<u32>;
+@compute @workgroup_size(16,16,1)fn cs_cov_count(@builtin(global_invocation_id)gid:vec3u,@builtin(local_invocation_index)li:u32){
+  if(li==0u){atomicStore(&wgSum,0u);}
+  workgroupBarrier();
+  let w=max(u.w,1u);
+  var hits=0u;
+  if(gid.x<w&&gid.y<w){
+    let cut=f32(u.cutQ)*0.001;
+    let sc=select(1.0,0.5*(bitcast<f32>(atomicLoad(&cov[2]))+bitcast<f32>(atomicLoad(&cov[3]))),u.mode!=0u);
+    let x0=i32(gid.x);let y0=i32(gid.y);let x1=i32((gid.x+1u)%w);let y1=i32((gid.y+1u)%w);
+    let a00=clamp(textureLoad(srcTex,vec2i(x0,y0),0).a*sc,0.0,1.0);
+    let a10=clamp(textureLoad(srcTex,vec2i(x1,y0),0).a*sc,0.0,1.0);
+    let a01=clamp(textureLoad(srcTex,vec2i(x0,y1),0).a*sc,0.0,1.0);
+    let a11=clamp(textureLoad(srcTex,vec2i(x1,y1),0).a*sc,0.0,1.0);
+    for(var sy=0u;sy<4u;sy++){
+      let fy=(f32(sy)+0.5)*0.25;let r0=mix(a00,a01,fy);let r1=mix(a10,a11,fy);
+      for(var sx=0u;sx<4u;sx++){if(mix(r0,r1,(f32(sx)+0.5)*0.25)>=cut){hits+=1u;}}
+    }
+  }
+  if(hits!=0u){atomicAdd(&wgSum,hits);}
+  workgroupBarrier();
+  if(li==0u){
+    let tot=atomicLoad(&wgSum);
+    if(tot!=0u){if(u.mode==0u){atomicAdd(&cov[0],tot);}else{atomicAdd(&cov[1],tot);}}
+  }
+}
+@compute @workgroup_size(1,1,1)fn cs_cov_step(){
+  if(u.mode==0u){
+    atomicStore(&cov[0],0u);atomicStore(&cov[1],0u);
+    atomicStore(&cov[2],bitcast<u32>(0.0));atomicStore(&cov[3],bitcast<u32>(16.0));
+  }else if(u.mode==1u){
+    atomicStore(&cov[1],0u);
+    atomicStore(&cov[2],bitcast<u32>(0.0));atomicStore(&cov[3],bitcast<u32>(16.0));
+  }else{
+    let t0=f32(atomicLoad(&cov[0]))/max(f32(u.srcW)*f32(u.srcW)*16.0,1.0);
+    let cm=f32(atomicLoad(&cov[1]))/max(f32(u.w)*f32(u.w)*16.0,1.0);
+    let lo=bitcast<f32>(atomicLoad(&cov[2]));let hi=bitcast<f32>(atomicLoad(&cov[3]));
+    let mid=0.5*(lo+hi);
+    if(cm<t0){atomicStore(&cov[2],bitcast<u32>(mid));}else{atomicStore(&cov[3],bitcast<u32>(mid));}
+    atomicStore(&cov[1],0u);
+  }
+}
+@compute @workgroup_size(16,16,1)fn cs_cov_scale(@builtin(global_invocation_id)gid:vec3u){
+  let w=max(u.w,1u);
+  if(gid.x>=w||gid.y>=w){return;}
+  let t0=f32(atomicLoad(&cov[0]))/max(f32(u.srcW)*f32(u.srcW)*16.0,1.0);
+  let sc=select(0.5*(bitcast<f32>(atomicLoad(&cov[2]))+bitcast<f32>(atomicLoad(&cov[3]))),1.0,t0<=0.0001||t0>=0.9999);
+  let c=textureLoad(srcTex,vec2i(gid.xy),0);
+  textureStore(dstTex,vec2i(gid.xy),vec4f(c.rgb,clamp(c.a*sc,0.0,1.0)));
+}`;
+
+/** CPU mirror of MIP_COV_WGSL 4x4 clamped-bilinear alpha coverage measurement (0..1). */
+export function measureAlphaCoverageCpu(alpha, w, cutoff = 0.5, scale = 1) {
+  const n = Math.max(1, w | 0);
+  let hits = 0;
+  for (let y = 0; y < n; y++) {
+    const y1 = (y + 1) % n;
+    for (let x = 0; x < n; x++) {
+      const x1 = (x + 1) % n;
+      const a00 = Math.min(1, Math.max(0, alpha[y * n + x] * scale));
+      const a10 = Math.min(1, Math.max(0, alpha[y * n + x1] * scale));
+      const a01 = Math.min(1, Math.max(0, alpha[y1 * n + x] * scale));
+      const a11 = Math.min(1, Math.max(0, alpha[y1 * n + x1] * scale));
+      for (let sy = 0; sy < 4; sy++) {
+        const fy = (sy + 0.5) * 0.25;
+        const r0 = a00 + (a01 - a00) * fy;
+        const r1 = a10 + (a11 - a10) * fy;
+        for (let sx = 0; sx < 4; sx++) {
+          if (r0 + (r1 - r0) * ((sx + 0.5) * 0.25) >= cutoff) hits++;
+        }
+      }
+    }
+  }
+  return hits / (n * n * 16);
+}
+
+/** CPU mirror of MIP_COV_WGSL binary-search alpha scale solver matching targetCoverage at cutoff. */
+export function solveAlphaCoverageScaleCpu(alpha, w, targetCoverage, cutoff = 0.5, steps = COV_SEARCH_STEPS) {
+  if (targetCoverage <= 0.0001 || targetCoverage >= 0.9999) return 1;
+  let lo = 0, hi = 16;
+  for (let i = 0; i < steps; i++) {
+    const mid = 0.5 * (lo + hi);
+    if (measureAlphaCoverageCpu(alpha, w, cutoff, mid) < targetCoverage) lo = mid;
+    else hi = mid;
+  }
+  return 0.5 * (lo + hi);
+}
+
+/** CPU mirror of MIP_ORM_VMF_WG_WGSL Neubelt-Pettineo (2013) vMF normal-variance -> GGX roughness. */
+export function vmfRoughnessCpu(baseRough, avgN) {
+  const nx = avgN[0] ?? 0, ny = avgN[1] ?? 0, nz = avgN[2] ?? 1;
+  const r = Math.min(1, Math.max(0.001, Math.hypot(nx, ny, nz)));
+  if (r >= 0.9995) return baseRough;
+  const kappa = (3 * r - r * r * r) / Math.max(1 - r * r, 1e-4);
+  const variance = 0.25 / Math.max(kappa, 1e-4);
+  const a = baseRough * baseRough;
+  const aFiltered = Math.sqrt(Math.min(1, Math.max(2.56e-6, a * a + 2 * variance)));
+  return Math.min(1, Math.max(0.04, Math.sqrt(aFiltered)));
+}
+
 // 16x16 workgroup 4-mip ORM downsampler with Neubelt-Pettineo (2013) vMF normal-variance -> GGX roughness filtering!
 // Strictly <= 4 storage textures per stage and 8 KB var<workgroup> (<= 16 KB limit).
+// Keeps raw unfiltered roughness in ormTile so vmfRough applies once per mip on store without compounding across the 4-mip batch.
 export const MIP_ORM_VMF_WG_WGSL = `struct MP{srcW:u32,mips:u32,p0:u32,p1:u32};
 @group(0)@binding(0)var<uniform>u:MP;
 @group(0)@binding(1)var srcOrm:texture_2d<f32>;
@@ -178,43 +284,41 @@ fn vmfRough(baseRough:f32,avgN:vec3f)->f32{
   let kappa=(3.0*r-r*r*r)/max(1.0-r*r,1e-4);
   let variance=0.25/max(kappa,1e-4);
   let a=baseRough*baseRough;
-  let aFiltered=sqrt(clamp(a*a+2.0*variance,0.0016,1.0));
+  let aFiltered=sqrt(clamp(a*a+2.0*variance,2.56e-6,1.0));
   return clamp(sqrt(aFiltered),0.04,1.0);
 }
 @compute @workgroup_size(16,16,1)fn cs_mip_orm_vmf(@builtin(global_invocation_id)gid:vec3u,@builtin(local_invocation_id)lid:vec3u,@builtin(workgroup_id)wid:vec3u){
   let mx=vec2i(i32(max(u.srcW,1u))-1);let b=vec2i(gid.xy)*2;
-  var o=(textureLoad(srcOrm,min(b,mx),0)+textureLoad(srcOrm,min(b+vec2i(1,0),mx),0)+textureLoad(srcOrm,min(b+vec2i(0,1),mx),0)+textureLoad(srcOrm,min(b+vec2i(1,1),mx),0))*0.25;
+  let o=(textureLoad(srcOrm,min(b,mx),0)+textureLoad(srcOrm,min(b+vec2i(1,0),mx),0)+textureLoad(srcOrm,min(b+vec2i(0,1),mx),0)+textureLoad(srcOrm,min(b+vec2i(1,1),mx),0))*0.25;
   let n=(loadN(b,mx)+loadN(b+vec2i(1,0),mx)+loadN(b+vec2i(0,1),mx)+loadN(b+vec2i(1,1),mx))*0.25;
-  o.g=vmfRough(o.g,n.xyz);
   let idx=lid.y*16u+lid.x;ormTile[idx]=o;nrmTile[idx]=n;
   let w0=max(1u,u.srcW>>1u);
-  if(gid.x<w0&&gid.y<w0){textureStore(dst0,vec2i(gid.xy),o);}
+  if(gid.x<w0&&gid.y<w0){textureStore(dst0,vec2i(gid.xy),vec4f(o.r,vmfRough(o.g,n.xyz),o.ba));}
   if(u.mips<2u){return;}
   workgroupBarrier();
   if((lid.x&1u)==0u&&(lid.y&1u)==0u){
-    var o1=(ormTile[idx]+ormTile[idx+1u]+ormTile[idx+16u]+ormTile[idx+17u])*0.25;
+    let o1=(ormTile[idx]+ormTile[idx+1u]+ormTile[idx+16u]+ormTile[idx+17u])*0.25;
     let n1=(nrmTile[idx]+nrmTile[idx+1u]+nrmTile[idx+16u]+nrmTile[idx+17u])*0.25;
-    o1.g=vmfRough(o1.g,n1.xyz);ormTile[idx]=o1;nrmTile[idx]=n1;
+    ormTile[idx]=o1;nrmTile[idx]=n1;
     let p1=vec2u(wid.xy*8u+(lid.xy>>vec2u(1u)));let w1=max(1u,u.srcW>>2u);
-    if(p1.x<w1&&p1.y<w1){textureStore(dst1,vec2i(p1),o1);}
+    if(p1.x<w1&&p1.y<w1){textureStore(dst1,vec2i(p1),vec4f(o1.r,vmfRough(o1.g,n1.xyz),o1.ba));}
   }
   if(u.mips<3u){return;}
   workgroupBarrier();
   if((lid.x&3u)==0u&&(lid.y&3u)==0u){
-    var o2=(ormTile[idx]+ormTile[idx+2u]+ormTile[idx+32u]+ormTile[idx+34u])*0.25;
+    let o2=(ormTile[idx]+ormTile[idx+2u]+ormTile[idx+32u]+ormTile[idx+34u])*0.25;
     let n2=(nrmTile[idx]+nrmTile[idx+2u]+nrmTile[idx+32u]+nrmTile[idx+34u])*0.25;
-    o2.g=vmfRough(o2.g,n2.xyz);ormTile[idx]=o2;nrmTile[idx]=n2;
+    ormTile[idx]=o2;nrmTile[idx]=n2;
     let p2=vec2u(wid.xy*4u+(lid.xy>>vec2u(2u)));let w2=max(1u,u.srcW>>3u);
-    if(p2.x<w2&&p2.y<w2){textureStore(dst2,vec2i(p2),o2);}
+    if(p2.x<w2&&p2.y<w2){textureStore(dst2,vec2i(p2),vec4f(o2.r,vmfRough(o2.g,n2.xyz),o2.ba));}
   }
   if(u.mips<4u){return;}
   workgroupBarrier();
   if((lid.x&7u)==0u&&(lid.y&7u)==0u){
-    var o3=(ormTile[idx]+ormTile[idx+4u]+ormTile[idx+64u]+ormTile[idx+68u])*0.25;
+    let o3=(ormTile[idx]+ormTile[idx+4u]+ormTile[idx+64u]+ormTile[idx+68u])*0.25;
     let n3=(nrmTile[idx]+nrmTile[idx+4u]+nrmTile[idx+64u]+nrmTile[idx+68u])*0.25;
-    o3.g=vmfRough(o3.g,n3.xyz);
     let p3=vec2u(wid.xy*2u+(lid.xy>>vec2u(3u)));let w3=max(1u,u.srcW>>4u);
-    if(p3.x<w3&&p3.y<w3){textureStore(dst3,vec2i(p3),o3);}
+    if(p3.x<w3&&p3.y<w3){textureStore(dst3,vec2i(p3),vec4f(o3.r,vmfRough(o3.g,n3.xyz),o3.ba));}
   }
 }`;
 
@@ -260,20 +364,48 @@ const srgbArrV = (t, l, m) => t.createView({ dimension: '2d-array', format: 'rgb
 
 function buildMipUniBuf(device, size, mips, alphaCutoffQ = 0) {
   const passes = Math.max(1, Math.ceil((mips - 1) / 4));
-  const ab = new ArrayBuffer(passes * 256);
   const cq = Math.max(0, Math.min(999, alphaCutoffQ | 0));
+  const covSlots = cq > 0 && mips > 1 ? 1 + (mips - 1) * 2 : 0;
+  const ab = new ArrayBuffer((passes + covSlots) * 256);
   for (let p = 0; p < passes; p++) {
     const startMip = p * 4;
     const count = Math.min(4, mips - 1 - startMip);
     new Uint32Array(ab, p * 256, 4).set([Math.max(1, size >> startMip), count, cq, 0]);
+  }
+  if (covSlots > 0) {
+    new Uint32Array(ab, passes * 256, 4).set([size, size, cq, 0]);
+    for (let m = 1; m < mips; m++) {
+      const wM = Math.max(1, size >> m);
+      const base = (passes + 1 + (m - 1) * 2) * 256;
+      new Uint32Array(ab, base, 4).set([wM, size, cq, 1]);
+      new Uint32Array(ab, base + 256, 4).set([wM, size, cq, 2]);
+    }
   }
   const b = device.createBuffer({ label: 'pbr-mip-uniforms', size: ab.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   device.queue.writeBuffer(b, 0, ab);
   return b;
 }
 
-/** Run 4-mip workgroup chain for albedo (sRGB-aware + cutout alpha coverage), 4-mip workgroup vMF chain for ORM, and fragment render passes for rg8unorm normals. */
-function runPbrMipChains(device, encoder, ctx, uniBuf, size, mips, { albedoLayers = [], normalLayers = [], ormLayers = [], cutUniBuf = null, normalMipOffset = 0 }) {
+function ensureCovCtx(device, ctx) {
+  if (ctx.covCtx) return ctx.covCtx;
+  const C = GPUShaderStage.COMPUTE;
+  const uni = { buffer: { type: 'uniform' } };
+  const t2 = { texture: { sampleType: 'float', viewDimension: '2d' } };
+  const sBuf = { buffer: { type: 'storage' } };
+  const sto = { storageTexture: { access: 'write-only', format: 'rgba8unorm', viewDimension: '2d' } };
+  const countBgl = device.createBindGroupLayout({ entries: [{ binding: 0, visibility: C, ...uni }, { binding: 1, visibility: C, ...t2 }, { binding: 2, visibility: C, ...sBuf }] });
+  const stepBgl = device.createBindGroupLayout({ entries: [{ binding: 0, visibility: C, ...uni }, { binding: 2, visibility: C, ...sBuf }] });
+  const scaleBgl = device.createBindGroupLayout({ entries: [{ binding: 0, visibility: C, ...uni }, { binding: 1, visibility: C, ...t2 }, { binding: 2, visibility: C, ...sBuf }, { binding: 3, visibility: C, ...sto }] });
+  const mod = device.createShaderModule({ code: MIP_COV_WGSL });
+  const countPipe = device.createComputePipeline({ layout: device.createPipelineLayout({ bindGroupLayouts: [countBgl] }), compute: { module: mod, entryPoint: 'cs_cov_count' } });
+  const stepPipe = device.createComputePipeline({ layout: device.createPipelineLayout({ bindGroupLayouts: [stepBgl] }), compute: { module: mod, entryPoint: 'cs_cov_step' } });
+  const scalePipe = device.createComputePipeline({ layout: device.createPipelineLayout({ bindGroupLayouts: [scaleBgl] }), compute: { module: mod, entryPoint: 'cs_cov_scale' } });
+  const covBuf = device.createBuffer({ label: 'pbr-mip-cov-state', size: 16, usage: GPUBufferUsage.STORAGE });
+  return (ctx.covCtx = { countBgl, stepBgl, scaleBgl, countPipe, stepPipe, scalePipe, covBuf });
+}
+
+/** Run 4-mip workgroup chain for albedo (sRGB-aware + per-mip cutout alpha coverage), 4-mip workgroup vMF chain for ORM, and fragment render passes for rg8unorm normals. */
+function runPbrMipChains(device, encoder, ctx, uniBuf, size, mips, { albedoLayers = [], normalLayers = [], ormLayers = [], cutUniBuf = null, normalMipOffset = 0, temps = null }) {
   if (mips <= 1) return;
   // 1. Normal mip chain via fragment RENDER_ATTACHMENT passes (100% WebGPU 1.0 legal for rg8unorm!)
   for (const [tex, layer] of normalLayers) {
@@ -286,7 +418,7 @@ function runPbrMipChains(device, encoder, ctx, uniBuf, size, mips, { albedoLayer
     }
   }
   const passes = Math.ceil((mips - 1) / 4);
-  // 2. Albedo 4-mip workgroup downsampler (linear filtering -> sRGB encode; cutout alpha coverage via cutUniBuf when flagged)
+  // 2. Albedo 4-mip workgroup downsampler (linear filtering -> sRGB encode; premultiplied RGB for cutouts)
   if (albedoLayers.length) {
     for (let p = 0; p < passes; p++) {
       const startMip = p * 4;
@@ -294,14 +426,15 @@ function runPbrMipChains(device, encoder, ctx, uniBuf, size, mips, { albedoLayer
       const wg = Math.ceil(Math.max(1, srcW >> 1) / 16);
       const cp = encoder.beginComputePass({ label: 'pbr-mip-albedo' });
       cp.setPipeline(ctx.mipAlbPipe);
-      for (const [tex, layer, isCutout] of albedoLayers) {
+      for (const [tex, layer, isCutout, layerCutUni] of albedoLayers) {
+        const cu = isCutout ? (layerCutUni ?? cutUniBuf) : null;
         const dst = (k) => (startMip + 1 + k < mips
           ? v2d(tex, layer, startMip + 1 + k, { format: 'rgba8unorm', usage: GPUTextureUsage.STORAGE_BINDING })
           : ctx.dummyViews[k - 1]);
         cp.setBindGroup(0, device.createBindGroup({
           layout: ctx.mipAlbBgl,
           entries: [
-            { binding: 0, resource: { buffer: (isCutout && cutUniBuf) ? cutUniBuf : uniBuf, offset: p * 256, size: 16 } },
+            { binding: 0, resource: { buffer: cu || uniBuf, offset: p * 256, size: 16 } },
             { binding: 1, resource: v2d(tex, layer, startMip, { format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING }) },
             { binding: 2, resource: dst(0) },
             { binding: 3, resource: dst(1) },
@@ -312,6 +445,69 @@ function runPbrMipChains(device, encoder, ctx, uniBuf, size, mips, { albedoLayer
         cp.dispatchWorkgroups(wg, wg, 1);
       }
       cp.end();
+    }
+    // 2b. Per-mip alpha-coverage preservation for cutout layers: match mip-0 bilinear coverage at each mip's alphaCutoff.
+    const cutoutLayers = albedoLayers.filter((e) => e[2] && (e[3] ?? cutUniBuf));
+    if (cutoutLayers.length) {
+      const cc = ensureCovCtx(device, ctx);
+      const half = Math.max(1, size >> 1);
+      const covScratch = device.createTexture({
+        label: 'pbr-mip-cov-scratch',
+        size: [half, half, 1],
+        format: 'rgba8unorm',
+        usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC,
+      });
+      const covScratchView = covScratch.createView({ format: 'rgba8unorm', usage: GPUTextureUsage.STORAGE_BINDING });
+      if (temps) temps.push(covScratch);
+      else device.queue.onSubmittedWorkDone().then(() => { try { covScratch.destroy(); } catch { /* went with the device */ } });
+      const covRes = { buffer: cc.covBuf, offset: 0, size: 16 };
+      const runStep = (uBuf, off) => {
+        const cp = encoder.beginComputePass({ label: 'pbr-mip-cov-step' });
+        cp.setPipeline(cc.stepPipe);
+        cp.setBindGroup(0, device.createBindGroup({ layout: cc.stepBgl, entries: [{ binding: 0, resource: { buffer: uBuf, offset: off, size: 16 } }, { binding: 2, resource: covRes }] }));
+        cp.dispatchWorkgroups(1, 1, 1);
+        cp.end();
+      };
+      const runCount = (uBuf, off, texView, w) => {
+        const wg = Math.ceil(Math.max(1, w) / 16);
+        const cp = encoder.beginComputePass({ label: 'pbr-mip-cov-count' });
+        cp.setPipeline(cc.countPipe);
+        cp.setBindGroup(0, device.createBindGroup({ layout: cc.countBgl, entries: [{ binding: 0, resource: { buffer: uBuf, offset: off, size: 16 } }, { binding: 1, resource: texView }, { binding: 2, resource: covRes }] }));
+        cp.dispatchWorkgroups(wg, wg, 1);
+        cp.end();
+      };
+      for (const [tex, layer, , layerCutUni] of cutoutLayers) {
+        const cu = layerCutUni ?? cutUniBuf;
+        const m0Off = passes * 256;
+        runStep(cu, m0Off);
+        runCount(cu, m0Off, v2d(tex, layer, 0, { format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING }), size);
+        for (let m = 1; m < mips; m++) {
+          const wM = Math.max(1, size >> m);
+          const slot1 = (passes + 1 + (m - 1) * 2) * 256;
+          const slot2 = slot1 + 256;
+          const mipView = v2d(tex, layer, m, { format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING });
+          runStep(cu, slot1);
+          for (let it = 0; it < COV_SEARCH_STEPS; it++) {
+            runCount(cu, slot1, mipView, wM);
+            runStep(cu, slot2);
+          }
+          const wg = Math.ceil(wM / 16);
+          const cp = encoder.beginComputePass({ label: 'pbr-mip-cov-scale' });
+          cp.setPipeline(cc.scalePipe);
+          cp.setBindGroup(0, device.createBindGroup({
+            layout: cc.scaleBgl,
+            entries: [
+              { binding: 0, resource: { buffer: cu, offset: slot1, size: 16 } },
+              { binding: 1, resource: mipView },
+              { binding: 2, resource: covRes },
+              { binding: 3, resource: covScratchView },
+            ],
+          }));
+          cp.dispatchWorkgroups(wg, wg, 1);
+          cp.end();
+          encoder.copyTextureToTexture({ texture: covScratch, origin: [0, 0, 0] }, { texture: tex, mipLevel: m, origin: [0, 0, layer] }, [wM, wM, 1]);
+        }
+      }
     }
   }
   // 3. ORM + Neubelt-Pettineo vMF normal-variance -> GGX roughness 4-mip workgroup downsampler
@@ -598,7 +794,8 @@ export async function bakeProceduralMaterialArrays(device, extraFieldMaterials =
     destroy() {
       destroyed = true;
       const extDummies = baker._extCtx?.mipCtx && baker._extCtx.mipCtx !== mipCtx ? (baker._extCtx.mipCtx.dummies ?? []) : [];
-      for (const r of [albedoArray, normalArray, ormArray, bakeBuf, normBuf, mipBuf, baker._extCtx?.wTex, baker._extCtx?.nTex, ...(mipCtx.dummies ?? []), ...extDummies]) try { r?.destroy(); } catch { /* went with the device */ }
+      const extCov = baker._extCtx?.mipCtx && baker._extCtx.mipCtx !== mipCtx ? baker._extCtx.mipCtx.covCtx?.covBuf : null;
+      for (const r of [albedoArray, normalArray, ormArray, bakeBuf, normBuf, mipBuf, baker._extCtx?.wTex, baker._extCtx?.nTex, mipCtx.covCtx?.covBuf, extCov, ...(mipCtx.dummies ?? []), ...extDummies]) try { r?.destroy(); } catch { /* went with the device */ }
     },
   };
   return baker;
@@ -835,16 +1032,21 @@ export function createExternalMaterialArrays(device, baker, extSpecs, opts = {})
     device.queue.writeBuffer(uniBuf, 0, ud);
   }
 
-  let ownMipBuf = null, cutMipBuf = null;
+  let ownMipBuf = null;
+  const cutMipBufs = new Map();
   let mipBuf = baker._mipUniformBuf;
   if (needUncompCtx && (!mipBuf || size !== baker.size)) {
     ownMipBuf = buildMipUniBuf(device, size, mipCount);
     mipBuf = ownMipBuf;
   }
   const ensureCutMipBuf = (cutoff) => {
-    if (cutMipBuf) return cutMipBuf;
-    cutMipBuf = buildMipUniBuf(device, size, mipCount, Math.round(Math.max(0.05, Math.min(0.95, cutoff || 0.5)) * 1000));
-    return cutMipBuf;
+    const cq = Math.round(Math.max(0.05, Math.min(0.95, cutoff || 0.5)) * 1000);
+    let b = cutMipBufs.get(cq);
+    if (!b) {
+      b = buildMipUniBuf(device, size, mipCount, cq);
+      cutMipBufs.set(cq, b);
+    }
+    return b;
   };
 
   /** Upload one material spec directly (native compressed writeTexture or streamed staging pass that destroys its temps immediately!). */
@@ -955,7 +1157,7 @@ export function createExternalMaterialArrays(device, baker, extSpecs, opts = {})
     }
     if (mipCount > 1 && (albM.length || nrmM.length || ormM.length)) {
       const cutUni = s.isCutout ? ensureCutMipBuf(s.alphaCutoff) : null;
-      runPbrMipChains(device, enc, ctx.mipCtx, mipBuf, size, mipCount, { albedoLayers: albM, normalLayers: nrmM, ormLayers: halfOrm ? [] : ormM, cutUniBuf: cutUni });
+      runPbrMipChains(device, enc, ctx.mipCtx, mipBuf, size, mipCount, { albedoLayers: albM, normalLayers: nrmM, ormLayers: halfOrm ? [] : ormM, cutUniBuf: cutUni, temps });
       // Keep the vMF roughness filter aligned with the matching normal mip.
       if (halfOrm && ormM.length) runPbrMipChains(device, enc, ctx.mipCtx, ormMipBuf, ormSize, ormMips, { ormLayers: ormM, normalMipOffset: 1 });
     }
@@ -1045,6 +1247,6 @@ export function createExternalMaterialArrays(device, baker, extSpecs, opts = {})
       uploadOneSpec(spec);
       return true;
     },
-    destroy() { dead = true; for (const t of [albedoArray, normalArray, ormArray, uniBuf, ownMipBuf, cutMipBuf, ormMipBuf]) try { t?.destroy(); } catch { /* went with the device */ } },
+    destroy() { dead = true; for (const t of [albedoArray, normalArray, ormArray, uniBuf, ownMipBuf, ...cutMipBufs.values(), ormMipBuf]) try { t?.destroy(); } catch { /* went with the device */ } cutMipBufs.clear(); },
   };
 }

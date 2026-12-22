@@ -448,7 +448,7 @@ export function buildCustomFieldPbrWgsl(fieldWgsl, mode = 'mesh', opts = {}) {
   return `${pbrInclude}${vsOutStruct}${g1}\n${extBindWgsl}${pre}${s}
 fn evalCfCore(i:MeshVsOut,ff:bool,isBlend:bool)->vec4f{
 let dx=dpdx(i.worldPos);let dy=dpdy(i.worldPos);let ux=dpdx(i.uv);let uy=dpdy(i.uv);${needDpLocal ? 'let dlx=dpdx(i.localPos);let dly=dpdy(i.localPos);' : ''}var mt=materials[i.materialId];
-let n0=safeNormalize(i.worldNorm,vec3f(0.0,1.0,0.0));let xF=u32(round(max(mt.windFlags.z,0.0)));let fs=select(1.0,-1.0,!ff&&(xF&1u)!=0u);let Ng=n0*fs;let dnx=dpdx(Ng);let dny=dpdy(Ng);let gAa=select(min(0.25*max(dot(dnx,dnx),dot(dny,dny)),0.18),0.0,(xF&16u)!=0u);
+let n0=safeNormalize(i.worldNorm,vec3f(0.0,1.0,0.0));let xF=u32(round(max(mt.windFlags.z,0.0)));let fs=select(1.0,-1.0,!ff&&(xF&1u)!=0u);let Ng=n0*fs;${usePom ? 'let dnx=dpdx(Ng);let dny=dpdy(Ng);let gAa=select(clamp(0.25*max(dot(dnx,dnx),dot(dny,dny)),0.0,0.18),0.0,(xF&16u)!=0u);' : ''}
 let Vf=safeNormalize(u_frame.camPosTime.xyz-i.worldPos,vec3f(0.0,0.0,1.0));
 var hasVT=false;var vT=vec3f(1.0,0.0,0.0);var vB=vec3f(0.0,0.0,1.0);var wtF=vec4f(0.0);
 if(dot(i.worldTan.xyz,i.worldTan.xyz)>0.25){hasVT=true;vT=safeNormalize(i.worldTan.xyz-n0*dot(i.worldTan.xyz,n0),vec3f(1.0,0.0,0.0))*fs;vB=cross(n0,vT)*select(1.0,-1.0,i.worldTan.w<0.0);wtF=vec4f(vT,select(1.0,-1.0,i.worldTan.w<0.0));}
@@ -457,6 +457,7 @@ let mf=u32(round(max(mt.windFlags.w,0.0)));let cfOp=select(1.0,f32((mf>>8u)&4095
 if(!isBlend){let cfA=cfOp*i.vCol.a;if((xF&2u)!=0u){let hA=fract(52.982919*fract(dot(i.clip.xy,vec2f(0.06711056,0.00583715))+f32(u_frame.modeParams.w&63u)*0.618034));if(cfA<max(hA,0.01)){discard;}}else if(mt.optics.w>0.001&&cfA<mt.optics.w){discard;}}
 var N=Ng;${tbnDecl}${nrmCode}${bumpCode}
 ${hNo ? 'N=safeNormalize(N+fo.normalOffset,Ng);' : ''}
+${usePom ? '' : 'let dnx=dpdx(N);let dny=dpdy(N);let gAa=select(clamp(0.25*max(dot(dnx,dnx),dot(dny,dny)),0.0,0.18),0.0,(xF&16u)!=0u);'}
 let ao=clamp(mix(1.0,select(clamp(i.attr.y,0.05,1.0),1.0,(xF&8388608u)!=0u&&i.attr.w< -0.5),clamp(mt.wearCavity.y*0.45,0.0,1.0))${hAo ? '*clamp(fo.ao,0.05,1.0)' : ''},0.08,1.0);
 ${matMods.join('')}${ccNrmCode}
 let pv=PbrVsOut(i.clip,i.worldPos,i.worldNorm,i.uv,${hTh ? 'vec4f(i.attr.xyz,clamp(fo.thickness,0.0,1.0))' : 'i.attr'},i.worldRad,i.materialId,i.pickId,i.instSeed);
@@ -634,7 +635,6 @@ fn evalMrtCore(i:MeshVsOut,ff:bool,holes:bool)->MrtOut{
 let dx=dpdx(i.worldPos);let dy=dpdy(i.worldPos);let ux=dpdx(i.uv);let uy=dpdy(i.uv);
 let m=materials[i.materialId];let xF=u32(round(max(m.windFlags.z,0.0)));let mf=u32(round(max(m.windFlags.w,0.0)));
 let Ng0=safeNormalize(i.worldNorm,vec3f(0.0,1.0,0.0));let fs=select(1.0,-1.0,!ff&&(xF&1u)!=0u);let Ng=Ng0*fs;
-let dnx=dpdx(Ng);let dny=dpdy(Ng);let gAa=select(min(0.25*max(dot(dnx,dnx),dot(dny,dny)),0.18),0.0,(xF&16u)!=0u);
 let li=i32(round(m.texMapping.x));let ht=G4_PICTURES&&li>=0;let lu=u32(max(li,0));let ex=(mf&1u)!=0u;let uExt=(mf&16u)!=0u;
 let op=select(1.0,f32((mf>>8u)&4095u)/4095.0,(mf&8u)!=0u);let us=max(m.texMapping.y,0.001);let ns=m.texMapping.w;
 var ta=vec4f(1.0);var to=vec4f(1.0);var N=Ng;var vT=vec3f(1.0,0.0,0.0);var vB=vec3f(0.0,0.0,1.0);var hasVT=false;
@@ -656,6 +656,7 @@ if(ht){
 }
 if(evalClip(i.worldPos,xF,u_frame)){discard;}
 if(holes&&m.optics.w>0.001&&clamp(ta.a*op*i.vCol.a,0.0,1.0)<m.optics.w){discard;}
+let dnx=dpdx(N);let dny=dpdy(N);let gAa=select(clamp(0.25*max(dot(dnx,dnx),dot(dny,dny)),0.0,0.18),0.0,(xF&16u)!=0u);
 let useBvl=(xF&4u)!=0u;
 var al=m.baseColorRough.rgb*ta.rgb*select(i.vCol.rgb,vec3f(1.0),useBvl);
 var rg=clamp(m.baseColorRough.w*select(select(1.0,mix(0.65,1.35,to.g),ht),to.g,ex&&ht),0.03,0.98);

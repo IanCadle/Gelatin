@@ -189,7 +189,9 @@ bool hasVertexIrradiance(){return (uint(M[9].z+.5)&256u)!=0u&&at.w< -.5;}
 vec3 surface(vec3 G,vec3 N,vec3 al,float rg,float mt,float cc,float ao,vec3 em,vec3 vT,vec3 vB,bool hasVT){
 if(M[5].z>.5)return A==9?vec3(0.):A==8?al:al+em;
 uint tm=uint(M[9].z+.5),um=uint(M[9].w+.5);
-float an=clamp(M[4].w,-.95,.95),cr=clamp(g4_fCr>=0.?g4_fCr:M[1].z,.02,.95),ss=g4_fSs>=0.?g4_fSs:M[7].w;
+vec3 dnx=dFdx(N),dny=dFdy(N);float gAa=clamp(.25*max(dot(dnx,dnx),dot(dny,dny)),0.,.18);
+rg=sqrt(clamp(rg*rg+gAa,.0009,.9604));
+float an=clamp(M[4].w,-.95,.95),cr0=clamp(g4_fCr>=0.?g4_fCr:M[1].z,.02,.95),cr=sqrt(clamp(cr0*cr0+gAa,.0004,.9025)),ss=g4_fSs>=0.?g4_fSs:M[7].w;
 if(ss<=.005&&g4_fTh>=0.&&M[16].w>.005)ss=M[16].w;
 float ccIor=clamp(g4_fCcIor>=0.?g4_fCcIor:(M[14].w>=1.?M[14].w:1.5),1.,3.),ccR0=(ccIor-1.)/(ccIor+1.),ccF0=ccR0*ccR0;
 vec3 Nc=N;
