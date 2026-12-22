@@ -225,11 +225,11 @@ describe('Bucket 1 audit fixes', () => {
     assert.ok(rendererSrc.includes('const hasSkyConsumer ='));
   });
 
-  it('C4: README and llms.txt accurately scope experimental DAG streaming and analytic geometry fog', () => {
+  it('C4: README and llms.txt accurately scope experimental DAG streaming and froxel volumetric fog', () => {
     const readme = readFileSync(new URL('../README.md', import.meta.url), 'utf8');
     const llms = readFileSync(new URL('../llms.txt', import.meta.url), 'utf8');
     assert.ok(readme.includes('static resident slabs'));
     assert.ok(llms.includes('static resident slabs'));
-    assert.ok(llms.includes('unshadowed directional/ambient volumetric scattering'));
+    assert.ok(llms.includes('CSM sun shadows, nearby lamp shafts, and smooth join to ordinary distance haze'));
   });
 });

@@ -4012,7 +4012,7 @@ export function writeFrameOp(r, cam, time, viewport, rttTarget) {
     vpW, vpH, 1 / vpW, 1 / vpH, sun[0], sun[1], sun[2], e.sunIntensity,
     e.sunColor[0], e.sunColor[1], e.sunColor[2], e.ambientIntensity,
     szC[0], szC[1], szC[2], e.cloudCoverage,
-    e.skyHorizon[0], e.skyHorizon[1], e.skyHorizon[2], r._ext?.froxelFogActive ? 0 : e.fogDensity,
+    e.skyHorizon[0], e.skyHorizon[1], e.skyHorizon[2], e.fogDensity,
     e.groundColor[0], e.groundColor[1], e.groundColor[2], e.fogHeightFalloff,
     e.waterLevel - oy, e.windSpeed, e.windDir[0], e.windDir[1],
     e.exposure, e.bloomStrength, e.bloomThreshold, e.vignette,
@@ -4084,6 +4084,9 @@ export function writeFrameOp(r, cam, time, viewport, rttTarget) {
     f.set([0, 0, 0, 0], 388);
     f.set([0, 0, 0, 0], 392);
   }
+  const froxel = !r._aside && r._ext?.froxelFogActive ? r._ext.state.froxelFog : null;
+  f[396] = froxel ? Math.max(froxel.maxDistance || 120, near + 1) : 0;
+  f[397] = 0; f[398] = 0; f[399] = 0;
   r.device.queue.writeBuffer(r._frameBuffer, 0, r._frameData);
   r._uploadBytesFrame += r._frameData.byteLength;
 
