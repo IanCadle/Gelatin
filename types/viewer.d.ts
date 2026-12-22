@@ -375,6 +375,8 @@ export interface MountViewerOptions {
   quality?: ViewerQuality;
   maxDpr?: number;
   shadowSize?: number;
+  /** Number of automatic sun shadow cascades on WebGPU (`2 | 3 | 4`, default `2` in 1.x; automatic bounds only — explicit `shadowBounds` keeps its own maps and small scenes keep the single-map shortcut). Four 4096 maps at 16 bits use 128 MiB. WebGL 2 stays on its single sun shadow map and warns once if `> 2` is requested. */
+  sunCascades?: 2 | 3 | 4;
   softwareMaxDim?: number;
   environment?: EnvironmentInput | PresetName;
   aov?: AOVModeName;
@@ -697,6 +699,8 @@ export interface ViewerHandle extends SceneEdits {
   getMsaaCount(): number;
   /** Active texture sampler anisotropy level (`4 | 8 | 16`, default `4` in 1.x). */
   getAnisotropy(): 4 | 8 | 16;
+  /** Current configured sun shadow cascade count (`2 | 3 | 4` on WebGPU, `1` on WebGL 2). */
+  getSunCascades(): 1 | 2 | 3 | 4;
   addComputePass(passDef: CustomComputePassDesc): CustomComputePassHandle | null;
   addComputePass(id: string, passOpts: Omit<CustomComputePassDesc, 'id'>): CustomComputePassHandle | null;
   addRenderPass(passDef: CustomRenderPassDesc): CustomRenderPassHandle | null;
@@ -758,6 +762,8 @@ export interface ViewerHandle extends SceneEdits {
   setMsaaCount(count: 1 | 4): number;
   /** Switch runtime texture sampler anisotropy (`4 | 8 | 16`, default `4` in 1.x; recommended: `16` on desktop, `8` on medium, `4` on mobile). */
   setAnisotropy(level: 4 | 8 | 16): 4 | 8 | 16;
+  /** Update the automatic sun shadow cascade count (`2 | 3 | 4`) at runtime on WebGPU (four 4096 maps at 16 bits use 128 MiB). */
+  setSunCascades(count: 2 | 3 | 4): 1 | 2 | 3 | 4;
   /** Return the shared `queue.onSubmittedWorkDone()` promise for the most recently submitted GPU frame. */
   getLastSubmissionPromise(): Promise<void>;
   /** Lightweight GPU/CPU timing snapshot without computing a VRAM breakdown or `vramLedger.snapshot()`. Pass `{ drain: true }` to consume queued completed timestamp samples. */

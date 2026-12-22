@@ -8,7 +8,8 @@ import { asScene, SceneEdits } from './live-scene.mjs';
 import { homeOf } from './scene-records.mjs';
 import { MAX_LOCAL_SHADOWS, MAX_UNIFORM_LIGHTS } from './light-pack.mjs';
 import { bindPipelineGroups23, BLEND, hasCustomRenderState, Pipelines, shaderProblem } from './pipelines.mjs';
-import { FIXED_SUN_BIT, traitBits, traitConstants, clipShadowPipe } from './pbr-include.mjs';
+import { FIXED_SUN_BIT, MULTI_CASCADE_BIT, traitBits, traitConstants, clipShadowPipe } from './pbr-include.mjs';
+import { normalizeSunCascades } from './sun-shadow.mjs';
 import { AOV_MODES, CLUSTER_COUNT, CLUSTER_MAX_LIGHTS, CULL_UNIFORM_BYTES, FRAME_UNIFORM_BYTES } from './shaders-core.mjs';
 
 let hdrFrameMod = null, hdrFrameProm = null, opsMod = null, opsProm = null;
@@ -29,7 +30,7 @@ const EMPTY_ARR = Object.freeze([]);
 const ZPRE_MAP = { pO: 'zPreO', pOCW: 'zPreOCW', pD: 'zPreD', pDCW: 'zPreD' };
 
 const TONE_MODES = { agx: 0, 'pbr-neutral': 1, pbrNeutral: 1, none: 2, extended: 2 };
-const KNOWN_OPTIONS = /* @__PURE__ */ new Set('shadowSize environment antialias powerPreference extraFieldMaterials msaa anisotropy ssao ssgi ssr taa shadows pbrTexSize maxExternalTextureSize compactTextures pbrLayers preserveDrawingBuffer prewarmPipelines gpu alphaMode width height onDeviceLost onDeviceRestored onDeviceLostPermanent onNeedsFrame onWarning forceBaseline gpuCull deferMaterialVariants recoveryBackoffMs maxFieldPipelines toneMapping autoExposure taau xegtao froxelFog gi pathTrace decals areaLights dof reflectionProbes ssrVndf preSkin style oceanIfft wboit preLightingHook localShadowAtlas cameraExposure contactShadows rvt atmosphere floatingOrigin swRaster timestampQueries taaMotionWeight taaJitterScale edgeSmoothing shadowRefreshMs trackVram stencil'.split(' '));
+const KNOWN_OPTIONS = /* @__PURE__ */ new Set('shadowSize sunCascades environment antialias powerPreference extraFieldMaterials msaa anisotropy ssao ssgi ssr taa shadows pbrTexSize maxExternalTextureSize compactTextures pbrLayers preserveDrawingBuffer prewarmPipelines gpu alphaMode width height onDeviceLost onDeviceRestored onDeviceLostPermanent onNeedsFrame onWarning forceBaseline gpuCull deferMaterialVariants recoveryBackoffMs maxFieldPipelines toneMapping autoExposure taau xegtao froxelFog gi pathTrace decals areaLights dof reflectionProbes ssrVndf preSkin style oceanIfft wboit preLightingHook localShadowAtlas cameraExposure contactShadows rvt atmosphere floatingOrigin swRaster timestampQueries taaMotionWeight taaJitterScale edgeSmoothing shadowRefreshMs trackVram stencil'.split(' '));
 
 const destroyAll = (list) => { for (const x of list) x?.destroy?.(); };
 const hasBlend = (l) => Boolean(l && ((l.blending && l.blending !== 'normal') || l.blend));
@@ -83,7 +84,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     this.swapFormat = 'bgra8unorm';
     this.width = this.height = 1;
     this.canvas = this.context = this.adapter = this.device = this.pbrBaker = null;
-    this._settings = { environment: normalizeEnvironment(opts.environment), lights: [], aov: AOV_MODES.beauty, msaa: 4, anisotropy: 4, ssao: true, ssgi: true, ssr: false, taa: false, shadows: true, shadowSize: 1536, contactShadows: false };
+    this._settings = { environment: normalizeEnvironment(opts.environment), lights: [], aov: AOV_MODES.beauty, msaa: 4, anisotropy: 4, ssao: true, ssgi: true, ssr: false, taa: false, shadows: true, shadowSize: 1536, sunCascades: 2, contactShadows: false };
     this._preferredMsaa = 4;
     this._toneName = 'agx'; this._toneMode = 0; this._hdrCanvas = false; this._isMobileTbdr = false; this._isTbdr = false; this._hadLights = false;
     this.opts = {};
@@ -110,7 +111,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     this._nullCaches();
     this._depthFormat = opts.stencil ? 'depth24plus-stencil8' : 'depth32float';
     this._stencilActive = Boolean(opts.stencil); this._opaqueStencilMask = 0; this._clipPlanes = null;
-    this._bundles = { main: null, mainDirect: null, zPre: null, shadow: [null, null], byLayer: null };
+    this._bundles = { main: null, mainDirect: null, zPre: null, shadow: [null, null, null, null], byLayer: null };
     this._camLayerMask = 1; this._activeLayerMask = 1;
     this._localShadowMasks = new Uint32Array(MAX_LOCAL_SHADOWS);
     this._hasLightExt = false; this._lightCookies = this._lightCookiesLoading = this._lightCookiesMod = null;
@@ -119,7 +120,8 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     this._fullWarmed = false;
     this._preferDirect = false;
     this._sunShadowDirty = true; this._sunShadowInvalid = true; this._localShadowInvalid = true; this._staticSunCount = 0;
-    this._lastSunMat0 = new Float32Array(16); this._lastSunMat1 = new Float32Array(16); this._lastSunDir = new Float32Array(3);
+    this._lastSunMats = [new Float32Array(16), new Float32Array(16), new Float32Array(16), new Float32Array(16)];
+    this._lastSunMat0 = this._lastSunMats[0]; this._lastSunMat1 = this._lastSunMats[1]; this._lastSunDir = new Float32Array(3);
     this._lastShadowVer = -1; this._lastShadowSize = 0; this._depthInDv = false;
     this._rttDepths = [];
     this._enabledFeatures = [];
@@ -147,8 +149,9 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     this._resetOrigin(opts.floatingOrigin);
     this._trueAltitudeY64 = 0; this._particleShiftDelta = new Float32Array(4);
     this._worldPasses = null; this._worldPassesProm = null; this._oceanDebugFn = null;
-    this._sunMatrices = [new Float32Array(16), new Float32Array(16)]; this._sunPlanes = [new Float32Array(24), new Float32Array(24)];
-    this._activeSunCascades = 2;
+    this._sunMatrices = [new Float32Array(16), new Float32Array(16), new Float32Array(16), new Float32Array(16)];
+    this._sunPlanes = [new Float32Array(24), new Float32Array(24), new Float32Array(24), new Float32Array(24)];
+    this._activeSunCascades = this._settings.sunCascades;
     this._frustum = new Float32Array(24);
     this._times = new FrameTimes(); this._readingBack = this._aside = this._shareRttShadows = false; this._asideExclude = this._part = null;
     this._vramLedger = null;
@@ -174,6 +177,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     if (s.taa) s.msaa = 1;
     if (opts.anisotropy !== undefined) s.anisotropy = normalizeAnisotropy(opts.anisotropy);
     if (opts.shadowSize > 0) s.shadowSize = Number(opts.shadowSize);
+    if (opts.sunCascades !== undefined) s.sunCascades = normalizeSunCascades(opts.sunCascades);
     if (opts.environment != null) s.environment = normalizeEnvironment(opts.environment);
   }
 
@@ -198,6 +202,25 @@ export class WebGpuCinemaRenderer extends SceneEdits {
   get aovMode() { return this._settings.aov; }
   get opaqueVersion() { return this._world?.shadowVersion ?? 0; }
   get activeSunCascades() { return this._activeSunCascades; }
+  getSunCascades() { return this._settings.sunCascades; }
+  setSunCascades(count) {
+    const next = normalizeSunCascades(count);
+    if (next === this._settings.sunCascades) return next;
+    this._settings.sunCascades = next;
+    this.opts.sunCascades = next;
+    if (this.device && !this.disposed && !this.deviceLost) {
+      const DEPTH = GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING;
+      const sz = this._settings.shadows ? this._shadowSize : 1;
+      this._sunShadow?.destroy?.();
+      this._sunShadow = this._texture(sz, sz, 'depth16unorm', DEPTH, 1, next, 'sun-shadow-map');
+      this._sunSlices = this._slices(this._sunShadow, next);
+      this._bakedLandscape = null; this._bakedLandscapeView = null;
+      this._bind();
+      if (this._world) this._world.traits = this._computeSceneTraits(this._world);
+      this.invalidateSunShadow();
+    }
+    return next;
+  }
   get localShadowCount() { return this._localShadows; }
   get drsScale() { return this._drsScale; }
   getDrsScale() { return this._drsScale; }
@@ -367,7 +390,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
   _registerCache(entry) { this._cacheRegistry.add(entry); return entry; }
   _invalidateBundles() {
     this._bundles.main = this._bundles.mainDirect = this._bundles.zPre = null;
-    this._bundles.shadow[0] = this._bundles.shadow[1] = null;
+    for (let k = 0; k < this._bundles.shadow.length; k++) this._bundles.shadow[k] = null;
     this._bundles.byLayer?.clear();
   }
   _nullCaches() {
@@ -539,7 +562,8 @@ export class WebGpuCinemaRenderer extends SceneEdits {
   _computeSceneTraits(w, e = this._settings.environment, s = this._settings, hdri = Boolean(this._hdri?.isActive || e.hdri), shadow = s.shadows ? e.shadowStrength : 0, clip = this._hasClip(w)) {
     const st = e.preset === 'studio';
     const fixedSun = Boolean(e.shadowBounds && (e.shadowBounds.focus?.[2] > 0 || e.shadowBounds.landscape));
-    return ((w?.traits ?? 0) & ~(CLIP_BIT | LIGHT_EXT_BIT | FIXED_SUN_BIT)) | (clip ? CLIP_BIT : 0) | (this._hasLightExt && this._lightCookies?.hasActive ? LIGHT_EXT_BIT : 0) | (fixedSun ? FIXED_SUN_BIT : 0) | (st ? 1 : 2) | (st && e.softboxes.some((b) => b?.intensity > 0) ? 4 : 0)
+    const multiCascade = Boolean(s.sunCascades > 2 && !e.shadowBounds);
+    return ((w?.traits ?? 0) & ~(CLIP_BIT | LIGHT_EXT_BIT | FIXED_SUN_BIT | MULTI_CASCADE_BIT)) | (clip ? CLIP_BIT : 0) | (this._hasLightExt && this._lightCookies?.hasActive ? LIGHT_EXT_BIT : 0) | (fixedSun ? FIXED_SUN_BIT : 0) | (multiCascade ? MULTI_CASCADE_BIT : 0) | (st ? 1 : 2) | (st && e.softboxes.some((b) => b?.intensity > 0) ? 4 : 0)
       | (hdri ? 8 : 0) | (e.cloudCoverage > 0 ? 16 : 0) | (e.fogDensity > 0 ? 32 : 0) | (shadow > 0 ? 64 : 0) | (s.lights.length > 0 ? 128 : 0)
       | (s.lights.length > MAX_UNIFORM_LIGHTS ? 256 : 0) | (this._localShadows > 0 || s.lights.some((l) => l?.castShadow) ? 512 : 0) | (s.aov !== 0 ? 1024 : 0) | (this._worldPasses?.ddgiActive ? DDGI_TRAIT_BIT : 0);
   }
@@ -900,7 +924,8 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     const ctx = {
       device: d, queue: d.queue, renderer: this, time, prevTime: this._prevTime, dt, camera, frameIndex: this._frame, encoder: enc,
       width: this.width, height: this.height, msaa: s.msaa, frustumPlanes: this._frustum,
-      shadowViewProj0: this._sunMatrices[0], shadowViewProj1: this._sunMatrices[1], shadowFrustumPlanes0: this._sunPlanes[0], shadowFrustumPlanes1: this._sunPlanes[1],
+      shadowViewProj0: this._sunMatrices[0], shadowViewProj1: this._sunMatrices[1], shadowViewProj2: this._sunMatrices[2], shadowViewProj3: this._sunMatrices[3],
+      shadowFrustumPlanes0: this._sunPlanes[0], shadowFrustumPlanes1: this._sunPlanes[1], shadowFrustumPlanes2: this._sunPlanes[2], shadowFrustumPlanes3: this._sunPlanes[3],
       mainSceneBindGroup: bg.mainScene, frameBindGroup: bg.frameOnly, frameUniformBuffer: this._frameBuffer,
       rteOrigin64: this._rteOrigin, prevRteOrigin64: this._prevRteOrigin, deltaRte64: this._deltaRte,
       rteEpoch: this._floatingOrigin.epoch, rteShifted: this._rteShifted, particleShiftDelta: this._particleShiftDelta,
@@ -955,8 +980,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
       if (allReady && (!this._aside || this._shareRttShadows)) {
         this._bakedLandscape = sunCount === 2 ? e.shadowBounds?.landscape : null;
         this._bakedLandscapeView = this._sunSlices[1];
-        this._lastSunMat0.set(this._sunMatrices[0]);
-        this._lastSunMat1.set(this._sunMatrices[1]);
+        for (let k = 0; k < sunCount; k++) this._lastSunMats[k].set(this._sunMatrices[k]);
         this._lastSunDir.set(e.sunDir);
         this._lastShadowVer = w.shadowVersion;
         this._lastShadowSize = this._shadowSize;

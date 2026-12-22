@@ -711,6 +711,7 @@ export function attachViewerExtensions(handle, ctx) {
     compactMemory: (o) => (isDisposed() ? { compacted: false, freedBytes: 0, freedMB: 0 } : (getRenderer().compactMemory?.(o) ?? { compacted: false, freedBytes: 0, freedMB: 0 })),
     setMsaaCount: (count) => { if (isDisposed()) return 1; const r = getRenderer(); const n = r.setMsaaCount ? r.setMsaaCount(count) : (r.getMsaaCount?.() ?? 1); touch(); return n; },
     setAnisotropy: (level) => { if (isDisposed()) return 4; const r = getRenderer(); const n = r.setAnisotropy ? r.setAnisotropy(level) : (r.getAnisotropy?.() ?? 4); touch(); return n; },
+    setSunCascades: (count) => { if (isDisposed()) return 2; const r = getRenderer(); const n = r.setSunCascades ? r.setSunCascades(count) : (r.getSunCascades?.() ?? 2); touch(); return n; },
     getLastSubmissionPromise: () => (isDisposed() ? Promise.resolve() : (getRenderer().getLastSubmissionPromise?.() ?? Promise.resolve())),
     getTimings: (opts) => (isDisposed()
       ? { cpuSubmitMs: 0, gpuFrameMs: null, gpuFrameSpanMs: null, gpuSampleFrameId: null, gpuDroppedSamples: 0, passTimingsMs: null, samples: [] }
@@ -1811,7 +1812,7 @@ export async function mountViewerImpl(host, sceneOrFactory, opts, loaders) {
       ...'addComputePass addRenderPass addShadowPass addPickPass renderToCubemap'.split(' ').map((k) => [k, call(k, null)]),
       ...'resetTAA removePickPass removeCustomPass clearCustomPasses registerShadowBounds unregisterShadowBounds invalidateSunShadow requestDepthResolve setClipPlanes'.split(' ').map((k) => [k, call(k)]),
       ...'getOceanDebugViews getMainSceneBindGroupLayout getMainSceneBindGroup getFrameBuffer getResolvedDepthView getPrevViewProj getFloatingOrigin getWorldSubsystems'.split(' ').map((k) => [k, () => renderer[k]?.() ?? null]),
-      ['getMsaaCount', () => renderer.getMsaaCount?.() ?? 1], ['getAnisotropy', () => renderer.getAnisotropy?.() ?? 4], ['hasValidPrevDepth', () => renderer.hasValidPrevDepth?.() ?? false],
+      ['getMsaaCount', () => renderer.getMsaaCount?.() ?? 1], ['getAnisotropy', () => renderer.getAnisotropy?.() ?? 4], ['getSunCascades', () => renderer.getSunCascades?.() ?? 2], ['hasValidPrevDepth', () => renderer.hasValidPrevDepth?.() ?? false],
     ]),
 
     async runGpuBenchmark(frameCount = 120) {

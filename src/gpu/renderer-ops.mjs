@@ -2,7 +2,7 @@
 import { applyCameraRoll, clamp, computeBounds, ENV_MODES, mat4, vec3, warnOnce } from '../core/index.mjs';
 import { R1_FEATURES, buildGpuDeviceDesc } from '../core/names.mjs';
 import { extractReversedZFrustumPlanes } from './frustum.mjs';
-import { shadowSphere, sunAreas, sunMatrix, sunShadowBias } from './sun-shadow.mjs';
+import { MAX_SUN_CASCADES, shadowSphere, sunAreas, sunMatrix, sunShadowBias } from './sun-shadow.mjs';
 import { traitBits, traitConstants, filterStageConstants, rememberShaderCode, clipShadowPipe, hasFieldVertex } from './pbr-include.mjs';
 import { hasLightExt, MAX_LOCAL_SHADOWS, MAX_UNIFORM_LIGHTS, packLights } from './light-pack.mjs';
 import { bindPipelineGroups23, hasCustomRenderState, SHADOW_DEPTH_STENCIL } from './pipelines.mjs';
@@ -316,7 +316,7 @@ export function renderLocalShadowsOp(r, enc, ctx) {
       r._shadowStats.localCacheHits++;
       continue;
     }
-    calls += r._drawShadow(enc, 2 + k, r._localShadowSlices[k], ctx, entry.planes, r._shVisTmp, sliceMask);
+    calls += r._drawShadow(enc, MAX_SUN_CASCADES + k, r._localShadowSlices[k], ctx, entry.planes, r._shVisTmp, sliceMask);
     r._shadowStats.localDraws++;
     r._shadowStats.localCulled += culled;
     const allReady = r._shVisTmp.every((it) => Boolean((r._preSkinActive && it.sk && r._preSkin?.outCur) || pipes.use(r.hasClipPlanes ? clipShadowPipe(it.pipe) : it.pipe)))
@@ -337,9 +337,11 @@ export function renderLocalShadowsOp(r, enc, ctx) {
 
 /** Update sun shadow cascade matrices, dirty latch, and static/fixed-bounds freeze state. */
 export function updateSunShadows(r, e, sun, eyeRel, targetRel, useRte, ox, oy, oz) {
-  const [sun0, sun1] = r._sunMatrices;
+  const mats = r._sunMatrices;
+  const lastMats = r._lastSunMats ?? [r._lastSunMat0, r._lastSunMat1];
+  const sunCascades = r._settings?.sunCascades ?? 2;
   const sunMoved = Math.abs(sun[0] - r._lastSunDir[0]) > 1e-6 || Math.abs(sun[1] - r._lastSunDir[1]) > 1e-6 || Math.abs(sun[2] - r._lastSunDir[2]) > 1e-6;
-  const cfgChanged = r._lastShadowBounds !== e.shadowBounds || r._lastShadowRange !== e.shadowRange;
+  const cfgChanged = r._lastShadowBounds !== e.shadowBounds || r._lastShadowRange !== e.shadowRange || r._lastSunCascades !== sunCascades;
   const windSpd = e.windSpeed ?? 0;
   const hasWindCasters = windSpd > 0.001 && (
     (r._world?.lists?.shadow?.some((it) => it.n > 0 && (it.hasWind || (it.r?.material?.look?.wind ?? 0) > 0.001)) ?? false)
@@ -350,6 +352,16 @@ export function updateSunShadows(r, e, sun, eyeRel, targetRel, useRte, ox, oy, o
   const timeMoved = Math.abs((r._time ?? 0) - (r._lastShadowTime ?? -1e9)) > 1e-4;
   const windMoved = (hasWindCasters && (timeMoved || Math.abs(windSpd - (r._lastShadowWind ?? -1)) > 1e-4))
     || (hasDynVtxCasters && timeMoved);
+  const cachedRet = () => {
+    for (let k = 0; k < mats.length && k < lastMats.length; k++) mats[k].set(lastMats[k]);
+    return {
+      singleCascade: r._activeSunCascades === 1, activeCascades: r._activeSunCascades || 1,
+      sharpRadius: r._lastSharpR || 1, sharpAhead: r._lastSharpA || 1, wideRadius: r._lastWideR || 1,
+      splits: r._lastSunSplits ?? [1e9, 1e9, 1e9], fades: r._lastSunFades ?? [1, 1, 1],
+      biases: r._lastSunBiases ?? [r._lastSharpBias ?? DEFAULT_SUN_BIAS, r._lastWideBias ?? DEFAULT_SUN_BIAS_FAR],
+      sharpBias: r._lastSharpBias ?? DEFAULT_SUN_BIAS, wideBias: r._lastWideBias ?? DEFAULT_SUN_BIAS_FAR, sunDirty: false,
+    };
+  };
   // A fixed light-space projection can reuse its last depth map briefly
   // while casters move. New lighting, origin changes and manual invalidation
   // still take effect on the very next frame.
@@ -358,92 +370,98 @@ export function updateSunShadows(r, e, sun, eyeRel, targetRel, useRte, ox, oy, o
   if (reuseMs > 0 && e.shadowBounds && !cfgChanged && !sunMoved && !r._rteShifted &&
       !r._sunShadowInvalid && r._staticSunCount > 0 && r._lastShadowSize === r._shadowSize &&
       dt >= 0 && dt < reuseMs && !r._working('compute').some((c) => c.deformsShadowCasters)) {
-    sun0.set(r._lastSunMat0); sun1.set(r._lastSunMat1);
-    return {
-      singleCascade: r._activeSunCascades === 1, sharpRadius: r._lastSharpR || 1, sharpAhead: r._lastSharpA || 1, wideRadius: r._lastWideR || 1,
-      sharpBias: r._lastSharpBias ?? DEFAULT_SUN_BIAS, wideBias: r._lastWideBias ?? DEFAULT_SUN_BIAS_FAR, sunDirty: false,
-    };
+    return cachedRet();
   }
   if (r._aside && !cfgChanged && !r._rteShifted && r._staticSunCount > 0 && !r._sunShadowInvalid && !windMoved && r._lastShadowVer === r._world.shadowVersion && r._lastShadowSize === r._shadowSize && !sunMoved) {
-    sun0.set(r._lastSunMat0); sun1.set(r._lastSunMat1);
-    return {
-      singleCascade: r._activeSunCascades === 1, sharpRadius: r._lastSharpR || 1, sharpAhead: r._lastSharpA || 1, wideRadius: r._lastWideR || 1,
-      sharpBias: r._lastSharpBias ?? DEFAULT_SUN_BIAS, wideBias: r._lastWideBias ?? DEFAULT_SUN_BIAS_FAR, sunDirty: false,
-    };
+    return cachedRet();
   }
   const hasDeformer = r._working('compute').some((c) => c.deformsShadowCasters);
   if (e.shadowAutoUpdate === false && !e.shadowBounds && !cfgChanged && r._staticSunCount > 0 && !r._sunShadowInvalid && !hasDeformer
     && r._lastShadowVer === r._world.shadowVersion && r._lastShadowSize === r._shadowSize && !sunMoved) {
-    sun0.set(r._lastSunMat0); sun1.set(r._lastSunMat1);
-    return {
-      singleCascade: r._activeSunCascades === 1, sharpRadius: r._lastSharpR || 1, sharpAhead: r._lastSharpA || 1, wideRadius: r._lastWideR || 1,
-      sharpBias: r._lastSharpBias ?? DEFAULT_SUN_BIAS, wideBias: r._lastWideBias ?? DEFAULT_SUN_BIAS_FAR, sunDirty: false,
-    };
+    return cachedRet();
   }
-  r._lastShadowBounds = e.shadowBounds; r._lastShadowRange = e.shadowRange;
-  let sharp, wide;
+  r._lastShadowBounds = e.shadowBounds; r._lastShadowRange = e.shadowRange; r._lastSunCascades = sunCascades;
+  let areas;
   const fb = e.shadowBounds;
   if (fb) {
     const c = fb.center ? [fb.center[0] - ox, fb.center[1] - oy, fb.center[2] - oz] : [-ox, -oy, -oz];
     const hasBox = fb.left != null && fb.right != null && fb.bottom != null && fb.top != null;
     const rad = hasBox ? Math.max(Math.abs(fb.left), Math.abs(fb.right), Math.abs(fb.bottom), Math.abs(fb.top)) : Math.max(0.5, Number(fb.radius) || 40);
     const back = fb.back ?? fb.distance ?? Math.max(rad * 2.5, 128);
-    sharp = wide = {
+    const sharp = {
       center: c, radius: rad, ahead: rad, back, near: fb.near ?? Math.max(0.05, back * 0.02), far: fb.far ?? back * 2.5,
       ...(hasBox ? { left: fb.left, right: fb.right, bottom: fb.bottom, top: fb.top } : null),
       singleCascade: fb.singleCascade !== false,
     };
+    let wide = sharp;
     const land = fb.landscape;
     if (land?.radius > 0 && land.center && fb.focus?.[2] > 0) {
-      const radius = land.radius, back = land.back ?? radius * 1.2;
+      const radius = land.radius, landBack = land.back ?? radius * 1.2;
       sharp.singleCascade = false;
       wide = {
         center: [land.center[0] - ox, land.center[1] - oy, land.center[2] - oz],
-        radius, back, near: land.near ?? 0.5, far: land.far ?? 2 * back,
+        radius, back: landBack, near: land.near ?? 0.5, far: land.far ?? 2 * landBack,
       };
     }
+    areas = [sharp, wide];
   } else {
     const rawBox = r._world.shadowBox();
     const shiftedBox = useRte
       ? { lo: [rawBox.lo[0] - ox, rawBox.lo[1] - oy, rawBox.lo[2] - oz], hi: [rawBox.hi[0] - ox, rawBox.hi[1] - oy, rawBox.hi[2] - oz] }
       : rawBox;
-    [sharp, wide] = sunAreas(shadowSphere(shiftedBox, r._shadowBounds.values()), eyeRel, targetRel, e.shadowRange, { isTbdr: r._isTbdr });
+    areas = sunAreas(shadowSphere(shiftedBox, r._shadowBounds.values()), eyeRel, targetRel, e.shadowRange, { isTbdr: r._isTbdr, cascades: sunCascades });
   }
+  const sharp = areas[0], wide = areas[areas.length - 1];
   const singleCascade = Boolean(sharp.singleCascade);
-  r._activeSunCascades = singleCascade ? 1 : 2;
+  const activeCascades = singleCascade ? 1 : Math.min(areas.length, r._sunSlices?.length || sunCascades, mats.length);
+  r._activeSunCascades = activeCascades;
   const sharpRadius = (r._lastSharpR = sharp.radius), sharpAhead = (r._lastSharpA = sharp.ahead), wideRadius = (r._lastWideR = wide.radius);
-  const sharpBias = (r._lastSharpBias = sunShadowBias(sharp, r._shadowSize, false));
-  const wideBias = (r._lastWideBias = sunShadowBias(wide, r._shadowSize, true));
+  const biases = areas.map((a, k) => sunShadowBias(a, r._shadowSize, k > 0));
+  const sharpBias = (r._lastSharpBias = biases[0]);
+  const wideBias = (r._lastWideBias = biases[biases.length - 1]);
+  r._lastSunBiases = biases;
+  const splits = [
+    singleCascade ? 1e9 : (areas[0].split ?? (sharpAhead + sharpRadius * 0.85)),
+    activeCascades > 2 ? areas[1].split : 1e9,
+    activeCascades > 3 ? areas[2].split : 1e9,
+  ];
+  const fades = [
+    singleCascade ? 1.0 : (areas[0].fade ?? (sharpRadius * 0.3)),
+    activeCascades > 2 ? areas[1].fade : 1.0,
+    activeCascades > 3 ? areas[2].fade : 1.0,
+  ];
+  r._lastSunSplits = splits; r._lastSunFades = fades;
   r._shadowArea = { center: [wide.center[0] + ox, wide.center[1] + oy, wide.center[2] + oz], radius: wide.radius };
-  sunMatrix(sharp, sun, r._shadowSize, mat4.ortho01, sun0);
-  extractReversedZFrustumPlanes(sun0, r._sunPlanes[0]);
-  r._clipGrids?.[0]?.update(sharp, sun, r._shadowSize);
-  if (singleCascade) {
-    sun1.set(sun0);
-    r._sunPlanes[1].set(r._sunPlanes[0]);
-  } else {
-    sunMatrix(wide, sun, r._shadowSize, mat4.ortho01, sun1);
-    extractReversedZFrustumPlanes(sun1, r._sunPlanes[1]);
-    r._clipGrids?.[1]?.update(wide, sun, r._shadowSize);
+  for (let k = 0; k < activeCascades; k++) {
+    sunMatrix(areas[k], sun, r._shadowSize, mat4.ortho01, mats[k]);
+    extractReversedZFrustumPlanes(mats[k], r._sunPlanes[k]);
+    r._clipGrids?.[k]?.update(areas[k], sun, r._shadowSize);
+  }
+  for (let k = activeCascades; k < mats.length; k++) {
+    mats[k].set(mats[activeCascades - 1]);
+    r._sunPlanes[k].set(r._sunPlanes[activeCascades - 1]);
   }
   // The two maps use different caster lists. Only the local map tracks live
   // edits and wind. Never retain a partial bake from a cold pipeline or
   // another view (including a clipped reflection capture).
-  const landscape = !singleCascade && fb?.landscape;
+  const landscape = !singleCascade && activeCascades === 2 && fb?.landscape;
   r._reuseLandscape = !!(landscape && landscape === r._bakedLandscape &&
     !sunMoved && !r._sunShadowInvalid && !r._rteShifted && r._lastShadowSize === r._shadowSize &&
     (!r._aside || r._shareRttShadows) && r._bakedLandscapeView === r._sunSlices?.[1] &&
-    sun1.every((v, i) => v === r._lastSunMat1[i]));
+    mats[1].every((v, i) => v === lastMats[1][i]));
   let changed = r._sunShadowInvalid || r._lastShadowVer !== r._world.shadowVersion || r._lastShadowSize !== r._shadowSize || sunMoved || (landscape && !r._reuseLandscape);
   if (!changed) {
-    for (let i = 0; i < 16; i++) {
-      if (Math.abs(sun0[i] - r._lastSunMat0[i]) > 1e-6 || (!singleCascade && Math.abs(sun1[i] - r._lastSunMat1[i]) > 1e-6)) { changed = true; break; }
+    for (let k = 0; k < activeCascades && !changed; k++) {
+      const m = mats[k], lm = lastMats[k];
+      for (let i = 0; i < 16; i++) {
+        if (Math.abs(m[i] - lm[i]) > 1e-6) { changed = true; break; }
+      }
     }
   }
   const hasDynShadow = Boolean(hasDeformer || windMoved);
   const latch = (e.shadowAutoUpdate === false || Boolean(e.shadowBounds)) ? 1 : 8;
   const sunDirty = (changed || hasDynShadow) ? (r._staticSunCount = 0, true) : r._staticSunCount < latch;
-  return { singleCascade, sharpRadius, sharpAhead, wideRadius, sharpBias, wideBias, sunDirty };
+  return { singleCascade, activeCascades, sharpRadius, sharpAhead, wideRadius, splits, fades, biases, sharpBias, wideBias, sunDirty };
 }
 
 /** Tiny inline 1x1 black HDRI fallback so minimal 1-ball scenes never fetch hdri.mjs. */
@@ -917,7 +935,7 @@ export function runRtt(r, camera, time, opts = {}, homeOf) {
   const savedHasDepth = r._hasDepth, savedSunInvalid = r._sunShadowInvalid, savedLocalInvalid = r._localShadowInvalid, savedStaticSun = r._staticSunCount, savedSunDirty = r._sunShadowDirty;
   const savedBounds = r._lastShadowBounds, savedRange = r._lastShadowRange;
   const savedTaaReset = r._taaReset, savedTaaIndex = r._taaIndex;
-  const savedSun0 = r._sunMatrices[0].slice(), savedSun1 = r._sunMatrices[1].slice();
+  const savedSunMats = r._sunMatrices.map((m) => m.slice()), savedActiveSun = r._activeSunCascades;
   const steady = r._steadyViewProj.slice(), previous = r._prevViewProj?.slice() ?? null, prev64 = r._prevViewProj64?.slice() ?? null;
   const savedClips = Array.isArray(clipPlanes) && clipPlanes.length ? r._clipPlanes : undefined;
   const savedExclude = r._asideExclude;
@@ -976,7 +994,8 @@ export function runRtt(r, camera, time, opts = {}, homeOf) {
     if (!submitted || !r._shareRttShadows) {
       r._lastShadowBounds = savedBounds; r._lastShadowRange = savedRange;
       r._sunShadowInvalid = savedSunInvalid; r._localShadowInvalid = savedLocalInvalid; r._staticSunCount = savedStaticSun; r._sunShadowDirty = savedSunDirty;
-      r._sunMatrices[0].set(savedSun0); r._sunMatrices[1].set(savedSun1);
+      for (let k = 0; k < savedSunMats.length; k++) r._sunMatrices[k].set(savedSunMats[k]);
+      r._activeSunCascades = savedActiveSun;
       if (r._shareRttShadows || r._rteShifted) r.invalidateSunShadow();
     }
     r._shareRttShadows = false;
@@ -1826,7 +1845,7 @@ export function buildCapabilitiesOp(r, AOV_NAMES, MAX_CLUSTER_LIGHTS) {
   const taau = r._phase3?.state?.taau;
   const activeUpscaler = up?.active ?? (taau && !taau.disposed ? (taau.mode ?? 'taau') : null);
   return {
-    backend: 'webgpu', instancing: true, shadows: true, shadowCascades: 2, shadowSize: s.shadowSize,
+    backend: 'webgpu', instancing: true, shadows: true, shadowCascades: s.sunCascades, shadowSize: s.shadowSize,
     msaa: s.msaa, anisotropy: s.anisotropy, ssao: s.ssao, ssgi: s.ssgi, ssr: true, taa: true, hdri: true,
     computePasses: true, skinning: true, liveFieldMaterials: true, clusteredLighting: true,
     maxLights: MAX_CLUSTER_LIGHTS, externalTextures: true, autoInstancing: true, aovModes: AOV_NAMES,
@@ -2930,12 +2949,13 @@ export function bootResourcesOp(r, d, s) {
     ['_pickBuffer', 256, GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST, 'pick-readback'], ['_ddgiFallbackBuf', 144, UNIFORM, 'ddgi-fallback'],
   ]) r[k] = r._buffer(sz, u, null, lb);
   r._blurBuffer = r._bloomBuffer = null;
-  const cascades = new Uint32Array((2 + MAX_LOCAL_SHADOWS) * 64);
-  for (let k = 0; k < 2 + MAX_LOCAL_SHADOWS; k++) cascades[k * 64] = k;
+  const cascades = new Uint32Array((MAX_SUN_CASCADES + MAX_LOCAL_SHADOWS) * 64);
+  for (let k = 0; k < MAX_SUN_CASCADES + MAX_LOCAL_SHADOWS; k++) cascades[k * 64] = k;
   r._cascadeBuffer = r._buffer(cascades.byteLength, UNIFORM, cascades, 'shadow-cascades');
-  r._sunShadow = r._texture(s.shadows ? r._shadowSize : 1, s.shadows ? r._shadowSize : 1, 'depth16unorm', DEPTH, 1, 2, 'sun-shadow-map');
+  const sunLayers = s.sunCascades ?? 2;
+  r._sunShadow = r._texture(s.shadows ? r._shadowSize : 1, s.shadows ? r._shadowSize : 1, 'depth16unorm', DEPTH, 1, sunLayers, 'sun-shadow-map');
   r._localShadow = r._texture(1, 1, 'depth16unorm', DEPTH, 1, 1, 'local-shadow-map');
-  r._sunSlices = r._slices(r._sunShadow, 2); r._localShadowSlices = null;
+  r._sunSlices = r._slices(r._sunShadow, sunLayers); r._localShadowSlices = null;
   r._lightsDirty = true; r._localShadows = 0; r._prevViewProj = null;
 }
 
@@ -3012,26 +3032,27 @@ export function shadowDrawCount(s) {
 
 /** Cold `_drawShadow()` moved to lazy `renderer-ops.mjs` (runs synchronously via `opsMod`). */
 export function drawShadowOp(r, enc, slot, view, ctx, planes = null, prefiltered = null, layerMask = null) {
-  const shPlanes = planes ?? (slot < 2 ? r._sunPlanes[slot] : null);
+  const isSun = slot < MAX_SUN_CASCADES;
+  const shPlanes = planes ?? (isSun ? r._sunPlanes[slot] : null);
   const outerMask = slot === 1 ? r._settings.environment?.shadowBounds?.landscape?.layerMask : null;
-  const shMask = (layerMask ?? outerMask ?? (slot < 2 ? (r._settings.environment?.sunLayerMask ?? 1) : 1)) >>> 0;
+  const shMask = (layerMask ?? outerMask ?? (isSun ? (r._settings.environment?.sunLayerMask ?? 1) : 1)) >>> 0;
   let drawList = prefiltered, allVisible = false;
   if (!drawList) {
     if (shPlanes) {
       const res = filterShadowItemsOp(r, r._world.lists.shadow, shPlanes, r._shVisTmp, shMask);
       drawList = r._shVisTmp; allVisible = res.allVisible;
-      if (slot < 2) r._shadowStats.sunCulled += res.culled;
+      if (isSun) r._shadowStats.sunCulled += res.culled;
     } else {
       drawList = r._world.lists.shadow; allVisible = true;
     }
   }
   const p = enc.beginRenderPass({
-    label: slot < 2 ? `sun-shadow-c${slot}` : `local-shadow-${slot - 2}`,
+    label: isSun ? `sun-shadow-c${slot}` : `local-shadow-${slot - MAX_SUN_CASCADES}`,
     ...(r._tsWrites(slot === 0 ? 'shadow0' : slot === 1 ? 'shadow1' : null) ?? {}),
     colorAttachments: [], depthStencilAttachment: { view, depthClearValue: 1, depthLoadOp: 'clear', depthStoreOp: 'store' },
   });
   const bgSh = r._bg.shadow[slot];
-  let calls = slot < 2 && allVisible ? r._tryExecuteBundle(p, slot, r._world.lists.shadow, [], 1, bgSh, false, shMask) : -1;
+  let calls = isSun && allVisible ? r._tryExecuteBundle(p, slot, r._world.lists.shadow, [], 1, bgSh, false, shMask) : -1;
   if (calls < 0) {
     p.setBindGroup(0, bgSh);
     calls = r._draw(p, drawList, false, null, false, { isShadow: true, layerMask: shMask });
@@ -3039,9 +3060,10 @@ export function drawShadowOp(r, enc, slot, view, ctx, planes = null, prefiltered
   const ox = r._rteActive ? r._rteOrigin[0] : 0, oy = r._rteActive ? r._rteOrigin[1] : 0, oz = r._rteActive ? r._rteOrigin[2] : 0;
   const trim = slot === 0 && r._settings.environment?.shadowBounds?.landscape && !r._working('compute').length;
   const clipSh = r.hasClipPlanes;
+  const farSlot = isSun && r._activeSunCascades > 1 && slot === r._activeSunCascades - 1;
   calls += r._drawScatter(
     p,
-    (s) => ((((s.obj?.shadowLayerMask ?? s.layerMask ?? 1) & shMask) === 0) || (slot === 1 && s.mesh.bounds.radius < r._farTexel * 0.5) || (shPlanes && !scatterInFrustumOp(s, shPlanes, ox, oy, oz)) ? null : (clipSh ? clipShadowPipe(s.shadow) : s.shadow)),
+    (s) => ((((s.obj?.shadowLayerMask ?? s.layerMask ?? 1) & shMask) === 0) || (farSlot && s.mesh.bounds.radius < r._farTexel * 0.5) || (shPlanes && !scatterInFrustumOp(s, shPlanes, ox, oy, oz)) ? null : (clipSh ? clipShadowPipe(s.shadow) : s.shadow)),
     (s, pipe) => {
       const count = trim ? shadowDrawCount(s) : s.count;
       if (!count) return false;
@@ -3050,7 +3072,7 @@ export function drawShadowOp(r, enc, slot, view, ctx, planes = null, prefiltered
       p.drawIndexed(s.mesh.count, count, s.mesh.firstIndex, s.mesh.baseVertex, 0);
     },
   );
-  if (slot < 2) for (const c of r._working('shadow')) {
+  if (isSun) for (const c of r._working('shadow')) {
     p.setPipeline(c.pipeline);
     c.draw?.(p, { ...ctx, cascadeIndex: slot, shadowViewProj: r._sunMatrices[slot], shadowFrustumPlanes: r._sunPlanes[slot], pipeline: c.pipeline, resources: c.resources }); calls++;
   }
@@ -3332,7 +3354,7 @@ export function bindSceneOp(r, hdrFrameMod) {
   const bg = {
     frameOnly: g('frameOnly', frame),
     sky: g('sky', frame, envSrc.bgView ?? envSrc.envView, envSrc.sampler),
-    shadow: Array.from({ length: 2 + MAX_LOCAL_SHADOWS }, (_, k) => g('sh', frame, materials, main.albedoView, rep, part(r._cascadeBuffer, k, 16), matrices, xA, ext)),
+    shadow: Array.from({ length: MAX_SUN_CASCADES + MAX_LOCAL_SHADOWS }, (_, k) => g('sh', frame, materials, main.albedoView, rep, part(r._cascadeBuffer, k, 16), matrices, xA, ext)),
     mainScene: g('mainScene', frame, materials, main.albedoView, main.normalView, main.ormView, rep, sun, r._sCmp, ...lights, envSrc.envView, envSrc.irrView, envSrc.sampler, xA, xN, xO, ext, matrices, local, [23, dg?.irrView ?? plain.albedo.view], [24, dg?.distView ?? plain.albedo.view], [25, { buffer: dg?.uniformBuf ?? r._ddgiFallbackBuf }]),
     cl: g('cl', frame, ...lights),
     mi: g('mi', { buffer: w.instances.buffer }),
@@ -3793,7 +3815,7 @@ export async function runInitOp(r, canvas, opts) {
   r._loadHdri();
   return (r._info = {
     backend: 'webgpu', swapFormat: r.swapFormat, bakeTimeMs: r.pbrBaker.bakeTimeMs, materialLayers: r.pbrBaker.layerCount,
-    msaa: r._settings.msaa, ssao: r._settings.ssao, ssgi: r._settings.ssgi, shadowCascades: 2, adapterInfo: r.adapter.info ?? null,
+    msaa: r._settings.msaa, ssao: r._settings.ssao, ssgi: r._settings.ssgi, shadowCascades: r._settings.sunCascades, adapterInfo: r.adapter.info ?? null,
   });
 }
 
@@ -3960,10 +3982,10 @@ export function writeFrameOp(r, cam, time, viewport, rttTarget) {
     r._lastPose = { eye: [eye[0], eye[1], eye[2]], ahead };
   }
 
-  const [sun0, sun1] = r._sunMatrices;
-  let sharpRadius = 1, sharpAhead = 1, wideRadius = 1, sharpBias = DEFAULT_SUN_BIAS, wideBias = DEFAULT_SUN_BIAS_FAR, singleCascade = false, sunDirty = false;
+  const [sun0, sun1, sun2, sun3] = r._sunMatrices;
+  let sharpRadius = 1, sharpAhead = 1, wideRadius = 1, activeCascades = 1, splits = [1e9, 1e9, 1e9], fades = [1, 1, 1], biases = [DEFAULT_SUN_BIAS, DEFAULT_SUN_BIAS_FAR], sharpBias = DEFAULT_SUN_BIAS, wideBias = DEFAULT_SUN_BIAS_FAR, singleCascade = false, sunDirty = false;
   if (shadow > 0.001) {
-    ({ singleCascade, sharpRadius, sharpAhead, wideRadius, sharpBias, wideBias, sunDirty } = updateSunShadows(r, e, sun, eyeRel, targetRel, useRte, ox, oy, oz));
+    ({ singleCascade, activeCascades, sharpRadius, sharpAhead, wideRadius, splits, fades, biases, sharpBias, wideBias, sunDirty } = updateSunShadows(r, e, sun, eyeRel, targetRel, useRte, ox, oy, oz));
   } else {
     r._shadowArea = null;
     r._activeSunCascades = 0;
@@ -4007,8 +4029,9 @@ export function writeFrameOp(r, cam, time, viewport, rttTarget) {
   const xe = r._ext?.state?.xegtao, prevT = r._aside ? time : r._prevTime;
   // ssaoParams.x: 0 = off, 1 = AO in .r (r8unorm AO-only targets), 2 = AO in .a (rgba16float AO+GI targets) — independent of the GI add gain in .z.
   const aoOn = (s.ssao || s.ssgi || Boolean(xe)) && smooth, aoInA = xe ? !xe.aoOnly : (s.ssgi || r._rt.sA?.format !== 'r8unorm');
+  const b1 = biases[1] ?? wideBias;
   f.set([
-    singleCascade ? 1e9 : sharpAhead + sharpRadius * 0.85, e.shadowNormalBias ?? wideBias.normalBias, wideBias.depthBias, singleCascade ? 1.0 : sharpRadius * 0.3,
+    singleCascade ? 1e9 : splits[0], e.shadowNormalBias ?? b1.normalBias, b1.depthBias, singleCascade ? 1.0 : fades[0],
     aoOn ? (aoInA ? 2 : 1) : 0, xe ? (e.ssaoStrength || 1.0) : (s.ssao ? e.ssaoStrength : 0), xe ? (xe.aoOnly ? 0 : (xe.giGain ?? 1.0)) : (s.ssgi ? e.ssgiStrength : 0), e.ssaoRadius,
   ], 288);
   // A negative split encodes the landscape radius. The horizontal focus
@@ -4037,6 +4060,23 @@ export function writeFrameOp(r, cam, time, viewport, rttTarget) {
   ], 312);
   r._packClipPlanes(ox, oy, oz, useRte);
   f[352] = ox; f[353] = oy; f[354] = oz; f[355] = 0;
+  if (sun2) f.set(sun2, 356);
+  if (sun3) f.set(sun3, 372);
+  if (activeCascades > 2 && !e.shadowBounds) {
+    const b2 = biases[2] ?? wideBias, b3 = biases[3] ?? wideBias;
+    f.set([splits[1], fades[1], activeCascades > 3 ? splits[2] : 1e9, activeCascades > 3 ? fades[2] : 1.0], 388);
+    f.set([
+      e.shadowNormalBias ?? b2.normalBias, b2.depthBias,
+      activeCascades > 3 ? (e.shadowNormalBias ?? b3.normalBias) : 0, activeCascades > 3 ? b3.depthBias : 0,
+    ], 392);
+  } else if (s.sunCascades > 2 && !e.shadowBounds && shadow > 0.001) {
+    // Small-scene single-cascade shortcut with opt-in sunCascades > 2 still enables physical 0.533 deg solar softness (shadowExtra.x = 1e9 > 0).
+    f.set([1e9, 1.0, 1e9, 1.0], 388);
+    f.set([0, 0, 0, 0], 392);
+  } else {
+    f.set([0, 0, 0, 0], 388);
+    f.set([0, 0, 0, 0], 392);
+  }
   r.device.queue.writeBuffer(r._frameBuffer, 0, r._frameData);
   r._uploadBytesFrame += r._frameData.byteLength;
 

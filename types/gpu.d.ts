@@ -554,6 +554,8 @@ export interface WebGpuCinemaRendererOptions {
   prewarmPipelines?: readonly string[];
   gpu?: Promise<{ adapter: GPUAdapter; device: GPUDevice } | null> | { adapter: GPUAdapter; device: GPUDevice } | null;
   shadowSize?: number;
+  /** Number of automatic sun shadow cascades (`2 | 3 | 4`, default `2` in 1.x; automatic bounds only — explicit `shadowBounds` keeps its own maps and small scenes keep the single-map shortcut). Four 4096 maps at 16 bits use 128 MiB. When `> 2`, PCSS softness follows the sun's real angular size (`0.533` degrees wide, radius `0.2665` degrees). */
+  sunCascades?: 2 | 3 | 4;
   powerPreference?: 'high-performance' | 'low-power';
   alphaMode?: 'opaque' | 'premultiplied';
   toneMapping?: ToneMappingMode;
@@ -1496,6 +1498,10 @@ export declare class WebGpuCinemaRenderer {
   getAnisotropy(): 4 | 8 | 16;
   /** Switch runtime texture sampler anisotropy (`4 | 8 | 16`, default `4` in 1.x; recommended: `16` on desktop, `8` on medium, `4` on mobile). */
   setAnisotropy(level: 4 | 8 | 16): 4 | 8 | 16;
+  /** Current configured sun shadow cascade count (`2 | 3 | 4`, default `2`). */
+  getSunCascades(): 2 | 3 | 4;
+  /** Update the automatic sun shadow cascade count (`2 | 3 | 4`) at runtime, reallocating the 16-bit depth array texture. Four 4096 maps at 16 bits use 128 MiB. */
+  setSunCascades(count: 2 | 3 | 4): 2 | 3 | 4;
   /** Return the shared `queue.onSubmittedWorkDone()` promise for the most recently submitted frame. */
   getLastSubmissionPromise(): Promise<void>;
 

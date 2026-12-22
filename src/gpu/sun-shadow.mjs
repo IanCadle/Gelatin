@@ -1,7 +1,19 @@
 // The two cascades of sun shadows: where each sits and the matrix that draws into it.
 // Adaptive single-cascade fast path skips Cascade 1 when all shadow casters fit tightly inside one crisp frustum.
 // (Extended 8x8 ClipmapDirtyGrid & Dynamic 2D LocalShadowAtlas live in lazy shadow-light-grid.mjs to keep the boot bundle lean.)
-import { clamp, mat4 } from '../core/index.mjs';
+import { clamp, mat4, warnOnce } from '../core/index.mjs';
+
+export const MAX_SUN_CASCADES = 4;
+
+/** Validate and normalize `sunCascades` (`2 | 3 | 4`, default `2` in 1.x). */
+export function normalizeSunCascades(value) {
+  if (value === undefined || value === null) return 2;
+  const n = Number(value);
+  if (n === 2 || n === 3 || n === 4) return n;
+  const clamped = Number.isFinite(n) ? clamp(Math.round(n), 2, 4) : 2;
+  warnOnce(`sunCascades must be 2, 3, or 4 (got ${JSON.stringify(value)}); using ${clamped}.`);
+  return clamped;
+}
 
 /** The ball around what casts a shadow: `box` is `LiveScene.shadowBox()`, `more` are functions that return `{ center, radius }` or null. */
 export function shadowSphere(box, more = []) {
@@ -65,10 +77,43 @@ export function sunAreas({ center, radius }, eye, target, shadowRange = 0, opts 
     ];
   }
 
-  return [
-    { center: [eye[0] + ax * focus, eye[1] + ay * focus, eye[2] + az * focus], radius: sharp, ahead: focus, back: back0, near: Math.max(0.02, back0 * 0.04), far: back0 * 2.25, singleCascade: false },
-    wideArea,
-  ];
+  const count = opts?.cascades > 2 ? normalizeSunCascades(opts.cascades) : 2;
+  if (count === 2) {
+    return [
+      {
+        center: [eye[0] + ax * focus, eye[1] + ay * focus, eye[2] + az * focus],
+        radius: sharp, ahead: focus, back: back0, near: Math.max(0.02, back0 * 0.04), far: back0 * 2.25,
+        split: focus + sharp * 0.85, fade: sharp * 0.3, singleCascade: false,
+      },
+      wideArea,
+    ];
+  }
+
+  // Geometric progression across 3 or 4 automatic cascades with guaranteed overlap and non-overlapping smooth-join bands.
+  const r0 = Math.max(0.05, Math.min(sharp, wide / Math.pow(1.6, count - 1)));
+  const ahead0 = Math.min(distance, wide * 0.65, Math.max(r0 * 0.72, distance - r0 * 0.35));
+  const ratio = Math.pow(Math.max(wide / r0, 1.01), 1 / (count - 1));
+  const areas = [];
+  for (let k = 0; k < count - 1; k++) {
+    const rk = k === 0 ? r0 : r0 * Math.pow(ratio, k);
+    let aheadk = ahead0;
+    if (k > 0) {
+      const prev = areas[k - 1];
+      const prevStart = prev.split - prev.fade;
+      const maxAhead = wideFocus + (wide - rk) * 0.85;
+      aheadk = Math.max(prev.ahead, Math.min(maxAhead, prevStart + rk * 0.65));
+    }
+    const backk = Math.max(wide * 2.5, rk * 4.5);
+    const splitk = aheadk + rk * 0.85;
+    const fadek = k > 0 ? Math.min(rk * 0.3, Math.max(0.01, (splitk - areas[k - 1].split) * 0.85)) : rk * 0.3;
+    areas.push({
+      center: [eye[0] + ax * aheadk, eye[1] + ay * aheadk, eye[2] + az * aheadk],
+      radius: rk, ahead: aheadk, back: backk, near: Math.max(0.02, backk * 0.04), far: backk * 2.25,
+      split: splitk, fade: fadek, singleCascade: false,
+    });
+  }
+  areas.push(wideArea);
+  return areas;
 }
 
 const VIEW = /* @__PURE__ */ new Float32Array(16), PROJECTION = /* @__PURE__ */ new Float32Array(16);

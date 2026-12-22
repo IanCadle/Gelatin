@@ -5,7 +5,7 @@ let glPrimMod = null, glIoMod = null;
 const loadGlPrims = () => glPrimMod ? Promise.resolve(glPrimMod) : import('../gpu/point-cloud.mjs').then((m) => (glPrimMod = m));
 const loadGlIo = () => glIoMod ? Promise.resolve(glIoMod) : import('./viewer-io.mjs').then((m) => (glIoMod = m));
 import { extractFieldUniforms, packUniforms } from '../gpu/field-uniforms.mjs';
-import { shadowSphere, sunAreas, sunMatrix } from '../gpu/sun-shadow.mjs';
+import { normalizeSunCascades, shadowSphere, sunAreas, sunMatrix } from '../gpu/sun-shadow.mjs';
 import { describe, FallbackRenderer, indicesOf, isMirrored, isSolid, isTwoSided, normalMatrix, openTexture, readScatter } from './fallback.mjs';
 
 const MAX_LT = 64, RTE_D = 256;
@@ -545,6 +545,12 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
   _free(owner) { if (this._live) for (const [k, o] of owner) this.gl[`delete${k}`]?.(o); owner.length = 0; }
 
   getAnisotropy() { return this._anisotropy; }
+  getSunCascades() { return 1; }
+  setSunCascades(count) {
+    const req = normalizeSunCascades(count);
+    if (req > 2) this._warnOptions({ sunCascades: req });
+    return 1;
+  }
 
   setAnisotropy(level) {
     const next = normalizeAnisotropy(level);

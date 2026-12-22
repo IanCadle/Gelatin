@@ -271,7 +271,7 @@ const QPULL_IDX = `${QPULL_LANE}let gv=gs[up.g.y+m.vo+extractBits(gs[up.g.z+m.to
 const QPULL_POS = `${QPULL_IDX}let qp=qPullPos(up.g.x,gv,ais[n.w.w].qb);`;
 const QPULL_VERT = `${QPULL_IDX}let qv=qPV(up.g.x,gv,ais[n.w.w].qb);`;
 
-export const MESHLET_SHADOW_WGSL = `${SKY_STRUCTS}${SHARED_WGSL}${QPULL_TYPES}${QPULL_PRE}${QPULL_POS_FN}@group(0)@binding(4)var<uniform>u_cascade:vec4u;@vertex fn vs_meshlet_shadow(@builtin(vertex_index)vi:u32,@builtin(instance_index)ii:u32)->@builtin(position)vec4f{${QPULL_STEP} vec4f(0.0,0.0,2.0,1.0);}${QPULL_POS}let wp=xP(n,qp);var s=u_frame.shadowViewProj0;if(u_cascade.x!=0u){s=u_frame.shadowViewProj1;}return s*vec4f(wp,1.0);}`;
+export const MESHLET_SHADOW_WGSL = `${SKY_STRUCTS}${SHARED_WGSL}${QPULL_TYPES}${QPULL_PRE}${QPULL_POS_FN}@group(0)@binding(4)var<uniform>u_cascade:vec4u;@vertex fn vs_meshlet_shadow(@builtin(vertex_index)vi:u32,@builtin(instance_index)ii:u32)->@builtin(position)vec4f{${QPULL_STEP} vec4f(0.0,0.0,2.0,1.0);}${QPULL_POS}let wp=xP(n,qp);var s=u_frame.shadowViewProj0;if(u_cascade.x==1u){s=u_frame.shadowViewProj1;}else if(u_cascade.x==2u){s=u_frame.shadowViewProj2;}else if(u_cascade.x>=3u){s=u_frame.shadowViewProj3;}return s*vec4f(wp,1.0);}`;
 
 export const MESHLET_PICK_WGSL = `${SKY_STRUCTS}${SHARED_WGSL}${QPULL_TYPES}${QPULL_PRE}${QPULL_POS_FN}struct MPO{@builtin(position)clip:vec4f,@location(0)@interpolate(flat)pid:u32};@vertex fn vs_meshlet_pick(@builtin(vertex_index)vi:u32,@builtin(instance_index)ii:u32)->MPO{var o:MPO;${QPULL_STEP} MPO(vec4f(0.0,0.0,2.0,1.0),0u);}${QPULL_POS}o.clip=u_frame.viewProj*vec4f(xP(n,qp),1.0);o.pid=n.d.w;return o;}@fragment fn fs_meshlet_pick(i:MPO)->@location(0)vec4u{return vec4u(i.pid,0u,0u,1u);}`;
 
@@ -486,7 +486,8 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
       queue.writeBuffer(g.dynSlab, infoOff, multiSlab.assetInfo);
       if (ownMatData) queue.writeBuffer(g.dynSlab, matOff, ownMatData);
     }
-    if (state.castShadow) for (const k of [0, 1]) { fit(`sv${k}`, visible, S); fit(`sd${k}`, 96, S | BU.INDIRECT | CD); }
+    const shCap = Math.max(2, Math.min(4, host?.getSunCascades?.() ?? 2));
+    if (state.castShadow) for (let k = 0; k < shCap; k++) { fit(`sv${k}`, visible, S); fit(`sd${k}`, 96, S | BU.INDIRECT | CD); }
     uploadInstances();
   };
 
@@ -501,7 +502,7 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
       bvh: mkBvhBg({ buffer: g.cull, offset: 0, size: 240 }, g.visible, g.draw, hiZ),
       bvhPass2: mkBvhBg({ buffer: g.cull, offset: 256, size: 240 }, g.visible, g.draw, hiZ),
       draw: mkDraw(0), drawPass2: mkDraw(256), pick: mkPull(g.pL, g.visible, cutBg),
-      shadows: g.sv0 ? [0, 1].map((k) => {
+      shadows: g.sv0 ? [0, 1, 2, 3].filter((k) => g[`sv${k}`]).map((k) => {
         const visible = g[`sv${k}`], indirect = g[`sd${k}`];
         return { indirect, bvh: mkBvhBg({ buffer: g.sc, offset: k * 256, size: 240 }, visible, indirect, [g.noHiZ]), draw: mkPull(g.sL, visible, cutBg) };
       }) : [],
@@ -594,7 +595,7 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
       g.draw = makeBuffer(96, BU.INDIRECT | S | CS);
       g.pass2Ind = makeBuffer(16, BU.INDIRECT | CD);
       g.readback = makeBuffer(96, BU.MAP_READ | CD);
-      g.cull = makeBuffer(512, U); g.sc = makeBuffer(512, U); g.pullCfg = makeBuffer(512, U);
+      g.cull = makeBuffer(512, U); g.sc = makeBuffer(1024, U); g.pullCfg = makeBuffer(512, U);
     }
     g.nhT = device.createTexture({ size: [1, 1, 1], dimension: '2d', format: 'r32float', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
     queue.writeTexture({ texture: g.nhT }, new Float32Array([0]), { bytesPerRow: 4 }, [1, 1, 1]);
@@ -707,8 +708,10 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
     }
 
     if (runShadowCull) {
+      const shCap = Math.max(2, Math.min(4, host?.getSunCascades?.() ?? 2));
+      if (!g[`sv${shCap - 1}`]) fitBuffers();
       const sh = (ctx.shadowSize ?? renderer.capabilities?.().shadowSize ?? 1536) * 0.5;
-      for (let k = 0; k < 2; k++) {
+      for (let k = 0; k < shCap; k++) {
         const pl = ctx[`shadowFrustumPlanes${k}`], m = ctx[`shadowViewProj${k}`];
         let se = eye, sc = projScale, fl = (cullFlags(isOrtho, state.forcedLod, 512) & ~3) | (pl ? 1 : 0);
         if (m) {
