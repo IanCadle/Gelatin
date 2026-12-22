@@ -653,7 +653,7 @@ export class Pipelines {
   /** Synchronous 1x pipeline for offscreen renderToTexture targets (linear HDR for `rgba16float`, tone-mapped SDR otherwise). */
   rtt(name, format = 'rgba8unorm') {
     const hdr = format === 'rgba16float';
-    const dk = name === 'sky' ? (hdr ? 'sky' : 'skyDirect') : (/^(p(O|C|D)(CW)?|pLine|pLineStrip|pPoint)$/.test(name) ? (hdr ? name : `${name}Direct`) : null);
+    const dk = name === 'sky' ? (hdr ? 'sky' : 'skyDirect') : (/^(p(O|C|D)(CW)?|pSc[OCD]|pLine|pLineStrip|pPoint)$/.test(name) ? (hdr ? name : `${name}Direct`) : null);
     if (!dk || !this.described[dk]) return null;
     const key = `${dk}:${format}:${this.traits}:${+this._sunVisActive}`;
     let p = this.rtts.get(key);

@@ -172,7 +172,12 @@ function fullscreenPass(r, enc, view, pipe, group, loadOp = 'clear', viewport = 
     const sw = Math.min(tw - sx, Math.max(1, Math.floor(viewport[2])));
     const sh = Math.min(th - sy, Math.max(1, Math.floor(viewport[3])));
     p.setViewport(sx, sy, sw, sh, 0, 1);
-    p.setScissorRect(sx, sy, sw, sh);
+    const part = r._part;
+    if (part?.out && label === 'post-composite') p.setScissorRect(...part.out);
+    else if (part && (part.sw < part.w || part.sh < part.h)) {
+      const kx = sw / part.w, ky = sh / part.h, x = Math.floor(part.x * kx), y = Math.floor(part.y * ky);
+      p.setScissorRect(x, y, Math.min(sw, Math.ceil((part.x + part.sw) * kx)) - x, Math.min(sh, Math.ceil((part.y + part.sh) * ky)) - y);
+    } else p.setScissorRect(sx, sy, sw, sh);
   }
   p.setPipeline(made); p.setBindGroup(0, group); p.draw(3); p.end();
   return 1;
@@ -347,20 +352,25 @@ export function renderHdrPath(r, c) {
   const ssssOn = Boolean(!r._aside && smooth && r._ssss && r._worldHasSsss?.() && rt.ssssDiffv && rt.ssssTmpv && r._stencilActive);
   const needsDepth = seeThrough || ao || ssr || taa || s.contactShadows || ssssOn || r._depthRequests > 0 || r._motionRequests > 0 || r._visProviders.size > 0 || Boolean(r._preLightingHook) || Boolean(r._oceanIfft) || worldDepth || customNeedsDepth || Boolean(ext?.needsDepth);
   const needTrBg = lists.water.length > 0 || lists.glass.length > 0;
+  const part = r._part;
   // AO and its bilateral blur run before blend/WBOIT. Sample the stored opaque
   // attachments directly only when no intervening pass needs the snapshots.
   const directAo = ao && r.opts.gpuCull === 'bounds' && !msaa && !r._stencilActive && !needTrBg
     && !hasCustom && !computes.length && !ext && !r._preLightingHook && !r._visProviders.size
     && !r._oceanIfft && !worldDepth && !vsmOn && !rvtOn && !s.contactShadows && !r._strands?.hasActive
-    && !r._depthRequests && !r._motionRequests && !(r._motionPass && rt.mvv) && !r._aside && !viewport
+    && !r._depthRequests && !r._motionRequests && !(r._motionPass && rt.mvv) && !r._aside && !viewport && !part
     && bg.directAo && bg.directAo.depth === (rt.dDepthV ?? rt.dv) && bg.directAo.color === rt.hv;
+  // Split `needOcCopy` from `needOdCopy`: SSAO-only (`ssgi: false`) with wboit/blend skips `rgba16float` `h -> oc` copy completely (`P0-5`)!
   const captureOpq = Boolean(rt.oc && (needTrBg || (s.ssgi && seeThrough && !directAo) || customNeedsOpq || Boolean(r._preLightingHook) || Boolean(ext?.needsOpaqueColor)));
-  const drsActive = !viewport && !r._aside && (r._drsScale ?? 1) < 0.999;
-  const drsW = drsActive ? (width >= 2 ? Math.max(2, Math.round(width * r._drsScale) & ~1) : 1) : width;
-  const drsH = drsActive ? (height >= 2 ? Math.max(2, Math.round(height * r._drsScale) & ~1) : 1) : height;
+  const drsActive = Boolean(part) || (!viewport && !r._aside && (r._drsScale ?? 1) < 0.999);
+  const drsW = part ? part.w : drsActive ? (width >= 2 ? Math.max(2, Math.round(width * r._drsScale) & ~1) : 1) : width;
+  const drsH = part ? part.h : drsActive ? (height >= 2 ? Math.max(2, Math.round(height * r._drsScale) & ~1) : 1) : height;
   const drsVp = drsActive ? [0, 0, drsW, drsH] : null;
-  const drsHalfVp = drsActive ? [0, 0, Math.max(1, Math.min(r._halves[0][0], drsW >> 1)), Math.max(1, Math.min(r._halves[0][1], drsH >> 1))] : null;
-  const applyDrsVp = (pass) => { if (drsActive) { pass.setViewport?.(0, 0, drsW, drsH, 0, 1); pass.setScissorRect?.(0, 0, drsW, drsH); } };
+  const drsHalfVp = drsActive
+    ? [0, 0, Math.max(1, Math.min(r._halves[0][0], Math.round((r._halves[0][0] * drsW) / Math.max(1, width)))),
+      Math.max(1, Math.min(r._halves[0][1], Math.round((r._halves[0][1] * drsH) / Math.max(1, height))))]
+    : null;
+  const applyDrsVp = (pass) => { if (drsActive) { pass.setViewport?.(0, 0, drsW, drsH, 0, 1); pass.setScissorRect?.(part?.x ?? 0, part?.y ?? 0, part?.sw ?? drsW, part?.sh ?? drsH); } };
   const ts = (name) => r._tsWrites?.(name);
   const oceanWl = r._oceanIfft ? (r._oceanIfft.waterLevelOverride != null ? r._oceanIfft.waterLevelOverride - r._rteOrigin[1] : e.waterLevel - r._rteOrigin[1]) : 0;
   const oceanUnderwater = Boolean(r._oceanIfft && eye[1] < oceanWl + 0.15);
@@ -437,13 +447,13 @@ export function renderHdrPath(r, c) {
           }
           zCalls = cached.calls;
           if (zCalls > 0) {
-            const zp = enc.beginRenderPass({ colorAttachments: [], depthStencilAttachment: { view: rt.dv, depthClearValue: 0, depthLoadOp: 'clear', depthStoreOp: 'store' } });
+            const zp = enc.beginRenderPass({ label: 'hdr-z-prepass', colorAttachments: [], depthStencilAttachment: { view: rt.dv, depthClearValue: 0, depthLoadOp: 'clear', depthStoreOp: 'store' } });
             applyDrsVp(zp);
             zp.executeBundles([cached.bundle]);
             zp.end();
           }
         } else {
-          const zp = enc.beginRenderPass({ colorAttachments: [], depthStencilAttachment: { view: rt.dv, depthClearValue: 0, depthLoadOp: 'clear', depthStoreOp: 'store' } });
+          const zp = enc.beginRenderPass({ label: 'hdr-z-prepass', colorAttachments: [], depthStencilAttachment: { view: rt.dv, depthClearValue: 0, depthLoadOp: 'clear', depthStoreOp: 'store' } });
           applyDrsVp(zp);
           zCalls = emitZ(zp, false);
           zp.end();
@@ -767,7 +777,7 @@ export function renderHdrPath(r, c) {
   }
   // G3 postProcess compute & render passes (after transparents/SSR, before TAA/bloom/AgX composite).
   calls += runStageComputes(r, enc, 'postProcess', c.ctx);
-  calls += runPostRenderPasses(r, enc, c.ctx);
+  calls += runPostRenderPasses(r, enc, c.ctx, applyDrsVp);
 
   const runBloom = (srcIdx) => {
     const pDn = pipes.use('bCsDn') ?? pipes.get('bCsDn');
@@ -816,7 +826,7 @@ export function renderHdrPath(r, c) {
     const format = opts.targetTexture ? (isTexture ? target.format : opts.targetFormat) : undefined;
     const tw = isTexture && target.width > 0 ? target.width : width, th = isTexture && target.height > 0 ? target.height : height;
     const targetView = isTexture ? target.createView((target.mipLevelCount ?? target._mipLevelCount ?? 1) > 1 ? { baseMipLevel: 0, mipLevelCount: 1 } : undefined) : target;
-    calls += fullscreenPass(r, enc, targetView, compositePipe(pipes, format), bg.comp[from], opts.clear === false ? 'load' : 'clear', viewport, tw, th, 'post-composite', ts('composite'));
+    calls += fullscreenPass(r, enc, targetView, compositePipe(pipes, format), bg.comp[from], opts.clear === false || part?.out ? 'load' : 'clear', viewport, tw, th, 'post-composite', ts('composite'));
   }
   if (r._motionPass && !r._aside && !r._preSkinActive) snapshotMotionInstancesOp(r, enc, r._world);
   if (!r._fullWarmed && !r._aside && r._frame >= 1 && lists.main.some((it) => it.pipe === 'pO') && !pipes.ready.has('pO') && !pipes.building.has('pO')) {

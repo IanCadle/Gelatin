@@ -355,6 +355,7 @@ function saveAsideState(r, excludeIds) {
 
 function restoreAsideState(r, snap) {
   r._aside = false;
+  r._part = null;
   if (snap.excludedRecs.length && snap.w) {
     for (const rec of snap.excludedRecs) snap.w.visibilityChanged(rec, true);
     snap.w.instances.flush();

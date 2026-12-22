@@ -151,7 +151,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     this._sunMatrices = [new Float32Array(16), new Float32Array(16)]; this._sunPlanes = [new Float32Array(24), new Float32Array(24)];
     this._activeSunCascades = 2;
     this._frustum = new Float32Array(24);
-    this._times = new FrameTimes(); this._readingBack = this._aside = this._shareRttShadows = false; this._asideExclude = null;
+    this._times = new FrameTimes(); this._readingBack = this._aside = this._shareRttShadows = false; this._asideExclude = this._part = null;
     this._vramLedger = null;
     this._counts = { cpuSubmitMs: 0, drawCalls: 0, triangles: 0, culledInstances: 0 };
     this._cacheRegistry = new Set();
@@ -693,7 +693,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
 
   // --- a frame ---
 
-  _writeFrame(cam, time, viewport) { return opsMod.writeFrameOp(this, cam, time, viewport); }
+  _writeFrame(cam, time, viewport, rttTarget) { return opsMod.writeFrameOp(this, cam, time, viewport, rttTarget); }
 
   _packClipPlanes(ox, oy, oz, useRte) { opsMod?.packClipPlanesOp(this, ox, oy, oz, useRte); }
   _writeLights() { opsMod?.writeLightsOp(this, LOCAL_SHADOW_SIZE); }
@@ -830,7 +830,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     const rttTex = opts.targetTexture && typeof opts.targetTexture.createView === 'function' ? opts.targetTexture : null;
     const opaqueHdr = this._aside && opts.opaqueOnly === true && rttTex?.format === 'rgba16float' && !msaa && !this._stencilActive;
     const useDirectRtt = Boolean(rttTex && (
-      opaqueHdr || (!seeThrough && !custom.length && !w.scatter.length && !s.ssao && !s.ssgi && !s.ssr && !s.taa && !s.contactShadows && !this.opts?.edgeSmoothing && e.bloomStrength <= 0.001 && s.aov === 0
+      opaqueHdr || (!seeThrough && !custom.length && w.scatter.every((sc) => !sc.uniformGroup && DIRECT_SCATTER_RE.test(sc.pipe)) && !s.ssao && !s.ssgi && !s.ssr && !s.taa && !s.contactShadows && !this.opts?.edgeSmoothing && e.bloomStrength <= 0.001 && s.aov === 0
         && lists.main.every((it) => !it.sk && !it.uniforms && !it.back && DIRECT_PIPE_RE.test(it.pipe)))
       || !hdrFrameMod || !this._rt.h || !lists.main.every((it) => !PBR_BASE_RE.test(it.pipe) || this._pipes.use(it.pipe))
     ));
@@ -863,7 +863,8 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     const wantGpuCull = this.opts.gpuCull === true || (!batchCull && this.opts.gpuCull !== false && allowAutoCull && ((totalInstances >= AUTO_GPU_CULL_INSTANCES && multiBatch) || w.triangles >= AUTO_GPU_CULL_TRIS));
     if (wantGpuCull) this._ensureCuller();
 
-    const eye = this._writeFrame(camera, time, viewport);
+    const prevPart = this._part;
+    const eye = this._writeFrame(camera, time, viewport, useDirectRtt ? null : (rttTex ?? viewport));
     if (this._hasLightExt && this._lightCookies) {
       const prevLx = this._bg.lightExt;
       this._bg.lightExt = this._lightCookies.sync(s.lights, e, this._rteActive ? this._rteOrigin : null, w);
@@ -918,7 +919,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
       if (this._culler.batches.length > 0 && this._culler.warmAndReady(direct, cConsts, pipes.traits, !wantZPrepass, pipes)) {
         // Pass-1 Hi-Z requires Pass-2 rescue (!msaa + 1x depth); otherwise run frustum-only so revealed instances are never stranded.
         const canPass2 = !msaa && !useDirectRtt && Boolean(rt.dDepthV ?? rt.dv);
-        const prevDepthView = canPass2 && this._hasDepth ? this.getResolvedDepthView() : null;
+        const prevDepthView = !this._aside && canPass2 && this._hasDepth ? this.getResolvedDepthView() : null;
         const prevW = this._lastDepthW > 0 ? Math.min(this._lastDepthW, this.width) : this.width;
         const prevH = this._lastDepthH > 0 ? Math.min(this._lastDepthH, this.height) : this.height;
         this._culler.dispatch(enc, this._frustum, this._prevViewProj ?? this._steadyViewProj, prevDepthView, Boolean(prevDepthView), prevW, prevH, this._fF[63], this._fF[55], this._tsWrites('cull'), activeMask);
@@ -1054,6 +1055,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
       });
       calls += hdrRes.calls; triangles += hdrRes.triangles;
     }
+    this._part = prevPart;
     this._activeLayerMask = prevMask;
 
     if (this._preSkinActive && this._preSkin && w.skinned?.length > 0 && !this._aside) {

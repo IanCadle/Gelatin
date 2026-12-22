@@ -448,6 +448,7 @@ export class InstanceCuller {
     this.fallbackHiZView = this.fallbackHiZ.createView();
     this._hiZPipes = null;
     this._hiZ = null;
+    this._retiredHiZ = [];
     this.hasPass2Pending = false;
     this._lastFrustum = new Float32Array(24);
 
@@ -755,7 +756,13 @@ export class InstanceCuller {
       };
     }
     if (!this._hiZ || this._hiZ.w !== w || this._hiZ.h !== h || this._hiZ.srcW !== srcW || this._hiZ.srcH !== srcH) {
-      this._hiZ?.destroy();
+      const oldHiZ = this._hiZ;
+      if (oldHiZ) {
+        if (typeof d.queue?.onSubmittedWorkDone === 'function') {
+          this._retiredHiZ.push(oldHiZ);
+          d.queue.onSubmittedWorkDone().then(() => { const idx = this._retiredHiZ.indexOf(oldHiZ); if (idx >= 0) this._retiredHiZ.splice(idx, 1); oldHiZ.destroy(); }, () => oldHiZ.destroy());
+        } else oldHiZ.destroy();
+      }
       const texture = d.createTexture({
         size: [w, h, 1], mipLevelCount: mips, dimension: '2d', format: 'r32float',
         usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING,
@@ -1020,6 +1027,7 @@ export class InstanceCuller {
     this.disposed = true;
     this._hiZ?.destroy();
     this._hiZ = null;
+    for (const h of this._retiredHiZ.splice(0)) h.destroy();
     for (const r of [this.uniformBuf, this.uniformBufPass2, this.occlMetaBuf, this.occlResetBuf, this.pass2IndBuf, this.boundsBuf, this.visibleBuf, this.occlSlotsBuf, this.indirectArgsBuf, this.indirectResetBuf, this.batchOffsetBuf, this.fallbackHiZ]) {
       try { r?.destroy(); } catch { /* went with the device */ }
     }
