@@ -606,7 +606,17 @@ export async function loadSceneSnapshot(arrayBufferOrUint8, opts = {}) {
       throw new RangeError(`g4pack: scatterLayers[${i}].meshIndex ${mi} out of bounds.`);
     }
     const { material, materialIndex: matIdx } = hydrateMaterialRef(sl, scene.materials, `scatterLayers[${i}]`);
-    const records = readSlabBytesView(scatterSlab, sl.records, `scatterLayers[${i}].records`);
+    let records = readSlabBytesView(scatterSlab, sl.records, `scatterLayers[${i}].records`);
+    if (sl.recordLayout !== 'tint-bend-seed' && records.byteLength >= 32) {
+      let out = null, dv = new DataView(records.buffer, records.byteOffset, records.byteLength);
+      for (let at = 28; at + 4 <= records.byteLength; at += 32) {
+        const w = dv.getUint32(at, true);
+        if ((w & 0x80000000) === 0 || (w & 0xff00) === 0) continue;
+        if (!out) { out = records.slice(); dv = new DataView(out.buffer); }
+        dv.setUint32(at, ((w & 0xffff0000) | Math.round(((w & 0xffff) * 255) / 65535)) >>> 0, true);
+      }
+      if (out) records = out;
+    }
     const entry = {
       id: sl.id,
       name: sl.name ?? sl.id,

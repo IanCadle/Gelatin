@@ -53,9 +53,16 @@ export const COMPACT_SCATTER_BYTES = 32; // pos.xyz + scale (16 B) + quat_snorm1
 const SCATTER_SNORM16 = 32767;
 const SCATTER_BEND_MAX = 32767;
 
-const q5 = (v) => (v <= 0 ? 0 : v >= 1 ? 31 : Math.round(v * 31));
-const packRgb555 = (r, g, b) => ((0x8000 | (q5(r) << 10) | (q5(g) << 5) | q5(b)) << 16) >>> 0;
-const packBendHi = (b) => ((b <= 0 ? 0 : b >= 1 ? SCATTER_BEND_MAX : Math.round(b * SCATTER_BEND_MAX)) << 16) >>> 0;
+const qN = (v, m) => (v <= 0 || !Number.isFinite(v) ? 0 : v >= 1 ? m : Math.round(v * m));
+const packRgb555 = (r, g, b) => ((0x8000 | (qN(r, 31) << 10) | (qN(g, 31) << 5) | qN(b, 31)) << 16) >>> 0;
+const packBendHi = (b) => (qN(b, SCATTER_BEND_MAX) << 16) >>> 0;
+const packBend8 = (b) => qN(b, 255);
+const packSeed = (seed, fallback, maxSeed, intSeeds) => {
+  if (seed === undefined || seed === null) return (fallback | 0) & maxSeed;
+  if (!Number.isFinite(seed) || seed <= 0) return 0;
+  if (seed < 1 || (!intSeeds && seed === 1)) return Math.round(seed * maxSeed);
+  return (Math.round(seed) | 0) & maxSeed;
+};
 function packTint555(t) {
   if (typeof t === 'number' || typeof t === 'string') {
     const n = typeof t === 'number' ? t : parseInt((t.startsWith('#') ? t.slice(1) : t).replace(/^(.)(.)(.)$/, '$1$1$2$2$3$3'), 16) || 0;
@@ -91,6 +98,8 @@ export function packCompactScatter(records) {
   const sqrt = Math.sqrt;
 
   let warnedMatWrap = false;
+  let intSeeds = false;
+  for (let i = 0; i < count; i++) { if (records[i]?.seed > 1) { intSeeds = true; break; } }
   let fOff = 0;
   let sOff = 8;
   for (let i = 0; i < count; i++) {
@@ -166,9 +175,14 @@ export function packCompactScatter(records) {
     }
     u32[fOff + 6] = (((matId !== undefined ? matId : 0) & 0xffff) << 16) | ((archId !== undefined ? archId : 0) & 0xffff);
     const bend = r.bend;
-    const hiShift = r.tint != null ? packTint555(r.tint) : (bend === undefined ? (16384 << 16) : packBendHi(bend));
     const seed = r.seed;
-    u32[fOff + 7] = (hiShift | ((seed !== undefined ? seed : i) & 0xffff)) >>> 0;
+    if (r.tint != null) {
+      const b8 = bend === undefined || bend === null ? 0 : packBend8(bend);
+      u32[fOff + 7] = (packTint555(r.tint) | (b8 << 8) | packSeed(seed, i, 255, intSeeds)) >>> 0;
+    } else {
+      const hiShift = bend === undefined || bend === null ? (16384 << 16) : packBendHi(bend);
+      u32[fOff + 7] = (hiShift | packSeed(seed, i, 65535, intSeeds)) >>> 0;
+    }
 
     fOff += 8;
     sOff += 16;
@@ -184,11 +198,13 @@ export function unpackCompactScatter(records) {
   return Array.from({ length: Math.floor(records.byteLength / COMPACT_SCATTER_BYTES) }, (_, i) => {
     const at = i * COMPACT_SCATTER_BYTES, f32 = (n) => view.getFloat32(at + n * 4, true), u16 = (n) => view.getUint16(at + n * 2, true);
     const q = [8, 9, 10, 11].map((n) => view.getInt16(at + n * 2, true)), length = Math.hypot(...q) || 1;
-    const hi = u16(15), hasTint = (hi & 0x8000) !== 0;
+    const w7 = view.getUint32(at + 28, true), hasTint = (w7 & 0x80000000) !== 0;
     return {
       pos: [f32(0), f32(1), f32(2)], scale: f32(3), quat: q.map((v) => v / length),
-      archetypeId: u16(12), materialId: u16(13), seed: u16(14), bend: hasTint ? 0 : hi / SCATTER_BEND_MAX,
-      ...(hasTint ? { tint: [((hi >> 10) & 31) / 31, ((hi >> 5) & 31) / 31, (hi & 31) / 31] } : null),
+      archetypeId: u16(12), materialId: u16(13),
+      seed: hasTint ? (w7 & 255) : (w7 & 65535),
+      bend: hasTint ? (((w7 >>> 8) & 255) / 255) : (((w7 >>> 16) & 32767) / SCATTER_BEND_MAX),
+      ...(hasTint ? { tint: [((w7 >>> 26) & 31) / 31, ((w7 >>> 21) & 31) / 31, ((w7 >>> 16) & 31) / 31] } : null),
     };
   });
 }
@@ -218,13 +234,22 @@ export function packCompactScatterFlat(settings = {}) {
     ? ((((materialId || 0) & 0xffff) << 16) | ((archetypeId || 0) & 0xffff))
     : 0;
   const hasBendsArr = bends !== null && bends !== undefined && typeof bends !== 'number';
-  const constBendShift = typeof bends === 'number' ? packBendHi(bends) : (16384 << 16);
+  const hasConstBend = typeof bends === 'number';
+  const constBendShift = hasConstBend ? packBendHi(bends) : (16384 << 16);
+  const constBend8 = hasConstBend ? packBend8(bends) : 0;
   const hasTintsArr = tints != null;
   const tintInv = (tints instanceof Uint8Array || tints instanceof Uint8ClampedArray) ? (1 / 255) : 1;
-  const packFlatHi = (i) => hasTintsArr
-    ? packRgb555((tints[i * 3] ?? 0) * tintInv, (tints[i * 3 + 1] ?? 0) * tintInv, (tints[i * 3 + 2] ?? 0) * tintInv)
-    : (hasBendsArr ? packBendHi(bends[i]) : constBendShift);
   const hasSeedsArr = seeds !== null && seeds !== undefined;
+  let intSeeds = false;
+  if (hasSeedsArr) for (let i = 0; i < n; i++) { if (seeds[i] > 1) { intSeeds = true; break; } }
+  const packFlatW7 = (i) => {
+    const s = hasSeedsArr ? seeds[i] : undefined;
+    if (hasTintsArr) {
+      const b8 = hasBendsArr ? packBend8(bends[i]) : constBend8;
+      return (packRgb555((tints[i * 3] ?? 0) * tintInv, (tints[i * 3 + 1] ?? 0) * tintInv, (tints[i * 3 + 2] ?? 0) * tintInv) | (b8 << 8) | packSeed(s, i, 255, intSeeds)) >>> 0;
+    }
+    return ((hasBendsArr ? packBendHi(bends[i]) : constBendShift) | packSeed(s, i, 65535, intSeeds)) >>> 0;
+  };
 
   let pOff = 0;
   let fOff = 0;
@@ -254,7 +279,7 @@ export function packCompactScatterFlat(settings = {}) {
       u32[fOff + 6] = (!hasMatArr && !hasArchArr)
         ? constArchMat
         : ((((hasMatArr ? materialId[i] : (materialId || 0)) & 0xffff) << 16) | ((hasArchArr ? archetypeId[i] : (archetypeId || 0)) & 0xffff));
-      u32[fOff + 7] = (packFlatHi(i) | ((hasSeedsArr ? seeds[i] : i) & 0xffff)) >>> 0;
+      u32[fOff + 7] = packFlatW7(i);
 
       pOff += 3;
       qOff += 4;
@@ -277,7 +302,7 @@ export function packCompactScatterFlat(settings = {}) {
       u32[fOff + 6] = (!hasMatArr && !hasArchArr)
         ? constArchMat
         : ((((hasMatArr ? materialId[i] : (materialId || 0)) & 0xffff) << 16) | ((hasArchArr ? archetypeId[i] : (archetypeId || 0)) & 0xffff));
-      u32[fOff + 7] = (packFlatHi(i) | ((hasSeedsArr ? seeds[i] : i) & 0xffff)) >>> 0;
+      u32[fOff + 7] = packFlatW7(i);
 
       pOff += 3;
       fOff += 8;
@@ -298,7 +323,7 @@ export function packCompactScatterFlat(settings = {}) {
       u32[fOff + 6] = (!hasMatArr && !hasArchArr)
         ? constArchMat
         : ((((hasMatArr ? materialId[i] : (materialId || 0)) & 0xffff) << 16) | ((hasArchArr ? archetypeId[i] : (archetypeId || 0)) & 0xffff));
-      u32[fOff + 7] = (packFlatHi(i) | ((hasSeedsArr ? seeds[i] : i) & 0xffff)) >>> 0;
+      u32[fOff + 7] = packFlatW7(i);
 
       pOff += 3;
       fOff += 8;
