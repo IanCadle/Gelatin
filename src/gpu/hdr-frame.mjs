@@ -456,7 +456,8 @@ export function renderHdrPath(r, c) {
   const wantCullPass2 = Boolean(useGpuCull && !msaa && r._culler?.hasPass2Pending);
   if (r._aside) r._rttClobberedDepth = true;
   const stOn = Boolean(r._stencilActive);
-  const keepStencil = stOn && (msaa || seeThrough || hasCustom || ssssOn);
+  const keepStencilAfterP2 = stOn && (msaa || seeThrough || hasCustom || ssssOn);
+  const keepStencil = keepStencilAfterP2 || (stOn && wantCullPass2);
   // Full HDR cinema path — ALWAYS enforces TBDR storeOp: 'discard' on transient 4x MSAA color!
   const solid = enc.beginRenderPass({
     label: 'hdr-opaque',
@@ -499,7 +500,10 @@ export function renderHdrPath(r, c) {
     const p2 = enc.beginRenderPass({
       label: 'hdr-opaque-pass2',
       colorAttachments: [{ view: rt.hv, loadOp: 'load', storeOp: 'store' }],
-      depthStencilAttachment: { view: rt.dv, depthLoadOp: 'load', depthStoreOp: needsDepth || activeVis.length ? 'store' : 'discard' },
+      depthStencilAttachment: {
+        view: rt.dv, depthLoadOp: 'load', depthStoreOp: needsDepth || activeVis.length ? 'store' : 'discard',
+        ...(stOn ? { stencilLoadOp: 'load', stencilStoreOp: keepStencilAfterP2 ? 'store' : 'discard' } : null),
+      },
     });
     applyDrsVp(p2);
     p2.setBindGroup(0, bg.mainScene);

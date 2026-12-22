@@ -913,7 +913,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     if (!opaqueHdr && wantGpuCull && this._culler && lists.main.length > 0) {
       if (w.cullDirty) { this._culler.syncBatches(lists.main, w.instances.buffer); w.cullDirty = false; }
       const cConsts = pipes.traits >= 0 ? traitConstants(pipes.traits) : null;
-      if (this._culler.batches.length > 0 && this._culler.warmAndReady(direct, cConsts, pipes.traits, !wantZPrepass)) {
+      if (this._culler.batches.length > 0 && this._culler.warmAndReady(direct, cConsts, pipes.traits, !wantZPrepass, pipes)) {
         // Pass-1 Hi-Z requires Pass-2 rescue (!msaa + 1x depth); otherwise run frustum-only so revealed instances are never stranded.
         const canPass2 = !msaa && !useDirectRtt && Boolean(rt.dDepthV ?? rt.dv);
         const prevDepthView = canPass2 && this._hasDepth ? this.getResolvedDepthView() : null;
@@ -977,7 +977,8 @@ export class WebGpuCinemaRenderer extends SceneEdits {
       world: w, mainList: lists.main, pipes, isDirect, depthWrite, onlyCulled, useF2B: s.lights.length > MAX_UNIFORM_LIGHTS,
       eye, rteOrigin: this._rteOrigin, order: this._batchOrder, dists: this._batchDists,
       consts: pipes.traits >= 0 ? traitConstants(pipes.traits) : null,
-      drawFallback: (p, items, dr) => this._draw(p, items, dr),
+      getGroup3ForLayout: (l) => this._getGroup3ForLayout(l), emptyBg: bg.empty,
+      drawFallback: (p, items, dr) => this._draw(p, items, dr, null, false, { layerMask: activeMask }),
     });
 
     const clearValue = { r: 0, g: 0, b: 0, a: 0 };
@@ -1005,7 +1006,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
               colorAttachments: [msaa && rt.smv ? { view: rt.smv, resolveTarget: swapView, clearValue, loadOp: 'clear', storeOp: 'discard' } : { view: swapView, clearValue, loadOp: 'clear', storeOp: 'store' }],
               depthStencilAttachment: {
                 view: rt.dv, depthClearValue: 0, depthLoadOp: 'clear', depthStoreOp: keepDepth ? 'store' : 'discard',
-                ...(this._stencilActive ? { stencilClearValue: 0, stencilLoadOp: 'clear', stencilStoreOp: 'discard' } : null),
+                ...(this._stencilActive ? { stencilClearValue: 0, stencilLoadOp: 'clear', stencilStoreOp: wantCullPass2 ? 'store' : 'discard' } : null),
               },
             });
             solid.setBindGroup(0, bg.mainScene);

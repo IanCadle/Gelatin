@@ -1,4 +1,3 @@
 {
- "18": "Item 1.7 (F9): half-size planar mirror draws at canvas size while shaders read half-size viewport",
- "20": "Item 1.4 (F3/F6/F49): auto GPU culling hardcodes depth32float (breaks stencil/skin) and drops clip planes"
+ "18": "Item 1.7 (F9): half-size planar mirror draws at canvas size while shaders read half-size viewport"
 }
