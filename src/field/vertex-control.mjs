@@ -838,18 +838,18 @@ function ivJoin(a, b) {
   return a.map((ia, i) => [Math.min(ia[0], b[i][0]), Math.max(ia[1], b[i][1])]);
 }
 
-function evalExprInterval(expr, varIntervals, loopIntervals, memo = new Map()) {
+function evalExprInterval(expr, varIntervals, loopIntervals, memo = new Map(), useUniformDefaults = false) {
   const key = expr.key;
   const hit = memo.get(key);
   if (hit) return hit;
-  const res = evalExprIntervalUncached(expr, varIntervals, loopIntervals, memo);
+  const res = evalExprIntervalUncached(expr, varIntervals, loopIntervals, memo, useUniformDefaults);
   memo.set(key, res);
   return res;
 }
 
-function evalExprIntervalUncached(expr, varIntervals, loopIntervals, memo) {
+function evalExprIntervalUncached(expr, varIntervals, loopIntervals, memo, useUniformDefaults = false) {
   const w = TYPE_WIDTH[expr.type] ?? 1;
-  const ev = (x) => evalExprInterval(x, varIntervals, loopIntervals, memo);
+  const ev = (x) => evalExprInterval(x, varIntervals, loopIntervals, memo, useUniformDefaults);
   const fill = (lo, hi, n = w) => Array.from({ length: n }, () => [lo, hi]);
   switch (expr.op) {
     case 'const': return expr.type === 'bool' ? [[0, 1]] : ivConst(expr.value, w);
@@ -875,7 +875,7 @@ function evalExprIntervalUncached(expr, varIntervals, loopIntervals, memo) {
           return Array.from({ length: w }, (_, k) => [Math.min(mins[k], maxs[k]), Math.max(mins[k], maxs[k])]);
         }
       }
-      if (u && u.isDynamic === false) return ivConst(u.defaultValue, w);
+      if (u && (u.isDynamic === false || useUniformDefaults)) return ivConst(u.defaultValue, w);
       return ivUnbounded(w);
     }
     case 'splat': { const s = ev(expr.args[0])[0]; return fill(s[0], s[1]); }
@@ -890,7 +890,8 @@ function evalExprIntervalUncached(expr, varIntervals, loopIntervals, memo) {
     case 'sin': case 'cos': case 'sign': case 'normalize': return fill(-1, 1);
     case 'fract': case 'saturate': case 'smoothstep': case 'step':
     case 'noise2D': case 'noise3D': case 'fbm': case 'fbm2D': case 'ridged': case 'ridged2D':
-    case 'voronoi': case 'voronoi2D': case 'checker': return fill(0, 1);
+    case 'voronoi': case 'voronoi2D': case 'voronoi2Ext': case 'voronoi3Ext': case 'checker':
+    case 'texSample': case 'texLoad': return fill(0, 1);
     case 'clamp': {
       const ix = ev(expr.args[0]), ilo = ev(expr.args[1]), ihi = ev(expr.args[2]);
       return ix.map((x, i) => [Math.max(x[0], ilo[Math.min(i, ilo.length - 1)][0]), Math.min(x[1], ihi[Math.min(i, ihi.length - 1)][1])]);
@@ -910,13 +911,13 @@ function evalExprIntervalUncached(expr, varIntervals, loopIntervals, memo) {
   }
 }
 
-function evalBlockIntervals(block, varIntervals, loopIntervals) {
+function evalBlockIntervals(block, varIntervals, loopIntervals, useUniformDefaults = false) {
   for (const st of block.statements) {
     if (st.kind === 'varDecl') {
-      varIntervals.set(st.varId, evalExprInterval(st.init, varIntervals, loopIntervals));
+      varIntervals.set(st.varId, evalExprInterval(st.init, varIntervals, loopIntervals, new Map(), useUniformDefaults));
     } else if (st.kind === 'varAssign') {
       const prev = varIntervals.get(st.varId) ?? ivUnbounded(TYPE_WIDTH[st.type] ?? 1);
-      const rhs = evalExprInterval(st.expr, varIntervals, loopIntervals);
+      const rhs = evalExprInterval(st.expr, varIntervals, loopIntervals, new Map(), useUniformDefaults);
       let next;
       if (st.op === '=') next = rhs;
       else next = ivBin(prev, rhs, st.op === '+=' ? ivAddPair : st.op === '-=' ? ivSubPair : st.op === '*=' ? ivMulPair : ivDivPair);
@@ -924,8 +925,8 @@ function evalBlockIntervals(block, varIntervals, loopIntervals) {
     } else if (st.kind === 'if') {
       const cloneM = (m) => new Map(Array.from(m.entries(), ([k, v]) => [k, v.map((r) => [...r])]));
       const before = cloneM(varIntervals), branchMaps = [];
-      for (const br of st.branches) { const bm = cloneM(before); evalBlockIntervals(br.body, bm, loopIntervals); branchMaps.push(bm); }
-      if (st.elseBody) { const em = cloneM(before); evalBlockIntervals(st.elseBody, em, loopIntervals); branchMaps.push(em); }
+      for (const br of st.branches) { const bm = cloneM(before); evalBlockIntervals(br.body, bm, loopIntervals, useUniformDefaults); branchMaps.push(bm); }
+      if (st.elseBody) { const em = cloneM(before); evalBlockIntervals(st.elseBody, em, loopIntervals, useUniformDefaults); branchMaps.push(em); }
       else branchMaps.push(before);
       for (const k of varIntervals.keys()) {
         let acc = branchMaps[0].get(k);
@@ -938,10 +939,10 @@ function evalBlockIntervals(block, varIntervals, loopIntervals) {
     } else if (st.kind === 'loop') {
       const count = st.isConstCount ? st.constCount : st.maxIterations;
       if (st.isConstCount && count <= 32) {
-        for (let iter = 0; iter < count; iter++) { loopIntervals.set(st.indexName, [[iter, iter]]); evalBlockIntervals(st.body, varIntervals, loopIntervals); }
+        for (let iter = 0; iter < count; iter++) { loopIntervals.set(st.indexName, [[iter, iter]]); evalBlockIntervals(st.body, varIntervals, loopIntervals, useUniformDefaults); }
       } else {
         loopIntervals.set(st.indexName, [[0, Math.max(0, count - 1)]]);
-        for (let pass = 0; pass < Math.min(count, 8); pass++) evalBlockIntervals(st.body, varIntervals, loopIntervals);
+        for (let pass = 0; pass < Math.min(count, 8); pass++) evalBlockIntervals(st.body, varIntervals, loopIntervals, useUniformDefaults);
       }
       loopIntervals.delete(st.indexName);
     }
@@ -1002,6 +1003,53 @@ function zeroLiteralFor(type, isWgsl) {
   return isWgsl ? fmtWgslLiteral(type, val) : fmtGlslLiteral(type, val);
 }
 
+function emitPreShiftDerivExpr(expr, axis, target, ref, ctx) {
+  const isWgsl = target === 'wgsl';
+  const z = () => zeroLiteralFor(expr.type, isWgsl);
+  const suf = axis === 'x' ? 'Dx' : 'Dy';
+  switch (expr.op) {
+    case 'input':
+    case 'vinput':
+      if ((expr.value === 'uv' || expr.value === 'uv1') && ctx.extraInputs?.has(`duv${suf}`)) return `_ex_duv${suf}`;
+      if (expr.value === 'pos' && ctx.extraInputs?.has(`dpos${suf}`)) return `_ex_dpos${suf}`;
+      if (expr.value === 'localPos' && ctx.extraInputs?.has(`dlocal${suf}`)) return `_ex_dlocal${suf}`;
+      return z();
+    case 'const':
+    case 'uniform':
+    case 'loopIndex':
+      return z();
+    case 'add': return `(${emitPreShiftDerivExpr(expr.args[0], axis, target, ref, ctx)} + ${emitPreShiftDerivExpr(expr.args[1], axis, target, ref, ctx)})`;
+    case 'sub': return `(${emitPreShiftDerivExpr(expr.args[0], axis, target, ref, ctx)} - ${emitPreShiftDerivExpr(expr.args[1], axis, target, ref, ctx)})`;
+    case 'neg': return `(-(${emitPreShiftDerivExpr(expr.args[0], axis, target, ref, ctx)}))`;
+    case 'mul': {
+      const d0 = emitPreShiftDerivExpr(expr.args[0], axis, target, ref, ctx);
+      const d1 = emitPreShiftDerivExpr(expr.args[1], axis, target, ref, ctx);
+      const r0 = ref(expr.args[0]), r1 = ref(expr.args[1]);
+      if (r0 && r1) return `(${d0} * ${r1} + ${r0} * ${d1})`;
+      return z();
+    }
+    case 'div': {
+      const d0 = emitPreShiftDerivExpr(expr.args[0], axis, target, ref, ctx);
+      const r1 = ref(expr.args[1]);
+      return r1 ? `(${d0} / ${r1})` : z();
+    }
+    case 'fract':
+    case 'mod':
+    case 'repeat':
+      return emitPreShiftDerivExpr(expr.args[0], axis, target, ref, ctx);
+    case 'swizzle': return `(${emitPreShiftDerivExpr(expr.args[0], axis, target, ref, ctx)}).${expr.value}`;
+    case 'splat': {
+      const t = isWgsl ? WGSL_TYPE[expr.type] : GLSL_TYPE[expr.type];
+      return `${t}(${emitPreShiftDerivExpr(expr.args[0], axis, target, ref, ctx)})`;
+    }
+    case 'construct': {
+      const t = isWgsl ? WGSL_TYPE[expr.type] : GLSL_TYPE[expr.type];
+      return `${t}(${expr.args.map((c) => emitPreShiftDerivExpr(c, axis, target, ref, ctx)).join(', ')})`;
+    }
+    default: return z();
+  }
+}
+
 function emitExprSingleTarget(node, ref, target, ctx) {
   const isWgsl = target === 'wgsl';
   switch (node.op) {
@@ -1036,7 +1084,18 @@ function emitExprSingleTarget(node, ref, target, ctx) {
     case 'fwidth':
     case 'dpdx':
     case 'dpdy': {
-      if (ctx.stage === 'vertex' || (ctx.nonUniformDepth ?? 0) > 0) {
+      if (ctx.stage === 'vertex') {
+        return zeroLiteralFor(node.type, isWgsl);
+      }
+      if (ctx.pomMode) {
+        if (exprDependsOnLocalState(node.args[0])) return zeroLiteralFor(node.type, isWgsl);
+        if (node.op === 'dpdx') return emitPreShiftDerivExpr(node.args[0], 'x', target, ref, ctx);
+        if (node.op === 'dpdy') return emitPreShiftDerivExpr(node.args[0], 'y', target, ref, ctx);
+        const dx = emitPreShiftDerivExpr(node.args[0], 'x', target, ref, ctx);
+        const dy = emitPreShiftDerivExpr(node.args[0], 'y', target, ref, ctx);
+        return `(abs(${dx}) + abs(${dy}))`;
+      }
+      if ((ctx.nonUniformDepth ?? 0) > 0) {
         return zeroLiteralFor(node.type, isWgsl);
       }
       const a0 = ref(node.args[0]);
@@ -1067,6 +1126,18 @@ function emitExprSingleTarget(node, ref, target, ctx) {
         return isWgsl
           ? `textureSampleLevel(${texture}, ${sampler}, ${a0}${wgslLyr}, 0.0)`
           : `textureLod(${texture}, ${glslUv}, 0.0)`;
+      }
+      if (ctx.pomMode) {
+        const is3 = node.value.coordType === 'vec3';
+        const ddx = !exprDependsOnLocalState(node.args[0])
+          ? emitPreShiftDerivExpr(node.args[0], 'x', target, ref, ctx)
+          : (is3 ? (ctx.extraInputs?.has('dposDx') ? '_ex_dposDx' : zeroLiteralFor('vec3', isWgsl)) : (ctx.extraInputs?.has('duvDx') ? '_ex_duvDx' : zeroLiteralFor('vec2', isWgsl)));
+        const ddy = !exprDependsOnLocalState(node.args[0])
+          ? emitPreShiftDerivExpr(node.args[0], 'y', target, ref, ctx)
+          : (is3 ? (ctx.extraInputs?.has('dposDy') ? '_ex_dposDy' : zeroLiteralFor('vec3', isWgsl)) : (ctx.extraInputs?.has('duvDy') ? '_ex_duvDy' : zeroLiteralFor('vec2', isWgsl)));
+        return isWgsl
+          ? `textureSampleGrad(${texture}, ${sampler}, ${a0}${wgslLyr}, ${ddx}, ${ddy})`
+          : `textureGrad(${texture}, ${glslUv}, ${ddx}, ${ddy})`;
       }
       if (needsHoist || (ctx.nonUniformDepth ?? 0) > 0) {
         const hoist = ctx.hoistedGrads.get(sampleId);
@@ -1992,7 +2063,8 @@ export function compileVertexField(builderFn, opts = {}) {
   const vertexNormalExpr = hasExplicitNormal ? coerceToType(rawOut.vertexNormal, 'vec3') : null;
 
   const normalSpace = (opts?.normalSpace ?? rawOut.normalSpace) === 'world' ? 'world' : 'tangent';
-  const bandLimit = Boolean(opts?.bandLimit ?? rawOut.bandLimit ?? false);
+  const relief = (opts?.relief ?? rawOut.relief) === 'pom' ? 'pom' : 'none';
+  const bandLimit = Boolean(opts?.bandLimit ?? rawOut.bandLimit ?? (relief === 'pom'));
   const bumpScale = opts?.bumpScale !== undefined ? Math.max(0, Number(opts.bumpScale) || 0) : 0.35;
   const surfaceChannelNames = [
     'color', 'roughness', 'metallic', 'emissive', 'ao', 'opacity', 'height', 'clearcoat',
@@ -2151,6 +2223,30 @@ export function compileVertexField(builderFn, opts = {}) {
     maxDisplacementSource = 'zero';
   }
 
+  // Derive height interval when opt-in `relief: 'pom'` is enabled on a surface with non-constant `height`
+  let hasPom = false;
+  let heightRange = null;
+  if (relief === 'pom' && surfaceChannels.height && surfaceChannels.height.op !== 'const') {
+    const hVarIv = new Map();
+    const hLoopIv = new Map();
+    evalBlockIntervals(scope.rootBlock, hVarIv, hLoopIv, true);
+    const [hLo, hHi] = evalExprInterval(surfaceChannels.height, hVarIv, hLoopIv, new Map(), true)[0] ?? [0, 1];
+    const [rMin, rMax] = Number.isFinite(hLo) && Number.isFinite(hHi) ? [hLo, hHi] : [0, 1];
+    if (rMax > rMin + 1e-6) {
+      hasPom = true;
+      heightRange = [rMin, rMax];
+    }
+  }
+  const hasImplicitSurfTex = hasPom && allTexSamples.some((n) => n.op === 'texSample' && surfTexKeys.has(n.key) && n.value.levelIdx < 0 && n.value.gradIdx < 0);
+  const hasSurfDerivOp = hasPom && (hoistableDerivNodes.size > 0 || zeroedDerivKeys.size > 0 || (() => {
+    let found = false;
+    const scanD = (n) => { if (n.op === 'fwidth' || n.op === 'dpdx' || n.op === 'dpdy') found = true; };
+    walkBlockExprs(scope.rootBlock, null, scanD);
+    for (const ex of Object.values(surfaceChannels)) walkExpr(ex, scanD);
+    return found;
+  })());
+  const needPomGrads = hasImplicitSurfTex || hasSurfDerivOp;
+
   const uniformList = Array.from(usedUniforms.values());
   const hasUniforms = uniformList.length > 0;
   const autoDerivedNormal = hasPositionOffset && !hasExplicitNormal;
@@ -2238,13 +2334,20 @@ export function compileVertexField(builderFn, opts = {}) {
     sections.push(`${isWgsl ? 'fn ' : 'G4FieldVertexOut '}g4_eval_vertex(${pMain})${isWgsl ? ' -> G4FieldVertexOut' : ''} {\n  ${sDecl}currS = g4_eval_vertex_at(${cCurr});\n${prevLine}\n  return G4FieldVertexOut(currS.offset, currS.normal, prevOff, ${fmtFloat(shaderMaxDisp)});\n}`);
 
     // Optional surface function with automatic non-uniform textureSample -> hoisted dpdx/dpdy + textureSampleGrad!
-    const SURF_EXTRA_TYPES = { uv1: 'vec2', localPos: 'vec3', vertexScalar: 'f32', curvature: 'f32', cavity: 'f32', thickness: 'f32', viewDir: 'vec3', cameraPos: 'vec3', dpPos: 'vec3', dpUv: 'vec2', dpLocalPos: 'vec3' };
+    const SURF_EXTRA_TYPES = {
+      uv1: 'vec2', localPos: 'vec3', vertexScalar: 'f32', curvature: 'f32', cavity: 'f32', thickness: 'f32', viewDir: 'vec3', cameraPos: 'vec3',
+      dpPos: 'vec3', dpUv: 'vec2', dpLocalPos: 'vec3',
+      duvDx: 'vec2', duvDy: 'vec2', dposDx: 'vec3', dposDy: 'vec3', dlocalDx: 'vec3', dlocalDy: 'vec3',
+    };
     const useSurfBl = Boolean(bandLimit && surfHasBl);
     const trackLostVar = Boolean(useSurfBl && surfaceChannels.height && bumpScale > 0);
     const surfExtraInputs = Object.keys(SURF_EXTRA_TYPES).filter((k) => {
       if (k === 'dpPos') return useSurfBl && (usedInputs.has('pos') || trackLostVar);
       if (k === 'dpUv') return useSurfBl && usedInputs.has('uv');
       if (k === 'dpLocalPos') return useSurfBl && usedInputs.has('localPos');
+      if (k === 'duvDx' || k === 'duvDy') return needPomGrads && (usedInputs.has('uv') || usedInputs.has('uv1') || allTexSamples.some((n) => n.op === 'texSample' && n.value.coordType === 'vec2'));
+      if (k === 'dposDx' || k === 'dposDy') return needPomGrads && (usedInputs.has('pos') || allTexSamples.some((n) => n.op === 'texSample' && n.value.coordType === 'vec3'));
+      if (k === 'dlocalDx' || k === 'dlocalDy') return needPomGrads && usedInputs.has('localPos');
       return usedInputs.has(k);
     });
     const hoistedTexIds = [];
@@ -2259,6 +2362,7 @@ export function compileVertexField(builderFn, opts = {}) {
         extraInputs: new Set(surfExtraInputs),
         bandLimit: useSurfBl,
         trackLostVar,
+        pomMode: hasPom,
         hoistedGrads,
         preBound,
         nonUniformDepth: 0,
@@ -2286,8 +2390,8 @@ export function compileVertexField(builderFn, opts = {}) {
         sLines.push(declS('_bl_dpRef', refExpr));
       }
 
-      // Hoist uniform-control-flow partial derivatives BEFORE any If/Loop!
-      if (nonUniformTexSamples.length > 0) {
+      // Hoist uniform-control-flow partial derivatives BEFORE any If/Loop (skipped when POM supplies pre-shift derivatives externally)!
+      if (!hasPom && nonUniformTexSamples.length > 0) {
         const ddxFn = isWgsl ? 'dpdx' : 'dFdx', ddyFn = isWgsl ? 'dpdy' : 'dFdy';
         const v2T = isWgsl ? 'vec2<f32>' : 'vec2', v3T = isWgsl ? 'vec3<f32>' : 'vec3';
         const emitDeriv = (nm, t, rhs) => sLines.push(isWgsl ? `  let ${nm} : ${t} = ${rhs};` : `  ${t} ${nm} = ${rhs};`);
@@ -2306,8 +2410,8 @@ export function compileVertexField(builderFn, opts = {}) {
         if (needFb3) { emitDeriv('_g4_base_ddx3', v3T, `${ddxFn}(inp.pos)`); emitDeriv('_g4_base_ddy3', v3T, `${ddyFn}(inp.pos)`); }
       }
 
-      // Hoist uniform-invariant fwidth/dpdx/dpdy used inside If/Loop to top-level uniform control flow (GE-138)
-      if (hoistableDerivNodes.size > 0) {
+      // Hoist uniform-invariant fwidth/dpdx/dpdy used inside If/Loop to top-level uniform control flow (GE-138; skipped when POM supplies pre-shift derivatives externally)
+      if (!hasPom && hoistableDerivNodes.size > 0) {
         for (const dn of hoistableDerivNodes.values()) {
           if (preBound.has(dn.key)) continue;
           const argRef = emitExprWithAd(dn.args[0], target, '  ', sLines, sCtx, false, preBound).valRef;
@@ -2485,6 +2589,8 @@ export function compileVertexField(builderFn, opts = {}) {
     hasVertexStage: hasPositionOffset || hasExplicitNormal,
     hasSurfaceStage: hasSurfaceChannels,
     hasControlFlow,
+    hasPom,
+    heightRange,
     displacementSpace,
     maxDisplacement,
     maxDisplacementSource,

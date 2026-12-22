@@ -8,7 +8,7 @@ Recipes marked **WebGPU only** do nothing useful elsewhere. `viewer.backend` say
 
 The function is given inputs (`pos` in world metres, `normal`, `uv`, `time`, `curvature`, `cavity`, `thickness`, `viewDir`) and maths (`fbm`, `ridged`, `noise3D`, `voronoi`, `mix`, `smoothstep`, `color`, and more; see `types/field.d.ts`).
 It returns `color`, `roughness`, `metallic`, and if you like `height` (bumps), `emissive`, `clearcoat`. The graph decides these six for good, so `updateMaterial` cannot change them: give it a `uniform()` and call `viewer.setUniform`. Other material settings go in the last argument, next to `id`.
-All four noises give 0 to 1. `curvature` is high on edges. `cavity` is 1 in the open and lower in corners. Pass `bandLimit: true` in the options object to anti-alias fine `noise`, `fbm`, `ridged`, `voronoi`, and `checker` patterns at a distance (and fold lost `height` bump detail into `roughness`) without changing close-up looks.
+All four noises give 0 to 1. `curvature` is high on edges. `cavity` is 1 in the open and lower in corners. Pass `bandLimit: true` in the options object to anti-alias fine `noise`, `fbm`, `ridged`, `voronoi`, and `checker` patterns at a distance (and fold lost `height` bump detail into `roughness`) without changing close-up looks. Pass `relief: 'pom'` to ray-march into `height` for close-up parallax occlusion relief with sun self-shadowing (auto-enables `bandLimit` and keeps depth prepass off for that material).
 
 ### 1. Weathered granite
 ```js
@@ -21,7 +21,7 @@ const granite = defineMaterial(({ pos, curvature, cavity, fbm, ridged, mix, smoo
     roughness: m.mul(0.18).add(0.70).sub(curvature.mul(0.14)).clamp(0.45, 0.96),
     metallic: 0.0, height: c.mul(0.55).add(m.mul(0.3)).add(g.mul(0.15)),
   };
-}, { id: 'weathered_granite' });
+}, { id: 'weathered_granite', relief: 'pom' });
 ```
 
 ### 2. Tree bark

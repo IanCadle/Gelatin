@@ -4,7 +4,7 @@
 import { analyzeFieldGraph, fmtFloat, tagComment } from './ast.mjs';
 import {
   BL_OPS, BL_HELPER_ORDER, planBandLimit, addBandLimitHelpers, emitBandLimitCall,
-  emitFwExpr, emitScalarFw, emitLostVarExpr, buildBandLimitHelper,
+  emitFwExpr, emitScalarFw, emitLostVarExpr, buildBandLimitHelper, collectExprDeps, deriveHeightRange,
 } from './band-limit.mjs';
 
 const GLSL_TYPE = /* @__PURE__ */ Object.freeze({
@@ -605,6 +605,9 @@ export function emitGLSL(exprOrMaterial, opts = {}) {
   const bumpScale = opts.bumpScale !== undefined ? Math.max(0, Number(opts.bumpScale) || 0) : 0.35;
   const blPlan = bandLimit ? planBandLimit(graph, { bumpScale }) : null;
   const useBl = Boolean(blPlan?.hasAny);
+  const wantPom = Boolean(opts.relief === 'pom' && graph.isMaterial && graph.channels.height && graph.channels.height.op !== 'const');
+  const heightRange = wantPom ? deriveHeightRange(graph.channels.height) : null;
+  const hasPom = Boolean(wantPom && heightRange && heightRange[1] > heightRange[0] + 1e-6);
 
   const canPosOnly = !graph.isMaterial && !useBl &&
     Array.from(graph.usedInputs).every((inp) => inp === 'pos');
@@ -653,6 +656,9 @@ export function emitGLSL(exprOrMaterial, opts = {}) {
         .map((r) => `  ${GLSL_TYPE[r.expr.type]} ${r.name};`)
         .join('\n');
       sections.push(`struct G4MaterialOut {\n${matFields}\n};`);
+    }
+    if (hasPom) {
+      sections.push(`const float G4_POM_MIN = ${fmtFloat(heightRange[0])};\nconst float G4_POM_MAX = ${fmtFloat(heightRange[1])};`);
     }
     if (graph.usedUniforms.size > 0) {
       const uList = Array.from(graph.usedUniforms.values());
@@ -758,6 +764,47 @@ export function emitGLSL(exprOrMaterial, opts = {}) {
     }
     lines.push('  return outMat;');
     sections.push(`G4MaterialOut ${fnName}(${params.join(', ')}) {\n${lines.join('\n')}\n}`);
+    if (hasPom) {
+      const hExpr = graph.channels.height;
+      const hDeps = collectExprDeps(hExpr);
+      const hCache = new Map();
+      const hFwCache = new Map();
+      let hFwIdx = 0;
+      const hLines = [];
+      const hRef = (c) => graph.boundVars.get(c.key) ?? hCache.get(c.key);
+      const hHasFw = (c) => Boolean(useBl && blPlan.hasFwKeys.has(c.key) && hFwCache.has(c.key));
+      const hFwRef = (c) => hFwCache.get(c.key);
+      for (const node of graph.topoNodes) {
+        if (!hDeps.has(node.key)) continue;
+        let hCode;
+        if (useBl && blPlan.blNodeKeys.has(node.key)) {
+          const a0 = node.args[0];
+          const fwA0 = hFwRef(a0);
+          hCode = emitBandLimitCall(node, hRef(a0), fwA0, emitScalarFw(fwA0, a0.type, 'glsl'), false);
+        } else {
+          hCode = emitNodeExprGlsl(node, hRef, inputMode);
+        }
+        const vNm = graph.boundVars.get(node.key);
+        if (vNm) {
+          hLines.push(`  ${GLSL_TYPE[node.type]} ${vNm} = ${hCode};`);
+          hCache.set(node.key, vNm);
+        } else {
+          hCache.set(node.key, hCode);
+        }
+        if (useBl && blPlan.hasFwKeys.has(node.key)) {
+          const fwCode = emitFwExpr(node, 'glsl', hFwRef, hRef, hHasFw);
+          if (node.op === 'input') {
+            hFwCache.set(node.key, fwCode);
+          } else {
+            const fn = `_fw${hFwIdx++}`;
+            hLines.push(`  ${GLSL_TYPE[node.type]} ${fn} = ${fwCode};`);
+            hFwCache.set(node.key, fn);
+          }
+        }
+      }
+      hLines.push(`  return ${hRef(hExpr)};`);
+      sections.push(`float ${fnName}_height(${params.join(', ')}) {\n${hLines.join('\n')}\n}`);
+    }
   } else {
     const rootExpr = graph.rootEntries[0].expr;
     const retType = GLSL_TYPE[rootExpr.type];

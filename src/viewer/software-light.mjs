@@ -197,7 +197,7 @@ export function createLight(env, cam, time) {
       cEavg = ggxEAvg(ccF0, coatRough, abC);
     }
 
-    const dimmed = 1 + (smoothstep(0.12, 0.68, ao) - 1) * 0.35 * (1 - max(nl, 0));
+    const dimmed = (ext?.pomShadow ?? 1) * (1 + (smoothstep(0.12, 0.68, ao) - 1) * 0.35 * (1 - max(nl, 0)));
     let shine = 0, fresnel = 0, keep = 1, coatShine = 0, shDirect = 0, shAtten = 1, essL = 1, msL = 0;
     if (nl > 0 || (coat > 0.005 && nlC > 0)) {
       const hx = vx + sx, hy = vy + sy, hz = vz + sz, hl = Math.hypot(hx, hy, hz) || 1;
@@ -378,5 +378,5 @@ export function createLight(env, cam, time) {
     for (let i = 0; i < 3; i++) out[i] = max(out[i], 0);
   }
 
-  return { sky, surface, water, glass };
+  return { sky, surface, water, glass, sunDir: [sx, sy, sz], sunIntensity };
 }

@@ -82,8 +82,8 @@ export function buildDisplacedVertexWgsl(compiledOrMat, { pass = 'pbr', includeF
   ].join('\n');
 
   const extraList = compiled.surfExtraInputs ?? [];
-  const needDpPos = extraList.includes('dpPos') || extraList.includes('dpLocalPos');
-  const needDpUv = extraList.includes('dpUv');
+  const needDpPos = extraList.some((k) => k === 'dpPos' || k === 'dpLocalPos' || k === 'dposDx' || k === 'dposDy' || k === 'dlocalDx' || k === 'dlocalDy');
+  const needDpUv = extraList.some((k) => k === 'dpUv' || k === 'duvDx' || k === 'duvDy');
   const SURF_EXTRA_DEFAULTS = {
     uv1: 'in.uv', localPos: 'in.worldPos', vertexScalar: '0.0',
     curvature: '0.0', cavity: '1.0', thickness: '1.0',
@@ -91,6 +91,9 @@ export function buildDisplacedVertexWgsl(compiledOrMat, { pass = 'pbr', includeF
     dpPos: 'sqrt(g4_dx * g4_dx + g4_dy * g4_dy)',
     dpUv: 'sqrt(g4_ux * g4_ux + g4_uy * g4_uy)',
     dpLocalPos: 'sqrt(g4_dx * g4_dx + g4_dy * g4_dy)',
+    duvDx: 'g4_ux', duvDy: 'g4_uy',
+    dposDx: 'g4_dx', dposDy: 'g4_dy',
+    dlocalDx: 'g4_dx', dlocalDy: 'g4_dy',
   };
   const extraSurfArgs = extraList.map((k) => `, ${SURF_EXTRA_DEFAULTS[k] ?? '0.0'}`).join('');
   const evalCall = hasUniforms ? 'g4_eval_vertex(fvIn, u_field)' : 'g4_eval_vertex(fvIn)';

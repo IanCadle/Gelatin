@@ -1071,3 +1071,100 @@ export function applyLostBumpRoughnessCpu(r0, lostHeightVar, bumpScale) {
   const r2 = r0 * r0 + lostR;
   return Math.sqrt(r2 < 0 ? 0 : (r2 > 0.9604 ? 0.9604 : r2));
 }
+
+export function collectExprDeps(root) {
+  const deps = new Set();
+  if (!root) return deps;
+  const stack = [root];
+  while (stack.length > 0) {
+    const n = stack.pop();
+    if (!n || deps.has(n.key)) continue;
+    deps.add(n.key);
+    if (n.args) for (let i = 0; i < n.args.length; i++) stack.push(n.args[i]);
+  }
+  return deps;
+}
+
+const SW_IV = { x: 0, y: 1, z: 2, w: 3, r: 0, g: 1, b: 2, a: 3 };
+const IV_W = { f32: 1, vec2: 2, vec3: 3, vec4: 4, bool: 1, i32: 1 };
+
+export function deriveHeightRange(expr) {
+  if (!expr) return [0, 0];
+  const memo = new Map();
+  const fill = (lo, hi, w) => Array.from({ length: w }, () => [lo, hi]);
+  const bin = (a, b, fn) => a.map((x, i) => fn(x, b[Math.min(i, b.length - 1)]));
+  const addP = (a, b) => [a[0] + b[0], a[1] + b[1]];
+  const subP = (a, b) => [a[0] - b[1], a[1] - b[0]];
+  const mulP = (a, b) => {
+    const p = [a[0] * b[0], a[0] * b[1], a[1] * b[0], a[1] * b[1]];
+    return p.every(Number.isFinite) ? [Math.min(...p), Math.max(...p)] : [-Infinity, Infinity];
+  };
+  const ev = (n) => {
+    const hit = memo.get(n.key);
+    if (hit) return hit;
+    const w = IV_W[n.type] ?? 1;
+    let res;
+    switch (n.op) {
+      case 'const': {
+        const v = n.value;
+        res = Array.isArray(v)
+          ? v.slice(0, w).map((x) => [Number(x) || 0, Number(x) || 0])
+          : fill(Number(v) || 0, Number(v) || 0, w);
+        break;
+      }
+      case 'uniform': {
+        const u = n.value;
+        if (u && u.min !== undefined && u.max !== undefined) {
+          const toArr = (v) => (Array.isArray(v) ? v : Array.from({ length: w }, () => Number(v)));
+          const mins = toArr(u.min), maxs = toArr(u.max);
+          if (mins.every(Number.isFinite) && maxs.every(Number.isFinite)) {
+            res = Array.from({ length: w }, (_, k) => [Math.min(mins[k], maxs[k]), Math.max(mins[k], maxs[k])]);
+            break;
+          }
+        }
+        const d = u?.defaultValue;
+        res = Array.isArray(d)
+          ? d.slice(0, w).map((x) => [Number(x) || 0, Number(x) || 0])
+          : fill(Number(d) || 0, Number(d) || 0, w);
+        break;
+      }
+      case 'splat': { const s = ev(n.args[0])[0]; res = fill(s[0], s[1], w); break; }
+      case 'construct': res = n.args.flatMap(ev); break;
+      case 'swizzle': { const s = ev(n.args[0]); res = Array.from(n.value, (c) => [...(s[SW_IV[c]] ?? [-Infinity, Infinity])]); break; }
+      case 'add': res = bin(ev(n.args[0]), ev(n.args[1]), addP); break;
+      case 'sub': res = bin(ev(n.args[0]), ev(n.args[1]), subP); break;
+      case 'mul': res = bin(ev(n.args[0]), ev(n.args[1]), mulP); break;
+      case 'div': res = bin(ev(n.args[0]), ev(n.args[1]), (a, b) => (b[0] > 0 || b[1] < 0 ? mulP(a, [1 / b[1], 1 / b[0]]) : [-Infinity, Infinity])); break;
+      case 'neg': res = ev(n.args[0]).map(([lo, hi]) => [-hi, -lo]); break;
+      case 'abs': res = ev(n.args[0]).map(([lo, hi]) => (lo >= 0 ? [lo, hi] : hi <= 0 ? [-hi, -lo] : [0, Math.max(-lo, hi)])); break;
+      case 'sqrt': res = ev(n.args[0]).map(([lo, hi]) => (hi >= 0 ? [Math.sqrt(Math.max(0, lo)), Math.sqrt(hi)] : [0, 0])); break;
+      case 'sin': case 'cos': case 'sign': case 'normalize': res = fill(-1, 1, w); break;
+      case 'fract': case 'saturate': case 'smoothstep': case 'step':
+      case 'noise2D': case 'noise3D': case 'fbm': case 'fbm2D': case 'ridged': case 'ridged2D':
+      case 'voronoi': case 'voronoi2D': case 'voronoi2Ext': case 'voronoi3Ext': case 'checker':
+      case 'texSample': case 'texLoad': res = fill(0, 1, w); break;
+      case 'min': res = bin(ev(n.args[0]), ev(n.args[1]), (a, b) => [Math.min(a[0], b[0]), Math.min(a[1], b[1])]); break;
+      case 'max': res = bin(ev(n.args[0]), ev(n.args[1]), (a, b) => [Math.max(a[0], b[0]), Math.max(a[1], b[1])]); break;
+      case 'clamp': {
+        const x = ev(n.args[0]), lo = ev(n.args[1]), hi = ev(n.args[2]);
+        res = x.map((r, i) => [Math.max(r[0], lo[Math.min(i, lo.length - 1)][0]), Math.min(r[1], hi[Math.min(i, hi.length - 1)][1])]);
+        break;
+      }
+      case 'mix': res = bin(ev(n.args[0]), ev(n.args[1]), (a, b) => [Math.min(a[0], b[0]), Math.max(a[1], b[1])]); break;
+      case 'select': res = bin(ev(n.args[1]), ev(n.args[2]), (a, b) => [Math.min(a[0], b[0]), Math.max(a[1], b[1])]); break;
+      case 'pow': res = bin(ev(n.args[0]), ev(n.args[1]), (a, b) => {
+        if (a[0] >= 0 && Number.isFinite(a[1]) && Number.isFinite(b[0]) && Number.isFinite(b[1])) {
+          const vs = [a[0] ** b[0], a[0] ** b[1], a[1] ** b[0], a[1] ** b[1]].filter(Number.isFinite);
+          if (vs.length === 4) return [Math.min(...vs), Math.max(...vs)];
+        }
+        return [-Infinity, Infinity];
+      }); break;
+      default: res = fill(-Infinity, Infinity, w);
+    }
+    memo.set(n.key, res);
+    return res;
+  };
+  const [lo, hi] = ev(expr)[0] ?? [0, 1];
+  if (!Number.isFinite(lo) || !Number.isFinite(hi)) return [0, 1];
+  return hi > lo + 1e-6 ? [lo, hi] : [lo, lo];
+}

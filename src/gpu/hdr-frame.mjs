@@ -67,10 +67,17 @@ function itemHasClip(it, hasGlobalClip) {
   return false;
 }
 
+function itemHasPom(it) {
+  const look = it.r?.material?.look;
+  if (look?.relief === 'pom' || look?.fieldGraph?.relief === 'pom') return true;
+  if (it.n > 1 && it.r?.group?.records?.some((rec) => rec.material?.look?.relief === 'pom' || rec.material?.look?.fieldGraph?.relief === 'pom')) return true;
+  return false;
+}
+
 function zPreKeyFor(it, zpreMap, hasGlobalClip) {
   if (!it.n || it.sk || it.uniforms || it.back) return null;
   const look = it.r?.material?.look;
-  if (look?.depthWrite === false || look?.depthTest === false) return null;
+  if (look?.depthWrite === false || look?.depthTest === false || itemHasPom(it)) return null;
   const base = zpreMap[it.pipe];
   if (!base) return null;
   return itemHasClip(it, hasGlobalClip) ? `${base}Clip` : base;
@@ -405,7 +412,7 @@ export function renderHdrPath(r, c) {
         if (!inBundle && it.n === 1 && it.r?.visible === false) return false;
         if ((((it.layerMask ?? 1) >>> 0) & camMask) === 0) return false;
         const look = it.r?.material?.look;
-        if (look?.depthWrite === false || look?.depthTest === false) return false;
+        if (look?.depthWrite === false || look?.depthTest === false || itemHasPom(it)) return false;
         if (isExcluded(it)) return false;
         return it.pipe === 'pO' || it.pipe === 'pOCW' || it.pipe === 'pD' || it.pipe === 'pDCW';
       };

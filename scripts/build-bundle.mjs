@@ -36,7 +36,7 @@ function row(name, { raw, kb }, limit) {
 // Hygiene guardrails (never override visual quality or runtime speed — keep Gelatin dramatically lighter than Three.js while avoiding byte-golfing).
 console.log('\n=== Whole entries, every export in use, without what they load later ===');
 for (const [name, entry, limit] of [
-  ['@gelatin/engine', 'index', 200], // v4.0 + 5.1: raised 190 -> 200 KB (measured 197.38 KB + ~2.6 KB) for opt-in procedural band-limiting (src/field/band-limit.mjs, DAG & Region-SSA emitters); first download unchanged (13.59 KB)
+  ['@gelatin/engine', 'index', 204], // v4.0 + 5.1 + 5.4: raised 190 -> 200 -> 204 KB (measured 201.02 KB + ~3 KB) for opt-in bandLimit + POM relief (sliced height emitter, pre-shift texture/deriv gradients, Software POM); first download 13.65 KB, WebGPU ball 83.37 KB, WebGL 2 ball 82.20 KB
   ['@gelatin/engine/viewer', 'viewer/index', 24],
   ['@gelatin/engine/gpu', 'gpu/index', 81], // v4.0 + 0.4d/0.4h: raised 78 -> 81 KB (measured 78.49 KB + ~2.5 KB) for batch-cull.mjs, per-material specialization & deferred variants
   ['@gelatin/engine/gltf', 'gltf/index', 55], // v4.0: HDR KTX2, meshopt COLOR, variants, animation_pointer, node_visibility (BasisU/Zstd lazy)

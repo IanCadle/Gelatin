@@ -150,7 +150,7 @@ if(A==5)return vec3(ao);if(A==6)return vec3(clamp(1.-log2(1.+.18/max(gl_FragCoor
 `;
 
 const SURFACE = `uniform sampler2DShadow uLocSm;uniform sampler2D uCcNormMap;uniform mat4 LLM[6];
-float g4_fCr=-1.,g4_fSp=-1.,g4_fSs=-1.,g4_fShR=.5,g4_fCcIor=-1.,g4_fTh=-1.;vec3 g4_fShC=vec3(0.),g4_fCcN=vec3(0.);bool g4_fShOn=false,g4_fCcNOn=false;
+float g4_fCr=-1.,g4_fSp=-1.,g4_fSs=-1.,g4_fShR=.5,g4_fCcIor=-1.,g4_fTh=-1.,g4_pomSh=1.;vec3 g4_fShC=vec3(0.),g4_fCcN=vec3(0.);bool g4_fShOn=false,g4_fCcNOn=false;
 vec2 muvCc(bool tc){vec2 p=(tc?uv1:uv0)*M[20].zw,r=M[22].zw;return vec2(p.x*r.x+p.y*r.y,p.y*r.x-p.x*r.y)+M[18].zw;}
 float locShadow(vec3 G,vec3 lp){if(LC.z<.5||rs<.5)return 1.;int fi=0;
 if(LC.z>1.5){vec3 d=wp-lp,a=abs(d);if(a.x>=a.y&&a.x>=a.z)fi=d.x>=0.?0:1;else if(a.y>=a.x&&a.y>=a.z)fi=d.y>=0.?2:3;else fi=d.z>=0.?4:5;}
@@ -206,7 +206,7 @@ float cMs=1.,cEv=0.,cEavg=0.;
 if(cc>.005){vec2 abC=ggxAB(cr,nvC);cMs=1.+ccF0*(1./max(abC.x+abC.y,.05)-1.);cEv=clamp((ccF0*abC.x+abC.y)*cMs,0.,.999);cEavg=.5*(ggxE1(ccF0,cr,.45970084)+ggxE1(ccF0,cr,.88807383));}
 vec3 shC=g4_fShOn?g4_fShC:M[11].rgb;float shR=clamp(g4_fShOn?g4_fShR:M[11].w,.07,1.),shM=max(shC.r,max(shC.g,shC.b));
 float irK=M[12].x,irI=M[12].y,irTh=M[12].w;vec3 irF=irK>.001?evalIrid(1.,irI,nv,irTh,F0):F0;
-vec3 o=brdf(F,N,Nc,V,SUN,al,mt,rg,a,an,cc,cr,ccF0,ss,F0,nv,nvC,mc,Ev,Eavg,cEv,cEavg,cMs,shC,shR,shM,irK,irF)*(E[2].rgb*(E[1].w*shadow(G)*mix(1.,smoothstep(.12,.68,ao),.35*(1.-max(dot(N,SUN),0.)))));
+vec3 o=brdf(F,N,Nc,V,SUN,al,mt,rg,a,an,cc,cr,ccF0,ss,F0,nv,nvC,mc,Ev,Eavg,cEv,cEavg,cMs,shC,shR,shM,irK,irF)*(E[2].rgb*(E[1].w*shadow(G)*g4_pomSh*mix(1.,smoothstep(.12,.68,ao),.35*(1.-max(dot(N,SUN),0.)))));
 if(STUDIO)for(int i=0;i<3;i++){vec4 b=E[8+2*i],q=E[9+2*i];if(b.w<=.001)continue;float w=clamp(q.w,.06,.85),a1=max(clamp(rg*rg+w*.24,.001225,1.),.0025);vec3 r=dot(b.xyz,R)*R-b.xyz,L=normalize(b.xyz+r*clamp(w/max(length(r),1e-4),0.,1.));float l=dot(N,L);vec3 s=vec3(0.);
 if(l>0.&&A!=8){vec3 H=normalize(V+L);float vh=max(dot(V,H),0.),nh=max(dot(N,H),0.);vec3 sf=irK>.001?mix(fS(vh,F0),irF,irK):fS(vh,F0);s=sf*mc*(lobe(F,V,L,H,a1,an,nv,l,nh)*l*clamp(a/a1*1.15,.22,1.));}
 vec3 sc=((A==9?vec3(0.):(1.-Ev)*(1.-mt)*al/PI*(.18+.82*max(dot(N,b.xyz),0.)))+s);if(shM>.001){float nl0=max(dot(N,b.xyz),0.);vec3 H0=normalize(V+b.xyz);sc=sc*(1.-shM*max(eSh(nv,shR),eSh(nl0,shR)))+(A==8?vec3(0.):shC*dCh(shR,max(dot(N,H0),0.))*vSh(nv,max(nl0,.01))*nl0);}

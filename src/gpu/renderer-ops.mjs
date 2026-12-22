@@ -45,7 +45,7 @@ export function planBootPipesOp(r, direct, lists, directPipeRe, directScatterRe,
       for (const it of lists.main) {
         if (it.sk || it.uniforms || it.back) continue;
         const look = it.r?.material?.look;
-        if (look?.depthWrite === false || look?.depthTest === false) continue;
+        if (look?.depthWrite === false || look?.depthTest === false || look?.relief === 'pom' || look?.fieldGraph?.relief === 'pom') continue;
         const zk = zpreMap[it.pipe];
         if (!zk) continue;
         const clip = hasGlobalClip || Boolean(look?.clipPlanes?.length > 0 || (it.n > 1 && it.r?.group?.records?.some((rec) => rec.material?.look?.clipPlanes?.length > 0)));

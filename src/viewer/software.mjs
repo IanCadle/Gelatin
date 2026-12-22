@@ -314,7 +314,8 @@ export function renderSoftware(input, camera = null, opts = {}) {
     dpPos: [0, 0, 0], dpUv: [0, 0], dpLocalPos: [0, 0, 0],
     time, curvature: 0, cavity: 1, thickness: 1, viewDir: [0, 0, 1], cameraPos: cam.eye, uniforms: null, sampleTexture: null, loadTexture: null,
   };
-  const fieldExt = { coatRough: 0.05, coatIor: 1.5, coatNormal: null, thickness: null, specular: 1, sss: 0, sheenColor: null, sheenRough: 0.5 };
+  const pomD = new Float64Array(16);
+  const fieldExt = { coatRough: 0.05, coatIor: 1.5, coatNormal: null, thickness: null, specular: 1, sss: 0, sheenColor: null, sheenRough: 0.5, pomShadow: 1 };
   const plainExt = { coatNormal: null };
   const sampleCcNorm = (item, m, g0, tV, bV, out) => {
     const slot = m.clearcoatNormalTexture;
@@ -398,6 +399,83 @@ export function renderSoftware(input, camera = null, opts = {}) {
       fieldInput.loadTexture = fg.textures ? (nm, x0, y0, zOrL, lv) => loadCpuFieldTex(fg.textures, nm, x0, y0, zOrL, lv) : null;
       if (hasVT) { fieldInput.tangent[0] = vt[0]; fieldInput.tangent[1] = vt[1]; fieldInput.tangent[2] = vt[2]; fieldInput.tangent[3] = P[TAN + 3] < 0 ? -1 : 1; }
       else { fieldInput.tangent[0] = fieldInput.tangent[1] = fieldInput.tangent[2] = fieldInput.tangent[3] = 0; }
+      fieldExt.pomShadow = 1;
+      let hitPx = px, hitPy = py, hitPz = pz, hitU = P[10], hitV = P[11], hitLx = P[LPOS], hitLy = P[LPOS + 1], hitLz = P[LPOS + 2];
+      let pR1x = 0, pR1y = 0, pR1z = 0, pR2x = 0, pR2y = 0, pR2z = 0, pInv = 0;
+      if (fg.hasPom && fg.heightRange && m.normalStrength > 0) {
+        const dx0 = pomD[0], dx1 = pomD[1], dx2 = pomD[2], dy0 = pomD[3], dy1 = pomD[4], dy2 = pomD[5];
+        const ux0 = pomD[6], ux1 = pomD[7], uy0 = pomD[8], uy1 = pomD[9];
+        const lx0 = pomD[10], lx1 = pomD[11], lx2 = pomD[12], ly0 = pomD[13], ly1 = pomD[14], ly2 = pomD[15];
+        pR1x = dy1 * gz - dy2 * gy; pR1y = dy2 * gx - dy0 * gz; pR1z = dy0 * gy - dy1 * gx;
+        pR2x = gy * dx2 - gz * dx1; pR2y = gz * dx0 - gx * dx2; pR2z = gx * dx1 - gy * dx0;
+        const pDt = dx0 * pR1x + dx1 * pR1y + dx2 * pR1z;
+        pInv = Math.abs(pDt) > 1e-24 ? 1 / pDt : 0;
+        const vx = fieldInput.viewDir[0], vy = fieldInput.viewDir[1], vz = fieldInput.viewDir[2];
+        const noV = gx * vx + gy * vy + gz * vz;
+        const hMin = fg.heightRange[0], hMax = fg.heightRange[1], hSpan = Math.max(hMax - hMin, 0);
+        const pf0 = clamp((noV - 0.05) / 0.2, 0, 1), pomFade = pf0 * pf0 * (3 - 2 * pf0);
+        const pDepth = hSpan * Math.max(m.normalStrength * 0.35, 0) * pomFade;
+        if (pDepth > 1e-5 && hSpan > 1e-6) {
+          const invNoV = 1 / Math.max(noV, 0.25), invSpan = 1 / hSpan;
+          const fPx = -(vx - gx * noV) * invNoV * pDepth, fPy = -(vy - gy * noV) * invNoV * pDepth, fPz = -(vz - gz * noV) * invNoV * pDepth;
+          const fSx = (fPx * pR1x + fPy * pR1y + fPz * pR1z) * pInv, fSy = (fPx * pR2x + fPy * pR2y + fPz * pR2z) * pInv;
+          const fUx = ux0 * fSx + uy0 * fSy, fUy = ux1 * fSx + uy1 * fSy;
+          const fLx = lx0 * fSx + ly0 * fSy, fLy = lx1 * fSx + ly1 * fSy, fLz = lx2 * fSx + ly2 * fSy;
+          const hFn = fg.heightCpu;
+          const evalHn = (x0, y0, z0, u0, v0, lx, ly, lz) => {
+            fieldInput.pos[0] = x0; fieldInput.pos[1] = y0; fieldInput.pos[2] = z0;
+            fieldInput.uv[0] = u0; fieldInput.uv[1] = v0;
+            fieldInput.localPos[0] = lx; fieldInput.localPos[1] = ly; fieldInput.localPos[2] = lz;
+            const hv = hFn ? hFn(fieldInput) : (fg.cpu(fieldInput).height ?? 0);
+            return clamp((hv - hMin) * invSpan, 0, 1);
+          };
+          const h0 = evalHn(px, py, pz, P[10], P[11], P[LPOS], P[LPOS + 1], P[LPOS + 2]);
+          let pT = 0;
+          if (h0 < 1) {
+            const pN = Math.round(24 - 16 * clamp(noV, 0, 1)), pDtS = 1 / pN;
+            let pLo = 0, pHi = 1, pHLo = h0, pHHi = h0, pFound = false;
+            for (let ps = 1; ps <= pN; ps++) {
+              const pt = ps * pDtS;
+              const ph = evalHn(px + fPx * pt, py + fPy * pt, pz + fPz * pt, P[10] + fUx * pt, P[11] + fUy * pt, P[LPOS] + fLx * pt, P[LPOS + 1] + fLy * pt, P[LPOS + 2] + fLz * pt);
+              if (ph >= 1 - pt) { pHi = pt; pHHi = ph; pFound = true; break; }
+              pLo = pt; pHLo = ph;
+            }
+            if (pFound) {
+              for (let pr = 0; pr < 4; pr++) {
+                const pm = 0.5 * (pLo + pHi);
+                const phm = evalHn(px + fPx * pm, py + fPy * pm, pz + fPz * pm, P[10] + fUx * pm, P[11] + fUy * pm, P[LPOS] + fLx * pm, P[LPOS + 1] + fLy * pm, P[LPOS + 2] + fLz * pm);
+                if (phm >= 1 - pm) { pHi = pm; pHHi = phm; } else { pLo = pm; pHLo = phm; }
+              }
+              const dLo = (1 - pLo) - pHLo, dHi = pHHi - (1 - pHi);
+              pT = pLo + (pHi - pLo) * clamp(dLo / Math.max(dLo + dHi, 1e-6), 0, 1);
+            } else { pT = 1; }
+          }
+          hitPx = px + fPx * pT; hitPy = py + fPy * pT; hitPz = pz + fPz * pT;
+          hitU = P[10] + fUx * pT; hitV = P[11] + fUy * pT;
+          hitLx = P[LPOS] + fLx * pT; hitLy = P[LPOS + 1] + fLy * pT; hitLz = P[LPOS + 2] + fLz * pT;
+          const pHitH = 1 - pT;
+          const [sx, sy, sz] = light.sunDir;
+          const pNoL = gx * sx + gy * sy + gz * sz;
+          if (light.sunIntensity > 1e-4 && pNoL > 0.01 && pHitH < 0.999) {
+            const sScale = ((1 - pHitH) * pDepth) / Math.max(pNoL, 0.15);
+            const sPx = (sx - gx * pNoL) * sScale, sPy = (sy - gy * pNoL) * sScale, sPz = (sz - gz * pNoL) * sScale;
+            const sSx = (sPx * pR1x + sPy * pR1y + sPz * pR1z) * pInv, sSy = (sPx * pR2x + sPy * pR2y + sPz * pR2z) * pInv;
+            const sUx = ux0 * sSx + uy0 * sSy, sUy = ux1 * sSx + uy1 * sSy;
+            const sLx = lx0 * sSx + ly0 * sSy, sLy = lx1 * sSx + ly1 * sSy, sLz = lx2 * sSx + ly2 * sSy;
+            let pOcc = 0;
+            for (let pk = 1; pk <= 8; pk++) {
+              const pu = (pk - 0.5) * 0.125, pRayH = pHitH + pu * (1 - pHitH);
+              const pShH = evalHn(hitPx + sPx * pu, hitPy + sPy * pu, hitPz + sPz * pu, hitU + sUx * pu, hitV + sUy * pu, hitLx + sLx * pu, hitLy + sLy * pu, hitLz + sLz * pu);
+              const dOcc = (pShH - pRayH - 0.015) * (1 - pu * 0.5) * 4.5;
+              if (dOcc > pOcc) pOcc = dOcc;
+            }
+            fieldExt.pomShadow = clamp(1 - pOcc, 0, 1);
+          }
+          fieldInput.pos[0] = hitPx; fieldInput.pos[1] = hitPy; fieldInput.pos[2] = hitPz;
+          fieldInput.uv[0] = hitU; fieldInput.uv[1] = hitV;
+          fieldInput.localPos[0] = hitLx; fieldInput.localPos[1] = hitLy; fieldInput.localPos[2] = hitLz;
+        }
+      }
       const f = fg.cpu(fieldInput), fn = f.normal, n0 = fieldInput.normal;
       const fl2 = fn ? fn[0] * fn[0] + fn[1] * fn[1] + fn[2] * fn[2] : 0;
       const hasNorm = isWorldN ? Boolean(fg.hasNormal || fn != null) : (fl2 > 1e-6 && (fn[0] || fn[1]));
@@ -418,13 +496,23 @@ export function renderSoftware(input, camera = null, opts = {}) {
       if (hasHeight) {
         const [tV, bV] = tbnG();
         const eps = 1e-3, tLen = hasT ? vec3.len(TRI_T) : 0, bLen = hasT ? vec3.len(TRI_B) : 0;
-        fieldInput.pos[0] = px + tV[0] * eps; fieldInput.pos[1] = py + tV[1] * eps; fieldInput.pos[2] = pz + tV[2] * eps;
-        if (tLen > 1e-6) fieldInput.uv[0] = P[10] + eps / tLen;
-        const hT = fg.cpu(fieldInput).height ?? f.height;
-        fieldInput.pos[0] = px + bV[0] * eps; fieldInput.pos[1] = py + bV[1] * eps; fieldInput.pos[2] = pz + bV[2] * eps;
-        fieldInput.uv[0] = P[10]; if (bLen > 1e-6) fieldInput.uv[1] = P[11] - eps / bLen;
-        const hB = fg.cpu(fieldInput).height ?? f.height;
-        fieldInput.pos[0] = px; fieldInput.pos[1] = py; fieldInput.pos[2] = pz; fieldInput.uv[1] = P[11];
+        const hEval = fg.heightCpu ?? ((inp) => fg.cpu(inp).height ?? f.height);
+        fieldInput.pos[0] = hitPx + tV[0] * eps; fieldInput.pos[1] = hitPy + tV[1] * eps; fieldInput.pos[2] = hitPz + tV[2] * eps;
+        if (fg.hasPom && pInv !== 0) {
+          const etx = (tV[0] * eps * pR1x + tV[1] * eps * pR1y + tV[2] * eps * pR1z) * pInv, ety = (tV[0] * eps * pR2x + tV[1] * eps * pR2y + tV[2] * eps * pR2z) * pInv;
+          fieldInput.uv[0] = hitU + pomD[6] * etx + pomD[8] * ety; fieldInput.uv[1] = hitV + pomD[7] * etx + pomD[9] * ety;
+          fieldInput.localPos[0] = hitLx + pomD[10] * etx + pomD[13] * ety; fieldInput.localPos[1] = hitLy + pomD[11] * etx + pomD[14] * ety; fieldInput.localPos[2] = hitLz + pomD[12] * etx + pomD[15] * ety;
+        } else if (tLen > 1e-6) fieldInput.uv[0] = hitU + eps / tLen;
+        const hT = hEval(fieldInput);
+        fieldInput.pos[0] = hitPx + bV[0] * eps; fieldInput.pos[1] = hitPy + bV[1] * eps; fieldInput.pos[2] = hitPz + bV[2] * eps;
+        if (fg.hasPom && pInv !== 0) {
+          const ebx = (bV[0] * eps * pR1x + bV[1] * eps * pR1y + bV[2] * eps * pR1z) * pInv, eby = (bV[0] * eps * pR2x + bV[1] * eps * pR2y + bV[2] * eps * pR2z) * pInv;
+          fieldInput.uv[0] = hitU + pomD[6] * ebx + pomD[8] * eby; fieldInput.uv[1] = hitV + pomD[7] * ebx + pomD[9] * eby;
+          fieldInput.localPos[0] = hitLx + pomD[10] * ebx + pomD[13] * eby; fieldInput.localPos[1] = hitLy + pomD[11] * ebx + pomD[14] * eby; fieldInput.localPos[2] = hitLz + pomD[12] * ebx + pomD[15] * eby;
+        } else { fieldInput.uv[0] = hitU; if (bLen > 1e-6) fieldInput.uv[1] = hitV - eps / bLen; }
+        const hB = hEval(fieldInput);
+        fieldInput.pos[0] = hitPx; fieldInput.pos[1] = hitPy; fieldInput.pos[2] = hitPz; fieldInput.uv[0] = hitU; fieldInput.uv[1] = hitV;
+        fieldInput.localPos[0] = hitLx; fieldInput.localPos[1] = hitLy; fieldInput.localPos[2] = hitLz;
         const kH = m.normalStrength * 0.35, gT = (hT - f.height) / eps, gB = (hB - f.height) / eps;
         [nx, ny, nz] = vec3.normalize([nx - (gT * tV[0] + gB * bV[0]) * kH, ny - (gT * tV[1] + gB * bV[1]) * kH, nz - (gT * tV[2] + gB * bV[2]) * kH]);
         nChanged = true;
@@ -538,6 +626,7 @@ export function renderSoftware(input, camera = null, opts = {}) {
     let r2 = dx01 * (sy0 - ya) - dy01 * (sx0 - xa);
     const za = data[a + 2], zb = data[b + 2], zd = data[d + 2];
     const wantBl = Boolean(item.material.fieldGraph?.bandLimit && item.material.fieldGraph?.cpu);
+    const wantPom = Boolean(item.material.fieldGraph?.hasPom && item.material.fieldGraph?.cpu);
     const wA = isOrtho ? invArea : waA, wB = isOrtho ? invArea : wbA, wD = isOrtho ? invArea : wdA;
     const dqax = -dy12 * wA, dqbx = -dy20 * wB, dqdx = -dy01 * wD, dSx = isOrtho ? 0 : (dqax + dqbx + dqdx);
     const dqay = dx12 * wA, dqby = dx20 * wB, dqdy = dx01 * wD, dSy = isOrtho ? 0 : (dqay + dqby + dqdy);
@@ -569,16 +658,23 @@ export function renderSoftware(input, camera = null, opts = {}) {
         const pixel = rowPix + x;
         if (distance < nearZ || (!noDepth && distance >= depth[pixel])) continue;
         for (let k = 4; k < STRIDE; k++) P[k] = fa * data[a + k] + fb * data[b + k] + fd * data[d + k];
-        if (wantBl) {
+        if (wantBl || wantPom) {
           const sd = isOrtho ? 1 : distance;
           const fxA = (dqax - fa * dSx) * sd, fxB = (dqbx - fb * dSx) * sd, fxD = (dqdx - fd * dSx) * sd;
           const fyA = (dqay - fa * dSy) * sd, fyB = (dqby - fb * dSy) * sd, fyD = (dqdy - fd * dSy) * sd;
           for (let k = 0; k < 3; k++) {
-            fieldInput.dpPos[k] = Math.hypot(fxA * data[a + 4 + k] + fxB * data[b + 4 + k] + fxD * data[d + 4 + k], fyA * data[a + 4 + k] + fyB * data[b + 4 + k] + fyD * data[d + 4 + k]);
-            fieldInput.dpLocalPos[k] = Math.hypot(fxA * data[a + LPOS + k] + fxB * data[b + LPOS + k] + fxD * data[d + LPOS + k], fyA * data[a + LPOS + k] + fyB * data[b + LPOS + k] + fyD * data[d + LPOS + k]);
+            const dxk = fxA * data[a + 4 + k] + fxB * data[b + 4 + k] + fxD * data[d + 4 + k];
+            const dyk = fyA * data[a + 4 + k] + fyB * data[b + 4 + k] + fyD * data[d + 4 + k];
+            const lxk = fxA * data[a + LPOS + k] + fxB * data[b + LPOS + k] + fxD * data[d + LPOS + k];
+            const lyk = fyA * data[a + LPOS + k] + fyB * data[b + LPOS + k] + fyD * data[d + LPOS + k];
+            if (wantBl) { fieldInput.dpPos[k] = Math.hypot(dxk, dyk); fieldInput.dpLocalPos[k] = Math.hypot(lxk, lyk); }
+            if (wantPom) { pomD[k] = dxk; pomD[3 + k] = dyk; pomD[10 + k] = lxk; pomD[13 + k] = lyk; }
           }
           for (let k = 0; k < 2; k++) {
-            fieldInput.dpUv[k] = Math.hypot(fxA * data[a + 10 + k] + fxB * data[b + 10 + k] + fxD * data[d + 10 + k], fyA * data[a + 10 + k] + fyB * data[b + 10 + k] + fyD * data[d + 10 + k]);
+            const uxk = fxA * data[a + 10 + k] + fxB * data[b + 10 + k] + fxD * data[d + 10 + k];
+            const uyk = fyA * data[a + 10 + k] + fyB * data[b + 10 + k] + fyD * data[d + 10 + k];
+            if (wantBl) fieldInput.dpUv[k] = Math.hypot(uxk, uyk);
+            if (wantPom) { pomD[6 + k] = uxk; pomD[8 + k] = uyk; }
           }
         }
         const cover = shade(item, copy, kind, isBack, x, y, noDepth ? nearZ : distance, hasT);

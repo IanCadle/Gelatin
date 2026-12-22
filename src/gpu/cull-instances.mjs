@@ -662,7 +662,8 @@ export class InstanceCuller {
       if (it.sk || it.uniforms || it.back || it.noBundle || !it.n) continue;
       if (!/^p(O|C|D)(CW)?$/.test(it.pipe)) continue;
       const look = it.r?.material?.look;
-      if (look && (look.polygonOffset || look.depthWrite === false || look.colorWrite === false || look.stencil || look.depthTest === false || (look.blending && look.blending !== 'normal') || look.blend)) continue;
+      if (look && (look.polygonOffset || look.depthWrite === false || look.colorWrite === false || look.stencil || look.depthTest === false || look.relief === 'pom' || look.fieldGraph?.relief === 'pom' || (look.blending && look.blending !== 'normal') || look.blend)) continue;
+      if (it.n > 1 && it.r?.group?.records?.some((rec) => rec.material?.look?.relief === 'pom' || rec.material?.look?.fieldGraph?.relief === 'pom')) continue;
       eligible.push({ item: it, base: total, count: it.n });
       this._culledSet.add(it);
       total += it.n;
@@ -987,7 +988,7 @@ export class InstanceCuller {
     const pickPipe = (b) => {
       const it = b.item, look = it.r?.material?.look;
       if ((((it.layerMask ?? 1) >>> 0) & camMask) === 0) return null;
-      if (look?.depthWrite === false || look?.depthTest === false) return null;
+      if (look?.depthWrite === false || look?.depthTest === false || look?.relief === 'pom' || look?.fieldGraph?.relief === 'pom' || (it.n > 1 && it.r?.group?.records?.some((rec) => rec.material?.look?.relief === 'pom' || rec.material?.look?.fieldGraph?.relief === 'pom'))) return null;
       if (ex && it.r && (ex.has(it.r.id) || (it.r.parent && ex.has(it.r.parent.id)) || (it.n > 1 && it.r.group?.records?.every((x) => x.visible === false || ex.has(x.id) || (x.parent && ex.has(x.parent.id)))))) return null;
       const clip = hasGlobalClip || Boolean(look?.clipPlanes?.length > 0 || (it.n > 1 && it.r?.group?.records?.some((rec) => rec.material?.look?.clipPlanes?.length > 0)));
       return this.getDepthPipeline(it.pipe, clip, pipes);
