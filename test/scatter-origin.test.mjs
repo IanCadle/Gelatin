@@ -14,8 +14,8 @@ async function open(t) {
     {pos: [290, 269, -310], scale: .85, tint: [.3, .5, .7]},
     {pos: [3.125, 1, -8], scale: 2, tint: [.75, 1, .25]},
   ]);
-  scene.addScatter('near', shape, {}, records, 2, {maxDistance: 30});
-  scene.addScatter('far', shape, {}, records, 2, {});
+  scene.addScatter('near', shape, {}, records, 2, {rangeFromOrigin: true, maxDistance: 30});
+  scene.addScatter('far', shape, {}, records, 2, {rangeFromOrigin: true, minDistance: 30});
   const r = new WebGpuCinemaRenderer({msaa: 1, shadows: true, ssao: false});
   await r.init(canvas());
   t.after(() => r.dispose());
@@ -40,6 +40,7 @@ test('scatter visibility, shadows and draw/pick records share the camera origin 
   assert.deepEqual([...w.rteOrigin], [256, 256, -512]);
   for (const s of [a, b]) {
     assert.deepEqual(read(s), [34, 13, 202]);
+    assert.deepEqual([...s.cullF.slice(28, 31)], [33, 14, 211]);
     assert.equal(s.cullGroup.entries[1].resource.buffer, s.records);
     assert.equal(s.shadowGroup.entries[0].resource.buffer, s.records);
     assert.equal(s.drawGroup.entries[0].resource.buffer, s.records);

@@ -21,14 +21,14 @@ export const SKIN_H = `struct VertexInSkinned{@location(0)position:vec3f,@locati
 fn evSk(v:VertexInSkinned,vi:u32)->SkG{return evSkCore(v.position,v.normal,v.tangent,v.joints,v.weights,vi);}`;
 
 export const SHADOW_SKINNED_WGSL = `${SHD_H}${SKIN_G1}${SKIN_H}@vertex fn vs_shadow_mesh_skinned(v:VertexInSkinned,@builtin(vertex_index)vi:u32,@builtin(instance_index)ii:u32)->ShO{let n=instances[ii];if((n.ids.z&1u)==0u){return ShO(vec4f(2.0,2.0,2.0,1.0),v.uv,0u,v.uv1);}let m=materials[n.ids.y];let sg=evSk(v,vi);let wp=wSway(xPos(n,sg.pos),v.attr.z,m.windFlags.x,m.windFlags.y,f32(n.ids.w&1023u)*0.001,u_frame);return ShO(shC(wp),v.uv,n.ids.y,v.uv1);}`;
-export const SHADOW_SCATTER_WGSL = `${SHD_H}${SCATTER_WGSL}@group(1)@binding(0)var<storage,read>scatterRecords:array<CompactScatterRecord>;${V_COL}@vertex fn vs_shadow_scatter(v:VertexInCol,@builtin(instance_index)ii:u32)->ShO{let r=scatterRecords[ii];let mid=r.packed.z>>16u;let m=materials[mid];return ShO(shC(scWp(r,uScQ(r),v.position,v.attr.z,m,u_frame)),v.uv,mid,v.uv1);}`;
+export const SHADOW_SCATTER_WGSL = `${SHD_H}${SCATTER_WGSL}@group(1)@binding(0)var<storage,read>scatterRecords:array<CompactScatterRecord>;${V_COL}@vertex fn vs_shadow_scatter(v:VertexInCol,@builtin(instance_index)ii:u32)->ShO{let r=scatterRecords[ii];let mid=r.packed.z>>16u;let m=materials[mid];return ShO(shC(scWp(r,uScQ(r),v.position,v.attr,m,u_frame)),v.uv,mid,v.uv1);}`;
 export const SHADOW_SCATTER_RANGE_WGSL = SHADOW_SCATTER_WGSL
   .replace('@vertex', 'struct CU{planes:array<vec4f,6>,params:vec4u,cam:vec4f,bnd:vec4f};@group(1)@binding(1)var<uniform>u_cull:CU;@vertex')
-  .replace('let mid=', 'if(u_cull.cam.w>0.0&&distance(r.posScale.xyz+qRot(uScQ(r),u_cull.bnd.xyz*abs(r.posScale.w)),u_cull.cam.xyz)>u_cull.cam.w+max(u_cull.bnd.w*abs(r.posScale.w),0.25)){return ShO(vec4f(2.0,2.0,2.0,1.0),v.uv,0u,v.uv1);}let mid=');
+  .replace('let mid=', 'let nearCut=bitcast<f32>(u_cull.params.y);let offset=r.posScale.xyz-u_cull.cam.xyz;let d2=dot(offset,offset);if(d2<nearCut*nearCut||(u_cull.params.z!=0u&&u_cull.cam.w>0.0&&d2>=u_cull.cam.w*u_cull.cam.w)){return ShO(vec4f(2.0,2.0,2.0,1.0),v.uv,0u,v.uv1);}if(u_cull.params.z==0u){if(u_cull.cam.w>0.0&&distance(r.posScale.xyz+qRot(uScQ(r),u_cull.bnd.xyz*abs(r.posScale.w)),u_cull.cam.xyz)>u_cull.cam.w+max(u_cull.bnd.w*abs(r.posScale.w),0.25)){return ShO(vec4f(2.0,2.0,2.0,1.0),v.uv,0u,v.uv1);}}let mid=');
 
 const PBR_SK_VS = `@vertex fn vs_pbr_mesh_skinned(v:VertexInSkinned,@builtin(vertex_index)vi:u32,@builtin(instance_index)ii:u32)->MeshVsOut{let n=instances[ii];if((n.ids.z&1u)==0u){return MeshVsOut(vec4f(2.0,2.0,2.0,1.0),vec3f(0.0),vec3f(0.0,1.0,0.0),v.uv,v.attr,vec3f(0.0),0u,0u,0.0,v.vCol,v.uv1,vec4f(0.0));}let m=materials[n.ids.y];let sg=evSk(v,vi);let wp=wSway(xPos(n,sg.pos),v.attr.z,m.windFlags.x,m.windFlags.y,f32(n.ids.w&1023u)*0.0009765625,u_frame);let lc=vec3f(-sg.pos.z,0.0,sg.pos.x);let isd=select(-2.0,0.0,(n.ids.z&4u)!=0u);var wt=vec4f(0.0);if(G4_KHR_EXT){wt=xTan(n,sg.tan);}return MeshVsOut(u_frame.viewProj*vec4f(wp,1.0),wp,xNrm(n,sg.norm),v.uv,v.attr,vec3f(dot(n.m0.xyz,lc),dot(n.m1.xyz,lc),dot(n.m2.xyz,lc)),n.ids.y,n.ids.w,isd,v.vCol,v.uv1,wt);}`;
 const SC_TINT_WGSL = `fn scTint(w:u32)->vec3f{if((w&0x80000000u)==0u){return vec3f(1.0);}let c=vec3f(f32((w>>26u)&31u),f32((w>>21u)&31u),f32((w>>16u)&31u))*(1.0/31.0);return select(pow((c+vec3f(0.055))/1.055,vec3f(2.4)),c*(1.0/12.92),c<=vec3f(0.04045));}`;
-const PBR_SC_VS = `${V_COL}${SC_TINT_WGSL}@vertex fn vs_pbr_scatter(v:VertexInCol,@builtin(instance_index)ii:u32)->MeshVsOut{let ri=visibleIndices[ii];let r=scatterRecords[ri];let q=uScQ(r);let mid=r.packed.z>>16u;let m=materials[mid];let wp=scWp(r,q,v.position,v.attr.z,m,u_frame);var wt=vec4f(0.0);if(G4_KHR_EXT){let rt=qRot(q,v.tangent.xyz);wt=vec4f(select(vec3f(0.0),safeNormalize(rt,vec3f(0.0)),dot(rt,rt)>1e-8),v.tangent.w);}let hasT=(r.packed.w&0x80000000u)!=0u;let isd=select(max(f32(r.packed.w&65535u)/65535.0,0.01),0.0,hasT);return MeshVsOut(u_frame.viewProj*vec4f(wp,1.0),wp,safeNormalize(qRot(q,v.normal),vec3f(0.0,1.0,0.0)),v.uv,v.attr,qRot(q,vec3f(-v.position.z,0.0,v.position.x)),mid,(r.packed.z&65535u)+1048576u+(ri&65535u),isd,vec4f(v.vCol.rgb*scTint(r.packed.w),v.vCol.a),v.uv1,wt);}`;
+const PBR_SC_VS = `${V_COL}${SC_TINT_WGSL}@vertex fn vs_pbr_scatter(v:VertexInCol,@builtin(instance_index)ii:u32)->MeshVsOut{let ri=visibleIndices[ii];let r=scatterRecords[ri];let q=uScQ(r);let mid=r.packed.z>>16u;let m=materials[mid];let wp=scWp(r,q,v.position,v.attr,m,u_frame);var wt=vec4f(0.0);if(G4_KHR_EXT){let rt=qRot(q,v.tangent.xyz);wt=vec4f(select(vec3f(0.0),safeNormalize(rt,vec3f(0.0)),dot(rt,rt)>1e-8),v.tangent.w);}let hasT=(r.packed.w&0x80000000u)!=0u;let isd=select(max(f32(r.packed.w&65535u)/65535.0,0.01),0.0,hasT);return MeshVsOut(u_frame.viewProj*vec4f(wp,1.0),wp,safeNormalize(qRot(q,v.normal),vec3f(0.0,1.0,0.0)),v.uv,scSurface(v.attr,m),qRot(q,vec3f(-v.position.z,0.0,v.position.x)),mid,(r.packed.z&65535u)+1048576u+(ri&65535u),isd,vec4f(v.vCol.rgb*scTint(r.packed.w),v.vCol.a),v.uv1,wt);}`;
 
 // Group 0 (`mainScene`) binds 12 sampled textures in fragment stage; WebGPU 1.0 baseline maxSampledTexturesPerShaderStage is 16.
 const GROUP0_SAMPLED_TEXTURES = 12;
@@ -215,6 +215,83 @@ export const PBR_MESH_SKINNED_WGSL = `${COMMON_WGSL}${PBR_GROUP0_BINDINGS_WGSL}$
 export const PBR_SCATTER_WGSL = `${COMMON_WGSL}${PBR_GROUP0_BINDINGS_WGSL}${G1_SC}${PBR_FS}${PBR_SC_VS}`;
 export const PBR_SCATTER_DIRECT_WGSL = `${COMMON_WGSL}${PBR_GROUP0_BINDINGS_WGSL}${G1_SC}${PBR_FS_DIRECT}${PBR_SC_VS}`;
 
+// Two-sided, diffuse canopy scattering. Keep the supplied bent normal on both
+// faces, use directional transmission, filtered opacity, cascaded sun shadows
+// and air perspective. This is opt-in for simple non-metallic vegetation only.
+const LEAF_FS = `
+${EVAL_CLIP_WGSL.replace('fn evalClip(', 'fn leafClip(')}
+var<private> leafCoverage:f32=1.;
+fn leafLight(i:MeshVsOut)->vec4f{
+ let m=materials[i.materialId];
+ let dx=dpdx(i.worldPos);let dy=dpdy(i.worldPos);
+ let us=max(.001,m.texMapping.y);
+ let coord=TexUv(i.uv*us,dpdx(i.uv)*us*.72,dpdy(i.uv)*us*.72);
+ let flags=u32(round(m.windFlags.w));
+ let mask=u32(round(m.windFlags.z));
+ if(G4_CLIP&&leafClip(i.worldPos,mask,u_frame)){discard;}
+ var sampleColor=vec4f(1.);
+ if(m.texMapping.x>=0.){
+   sampleColor=sampA((flags&16u)!=0u,u32(round(m.texMapping.x)),coord);
+   leafCoverage=clamp(.5+2.1*(sampleColor.a*i.vCol.a-m.optics.w),0.,1.);
+   if(leafCoverage<.125){discard;}
+ }
+ if(i.attr.z<0.){
+   leafCoverage*=1.+i.attr.z;
+   if(leafCoverage<.125){discard;}
+ }
+ let n=safeNormalize(i.worldNorm,vec3f(0.,1.,0.));
+ let sun=u_frame.sunDirPower;
+ let cosine=dot(n,sun.xyz);
+ var shadow=1.;
+ if(i.instSeed>=-0.0005){
+   let footprint=smoothstep(.000018,.00009,max(dot(dx,dx),dot(dy,dy)));
+   if(footprint>0.&&u_frame.shadowCascade.w<0.){
+     let delta=i.worldPos.xz-u_frame.shadowCascade.yz;
+     let extent=u_frame.shadowCascade.w*u_frame.shadowCascade.w;
+     var local=1.-smoothstep(.483*extent,extent,dot(delta,delta));
+     var visibility=1.;
+     if(local>.001){
+       let p=u_frame.shadowViewProj0*vec4f(i.worldPos+n*u_frame.shadowParams.y,1.);
+       let tex=p.xy*vec2f(.5,-.5)+.5;
+       local*=1.-smoothstep(.84,.992,max(abs(p.x),abs(p.y)));
+       visibility=textureSampleCompareLevel(shadowMap,shadowSampler,cUv(tex),0,clamp(p.z-u_frame.shadowParams.z,0.,1.));
+     }
+     var distant=1.;
+     if(local<.999&&u_frame.shadowCascade.x<0.){distant=landscapeVis(i.worldPos,n,false);}
+     shadow=mix(1.,mix(distant,visibility,local),u_frame.shadowParams.w);
+     if(footprint<1.){shadow=mix(evSh(i.worldPos,n,i.clip.xy,dx,dy),shadow,footprint);}
+   }else{shadow=evSh(i.worldPos,n,i.clip.xy,dx,dy);}
+ }
+ var indirect=mix(u_frame.groundFog.rgb*.60,u_frame.skyZenith.rgb,clamp(.46+n.y*.44,0.,1.))*u_frame.sunColorAmb.w;
+ if(u_frame.hdriParams.w>.25){
+   indirect=textureSampleLevel(hdriIrrTex,hdriSampler,hdriUv(n,u_frame.hdriParams.y),0.).rgb*u_frame.hdriParams.x;
+ }
+ let viewDir=safeNormalize(u_frame.camPosTime.xyz-i.worldPos,n);
+ let forward=pow(max(dot(-viewDir,sun.xyz),0.),4.);
+ let through=vec3f(.88,1.,.43)*max(0.,-cosine)*(.32+.66*forward);
+ let flux=u_frame.sunColorAmb.rgb*(sun.w*INV_PI*shadow);
+ let gloss=.04*pow(max(dot(reflect(-sun.xyz,n),viewDir),0.),18.)*max(0.,cosine);
+ let direct=flux*(.08+.84*max(0.,cosine)+through);
+ let base=i.vCol.rgb*m.baseColorRough.rgb*sampleColor.rgb;
+ let lit=flux*gloss+base*(indirect+direct)+m.emissiveStrength.rgb*m.emissiveStrength.w;
+ let color=applyAerialFog(lit,i.worldPos,u_frame);
+ return vec4f(color,select(.48,14.,u_frame.postParams.x>.001));
+}
+struct LeafSamples { @location(0) color:vec4f, @builtin(sample_mask) coverage:u32 }
+@fragment fn fs_leaf4(i:MeshVsOut)->LeafSamples{
+ let color=leafLight(i);
+ let masks=array<u32,5>(0u,1u,9u,13u,15u);
+ return LeafSamples(color,masks[u32(round(4.*leafCoverage))]);
+}
+@fragment fn fs_leaf(i:MeshVsOut)->@location(0)vec4f{
+ let color=leafLight(i);if(leafCoverage<.5){discard;}return color;
+}
+@fragment fn fs_leaf_direct(i:MeshVsOut)->@location(0)vec4f{
+ return vec4f(directTm(leafLight(i).rgb,i.clip.xy,u_frame.viewport.zw,u_frame.renderParams.x,u_frame.renderParams.w,(u_frame.modeParams.w>>24u)&3u),1.);
+}`;
+export const LEAF_SCATTER_WGSL = PBR_SCATTER_WGSL.replace('scSurface(v.attr,m)',
+  'scCoverage(r,v.attr,m,u_frame.camPosTime.xyz,scSurface(v.attr,m))') + LEAF_FS;
+
 export function buildCustomFieldPbrWgsl(fieldWgsl, mode = 'mesh', opts = {}) {
   const m = mode === true ? 'skinned' : mode === false ? 'mesh' : (mode || 'mesh');
   const s = String(fieldWgsl || ''), hIn = /\bstruct\s+G4FieldInput\b/.test(s), hOut = /\bstruct\s+G4MaterialOut\b/.test(s);
@@ -285,7 +362,7 @@ export function buildCustomFieldPbrWgsl(fieldWgsl, mode = 'mesh', opts = {}) {
     : `let fvi=G4FieldVertexIn(sg.pos,sg.norm,sg.tan,v.uv,u_frame.camPosTime.w,u_frame.timeInfo.x,f32(ii),v.vCol);${vtxCall}let dp=sg.pos+fvo.positionOffset;let wp=wSway(xPos(n,dp),v.attr.z,m.windFlags.x,m.windFlags.y,f32(n.ids.w&1023u)*0.0009765625,u_frame);let wn=xNrm(n,fvo.vertexNormal);let lpOut=dp;`}let lc=vec3f(-sg.pos.z,0.0,sg.pos.x);let isd=select(-2.0,0.0,(n.ids.z&4u)!=0u);var wt=vec4f(0.0);if(${tanGuard}){wt=xTan(n,sg.tan);}return MeshVsOut(u_frame.viewProj*vec4f(wp,1.0),wp,wn,v.uv,v.attr,vec3f(dot(n.m0.xyz,lc),dot(n.m1.xyz,lc),dot(n.m2.xyz,lc)),n.ids.y,n.ids.w,isd,v.vCol,v.uv1,wt${needLocal ? ',lpOut' : ''}${needVScalar ? ',0.0' : ''});}`;
   const displacedScatterVs = `${V_COL}${SC_TINT_WGSL}@vertex fn vs_pbr_scatter(v:VertexInCol,@builtin(instance_index)ii:u32)->MeshVsOut{let ri=visibleIndices[ii];let r=scatterRecords[ri];let q=uScQ(r);let mid=r.packed.z>>16u;let m=materials[mid];${vtxWorld
     ? `let bp=r.posScale.xyz+qRot(q,v.position*r.posScale.w);let bn=safeNormalize(qRot(q,v.normal),vec3f(0.0,1.0,0.0));let rt0=qRot(q,v.tangent.xyz);let bt=vec4f(select(vec3f(0.0),safeNormalize(rt0,vec3f(0.0)),dot(rt0,rt0)>1e-8),v.tangent.w);let fvi=G4FieldVertexIn(bp,bn,bt,v.uv,u_frame.camPosTime.w,u_frame.timeInfo.x,f32(ri),v.vCol);${vtxCall}let sd=f32(r.packed.w&65535u)/65535.0;let bd=select(f32(r.packed.w>>16u)*(1.0/32767.0),0.0,(r.packed.w&0x80000000u)!=0u);let wp=wSway(bp+fvo.positionOffset,max(v.attr.z,bd*clamp(v.position.y*0.25,0.0,1.0)),max(m.windFlags.x,0.14*bd),m.windFlags.y,sd,u_frame);let wn=safeNormalize(fvo.vertexNormal,bn);let lpOut=v.position;`
-    : `let fvi=G4FieldVertexIn(v.position,v.normal,v.tangent,v.uv,u_frame.camPosTime.w,u_frame.timeInfo.x,f32(ri),v.vCol);${vtxCall}let dp=v.position+fvo.positionOffset;let wp=scWp(r,q,dp,v.attr.z,m,u_frame);let wn=safeNormalize(qRot(q,fvo.vertexNormal),vec3f(0.0,1.0,0.0));let lpOut=dp;`}var wt=vec4f(0.0);if(${tanGuard}){let rt=qRot(q,v.tangent.xyz);wt=vec4f(select(vec3f(0.0),safeNormalize(rt,vec3f(0.0)),dot(rt,rt)>1e-8),v.tangent.w);}let hasT=(r.packed.w&0x80000000u)!=0u;let isd=select(max(f32(r.packed.w&65535u)/65535.0,0.01),0.0,hasT);return MeshVsOut(u_frame.viewProj*vec4f(wp,1.0),wp,wn,v.uv,v.attr,qRot(q,vec3f(-v.position.z,0.0,v.position.x)),mid,(r.packed.z&65535u)+1048576u+(ri&65535u),isd,vec4f(v.vCol.rgb*scTint(r.packed.w),v.vCol.a),v.uv1,wt${needLocal ? ',lpOut' : ''}${needVScalar ? ',0.0' : ''});}`;
+    : `let fvi=G4FieldVertexIn(v.position,v.normal,v.tangent,v.uv,u_frame.camPosTime.w,u_frame.timeInfo.x,f32(ri),v.vCol);${vtxCall}let dp=v.position+fvo.positionOffset;let wp=scWp(r,q,dp,v.attr,m,u_frame);let wn=safeNormalize(qRot(q,fvo.vertexNormal),vec3f(0.0,1.0,0.0));let lpOut=dp;`}var wt=vec4f(0.0);if(${tanGuard}){let rt=qRot(q,v.tangent.xyz);wt=vec4f(select(vec3f(0.0),safeNormalize(rt,vec3f(0.0)),dot(rt,rt)>1e-8),v.tangent.w);}let hasT=(r.packed.w&0x80000000u)!=0u;let isd=select(max(f32(r.packed.w&65535u)/65535.0,0.01),0.0,hasT);return MeshVsOut(u_frame.viewProj*vec4f(wp,1.0),wp,wn,v.uv,scSurface(v.attr,m),qRot(q,vec3f(-v.position.z,0.0,v.position.x)),mid,(r.packed.z&65535u)+1048576u+(ri&65535u),isd,vec4f(v.vCol.rgb*scTint(r.packed.w),v.vCol.a),v.uv1,wt${needLocal ? ',lpOut' : ''}${needVScalar ? ',0.0' : ''});}`;
   const patchBaseVs = (code, lpExpr, isMesh) => {
     let out = code;
     if (needTan) out = out.replace('if(G4_KHR_EXT){', 'if(true||G4_KHR_EXT){');
@@ -482,9 +559,11 @@ fn cs_tile_light_masks(@builtin(global_invocation_id)gid:vec3u){
 export const CULL_COMPUTE_WGSL = `struct CompactScatterRecord{posScale:vec4f,packed:vec4u};struct CU{planes:array<vec4f,6>,params:vec4u,cam:vec4f,bnd:vec4f};
 @group(0)@binding(0)var<uniform>u:CU;@group(0)@binding(1)var<storage,read>sr:array<CompactScatterRecord>;@group(0)@binding(2)var<storage,read_write>vi:array<u32>;@group(0)@binding(3)var<storage,read_write>da:array<atomic<u32>>;
 @compute @workgroup_size(64,1,1)fn cs_cull_scatter(@builtin(global_invocation_id)g:vec3u){let ix=g.x;if(ix>=u.params.x){return;}let r=sr[ix];let sc=abs(r.posScale.w);if(sc<=1e-5){return;}
+let nearCut=bitcast<f32>(u.params.y);let offset=r.posScale.xyz-u.cam.xyz;let d2=dot(offset,offset);
+if(d2<nearCut*nearCut||(u.params.z!=0u&&u.cam.w>0.0&&d2>=u.cam.w*u.cam.w)){return;}
 let q0=vec4f(unpack2x16snorm(r.packed.x),unpack2x16snorm(r.packed.y));let ql=dot(q0,q0);let q=select(vec4f(0.0,0.0,0.0,1.0),q0*inverseSqrt(ql),ql>1e-8);
 let bv=u.bnd.xyz*sc;let qt=2.0*cross(q.xyz,bv);let wc=r.posScale.xyz+bv+q.w*qt+cross(q.xyz,qt);let wr=max(u.bnd.w*sc,0.25);
-if(u.cam.w>0.0){let df=wc-u.cam.xyz;if(dot(df,df)>(u.cam.w+wr)*(u.cam.w+wr)){return;}}
+if(u.params.z==0u&&u.cam.w>0.0){let df=wc-u.cam.xyz;if(dot(df,df)>(u.cam.w+wr)*(u.cam.w+wr)){return;}}
 for(var p=0u;p<6u;p++){if(dot(u.planes[p].xyz,wc)+u.planes[p].w<-wr){return;}}vi[atomicAdd(&da[1],1u)]=ix;}`;
 
 export const PICK_HDR = `${COMMON_WGSL}${EVAL_CLIP_WGSL}${G0_FM}@group(0)@binding(2)var albedoTex:texture_2d_array<f32>;@group(0)@binding(3)var texSampler:sampler;@group(0)@binding(4)var extAlbedoTex:texture_2d_array<f32>;@group(0)@binding(5)var<storage,read>matExt:array<vec4f>;`;
@@ -495,7 +574,7 @@ ${MAT_UV_WGSL}
 
 export const PICK_MESH_WGSL = `${PICK_HDR}${G1_I}${V_COL}${PICK_TAIL}@vertex fn vs_pick_mesh(v:VertexInCol,@builtin(instance_index)ii:u32)->PO{let n=instances[ii];if((n.ids.z&1u)==0u){return PO(vec4f(2.0,2.0,2.0,1.0),0u,v.uv,0u,0.0,v.uv1,vec3f(0.0));}let m=materials[n.ids.y];let wp=wSway(xPos(n,v.position),v.attr.z,m.windFlags.x,m.windFlags.y,f32(n.ids.w&1023u)*0.0009765625,u_frame);return PO(u_frame.viewProj*vec4f(wp,1.0),n.ids.w,v.uv,n.ids.y,v.vCol.a,v.uv1,wp);}`;
 export const PICK_SKINNED_WGSL = `${PICK_HDR}${SKIN_G1}${SKIN_H}${PICK_TAIL}@vertex fn vs_pick_mesh_skinned(v:VertexInSkinned,@builtin(vertex_index)vi:u32,@builtin(instance_index)ii:u32)->PO{let n=instances[ii];if((n.ids.z&1u)==0u){return PO(vec4f(2.0,2.0,2.0,1.0),0u,v.uv,0u,0.0,v.uv1,vec3f(0.0));}let m=materials[n.ids.y];let sg=evSk(v,vi);let wp=wSway(xPos(n,sg.pos),v.attr.z,m.windFlags.x,m.windFlags.y,f32(n.ids.w&1023u)*0.0009765625,u_frame);return PO(u_frame.viewProj*vec4f(wp,1.0),n.ids.w,v.uv,n.ids.y,v.vCol.a,v.uv1,wp);}`;
-export const PICK_SCATTER_WGSL = `${PICK_HDR}${G1_SC}${V_COL}${PICK_TAIL}@vertex fn vs_pick_scatter(v:VertexInCol,@builtin(instance_index)ii:u32)->PO{let ri=visibleIndices[ii];let r=scatterRecords[ri];let mid=r.packed.z>>16u;let wp=scWp(r,uScQ(r),v.position,v.attr.z,materials[mid],u_frame);return PO(u_frame.viewProj*vec4f(wp,1.0),(r.packed.z&65535u)+1048576u+(ri&65535u),v.uv,mid,v.vCol.a,v.uv1,wp);}`;
+export const PICK_SCATTER_WGSL = `${PICK_HDR}${G1_SC}${V_COL}${PICK_TAIL}@vertex fn vs_pick_scatter(v:VertexInCol,@builtin(instance_index)ii:u32)->PO{let ri=visibleIndices[ii];let r=scatterRecords[ri];let mid=r.packed.z>>16u;let wp=scWp(r,uScQ(r),v.position,v.attr,materials[mid],u_frame);return PO(u_frame.viewProj*vec4f(wp,1.0),(r.packed.z&65535u)+1048576u+(ri&65535u),v.uv,mid,v.vCol.a,v.uv1,wp);}`;
 
 // Clip-aware shadow shaders: used lazily ONLY when scene or material clip planes are active so sunlight enters cross-sections!
 const SHD_CLIP_H = `${COMMON_WGSL}${EVAL_CLIP_WGSL}${G0_FM}@group(0)@binding(2)var albedoTex:texture_2d_array<f32>;@group(0)@binding(3)var texSampler:sampler;@group(0)@binding(4)var<uniform>u_cascade:vec4u;@group(0)@binding(5)var<uniform>localShadowMats:array<mat4x4f,12>;@group(0)@binding(6)var extAlbedoTex:texture_2d_array<f32>;@group(0)@binding(7)var<storage,read>matExt:array<vec4f>;
@@ -677,6 +756,8 @@ export function registerExtraDescribed(described, args) {
     pSTrCW: rp(plPS, PBR_MESH_SKINNED_WGSL, 'vs_pbr_mesh_skinned', 'fs_pbr_blend', { vb: vbSC, c: 'back', ff: 'cw', t: hdrBl, ds: dsR, m: 0 }),
     pSTrDS: rp(plPS, PBR_MESH_SKINNED_WGSL, 'vs_pbr_mesh_skinned', 'fs_pbr_blend', { vb: vbSC, t: hdrBl, ds: dsR, m: 0 }),
     pSTrDSCW: rp(plPS, PBR_MESH_SKINNED_WGSL, 'vs_pbr_mesh_skinned', 'fs_pbr_blend', { vb: vbSC, ff: 'cw', t: hdrBl, ds: dsR, m: 0 }),
+    pScLeaf: rp(plPSc, LEAF_SCATTER_WGSL, 'vs_pbr_scatter', args.msaa === 4 ? 'fs_leaf4' : 'fs_leaf', { vb: vbC, ds: dsM, m: 1 }),
+    pScLeafDirect: rp(plPSc, LEAF_SCATTER_WGSL, 'vs_pbr_scatter', 'fs_leaf_direct', { vb: vbC, t: swapT, ds: dsM, m: 1 }),
     pScO: rp(plPSc, PBR_SCATTER_WGSL, 'vs_pbr_scatter', 'fs_pbr', { vb: vbC, c: 'back', ds: dsM, m: 1 }),
     pScC: rp(plPSc, PBR_SCATTER_WGSL, 'vs_pbr_scatter', 'fs_pbr_cutout', { vb: vbC, ds: dsM, m: 1 }),
     pScD: rp(plPSc, PBR_SCATTER_WGSL, 'vs_pbr_scatter', 'fs_pbr', { vb: vbC, ds: dsM, m: 1 }),

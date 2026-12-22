@@ -73,29 +73,44 @@ export function runScatterAndClusterOp(r, enc, eye, w, s, pipes, bg, maxUniformL
       const p = enc.beginComputePass({ label: 'cluster-lights' }); p.setPipeline(sortLights); p.setBindGroup(0, bg.cl); p.dispatchWorkgroups(Math.ceil(clusterCount / 64), 1, 1); p.end();
     }
   }
-  const hasScatter = w.scatter.some((sc) => !sc.hidden);
+  // A reflection often uses just one visibility layer. Indirect
+  // commands for other colour layers are never read on this pass.
+  // Preserve the ranges consumed by the dedicated shadow pass.
+  const mask = r._activeLayerMask ?? 1;
+  const needsCull = (sc) => !sc.hidden && (sc.castShadow || ((sc.layerMask ?? 1) & mask) !== 0);
+  const hasScatter = w.scatter.some(needsCull);
   if (!hasScatter) return;
   const cull = pipes.use('cull'), sn = r._scSnap;
-  const scChanged = !r._scValid || sn[0] !== w.scatterVersion || sn[1] !== w.scatter.length
+  const scChanged = !r._scValid || r._scMask !== mask || sn[0] !== w.scatterVersion || sn[1] !== w.scatter.length
     || Math.abs(sn[2] - svp[0]) > 1e-4 || Math.abs(sn[3] - svp[1]) > 1e-4 || Math.abs(sn[4] - svp[2]) > 1e-4
     || Math.abs(sn[5] - svp[5]) > 1e-4 || Math.abs(sn[6] - svp[6]) > 1e-4 || Math.abs(sn[7] - svp[9]) > 1e-4
     || Math.abs(sn[8] - svp[10]) > 1e-4 || Math.abs(sn[9] - svp[12]) > 1e-3 || Math.abs(sn[10] - svp[13]) > 1e-3
     || Math.abs(sn[11] - svp[14]) > 1e-3 || Math.abs(sn[12] - eye[0]) > 1e-3 || Math.abs(sn[13] - eye[1]) > 1e-3 || Math.abs(sn[14] - eye[2]) > 1e-3;
   if (!cull || scChanged) {
+    const atlas = w.scatterCullAtlas;
     for (const c of w.scatter) {
       if (c.hidden) continue;
-      r._cullF.set(r._frustum, 0);
-      r._cullI[24] = c.count; r._cullI[25] = c.mesh.count; r._cullI[26] = c.mesh.firstIndex; r._cullI[27] = c.mesh.baseVertex;
-      r._cullF[28] = eye[0]; r._cullF[29] = eye[1]; r._cullF[30] = eye[2]; r._cullF[31] = c.maxDistance;
-      r._cullF[32] = c.mesh.bounds.center[0]; r._cullF[33] = c.mesh.bounds.center[1]; r._cullF[34] = c.mesh.bounds.center[2]; r._cullF[35] = c.mesh.bounds.radius;
-      d.queue.writeBuffer(c.cull, 0, r._cullData);
+      const f = c.cullF ?? r._cullF, i = c.cullI ?? r._cullI;
+      f.set(r._frustum, 0);
+      // Indirect draw arguments are already in drawReset. Reuse the spare CU lanes for instance LOD.
+      i[24] = c.count; f[25] = c.minDistance ?? 0; i[26] = c.rangeFromOrigin ? 1 : 0; i[27] = 0;
+      f[28] = eye[0]; f[29] = eye[1]; f[30] = eye[2]; f[31] = c.maxDistance;
+      f[32] = c.mesh.bounds.center[0]; f[33] = c.mesh.bounds.center[1]; f[34] = c.mesh.bounds.center[2]; f[35] = c.mesh.bounds.radius;
+      if (!atlas) {
+        d.queue.writeBuffer(c.cull, 0, r._cullData);
+        r._uploadBytesFrame += r._cullData.byteLength;
+      }
       enc.copyBufferToBuffer(c.drawReset, 0, c.draw, 0, 20);
+    }
+    if (atlas) {
+      d.queue.writeBuffer(atlas.buffer, 0, atlas.data);
+      r._uploadBytesFrame += atlas.data.byteLength;
     }
     if (cull) {
       const p = enc.beginComputePass({ label: 'scatter-cull' }); p.setPipeline(cull);
-      for (const c of w.scatter) if (!c.hidden) { p.setBindGroup(0, c.cullGroup); p.dispatchWorkgroups(Math.ceil(c.count / 64), 1, 1); }
+      for (const c of w.scatter) if (needsCull(c)) { p.setBindGroup(0, c.cullGroup); p.dispatchWorkgroups(Math.ceil(c.count / 64), 1, 1); }
       p.end();
-      sn[0] = w.scatterVersion; sn[1] = w.scatter.length;
+      r._scMask = mask; sn[0] = w.scatterVersion; sn[1] = w.scatter.length;
       sn[2] = svp[0]; sn[3] = svp[1]; sn[4] = svp[2]; sn[5] = svp[5]; sn[6] = svp[6]; sn[7] = svp[9]; sn[8] = svp[10];
       sn[9] = svp[12]; sn[10] = svp[13]; sn[11] = svp[14]; sn[12] = eye[0]; sn[13] = eye[1]; sn[14] = eye[2];
       r._scValid = true;
@@ -1754,7 +1769,7 @@ export function buildTelemetryOp(r, AOV_NAMES, KINDS) {
   if (w?.scatter?.length) {
     for (const sc of w.scatter) {
       instB += (sc.records?.size ?? 0) + (sc.visibleIndices?.size ?? 0) + (sc.drawReset?.size ?? 0)
-        + (sc.draw?.size ?? 0) + (sc.readback?.size ?? 0) + (sc.cull?.size ?? 0);
+        + (sc.draw?.size ?? 0) + (sc.readback?.size ?? 0) + (sc.cullOffset ? 0 : sc.cull?.size ?? 0);
     }
   }
   const otherB = (r._frameBuffer?.size ?? 0) + (r._cascadeBuffer?.size ?? 0) + (r._blurBuffer?.size ?? 0)

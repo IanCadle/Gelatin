@@ -192,7 +192,7 @@ function makeBuilders(device, layouts, msaa, swapFormat, getDdgiWgsl, depthForma
     described[`p${k}Direct`] = rp(plP, PBR_DIRECT_MESH_WGSL, 'vs_pbr_mesh', `${fs}_direct`, { vb: vbC, c: c ?? undefined, ff, t: swapT, ds: dsM, m: fs === 'fs_pbr_cutout' ? 2 : 1 });
   }
 
-  const regArgs = { rp, mod, pl, b, plSh, plP, vbStd: VB_STD, colorUv, vbC, dsSh, dsM, swapT, depthFormat, BLEND };
+  const regArgs = { msaa, rp, mod, pl, b, plSh, plP, vbStd: VB_STD, colorUv, vbC, dsSh, dsM, swapT, depthFormat, BLEND };
   const registerPost = (pm, em) => em.registerPostDescribed(described, pm, regArgs);
   const registerTrans = (tm, em) => em.registerTransDescribed(described, tm, regArgs);
   const registerExtra = (em) => em.registerExtraDescribed(described, regArgs);

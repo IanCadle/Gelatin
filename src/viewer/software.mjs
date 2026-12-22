@@ -574,7 +574,10 @@ export function renderSoftware(input, camera = null, opts = {}) {
   const drawItem = (item, kind, sides, noDepth = false) => {
     const reach = item.maxDistance > 0 ? item.entry.mesh.bounds?.radius ?? 1 : 0;
     for (const copy of item.instances ?? [null]) {
-      if (reach && vec3.dist([copy.matrix[12], copy.matrix[13], copy.matrix[14]], cam.eye) > item.maxDistance + Math.max(reach * Math.hypot(copy.matrix[0], copy.matrix[1], copy.matrix[2]), 0.25)) continue;
+      if (copy && (reach || item.minDistance || item.rangeFromOrigin)) {
+        const d = vec3.dist([copy.matrix[12], copy.matrix[13], copy.matrix[14]], cam.eye);
+        if (d < (item.minDistance ?? 0) || (item.maxDistance > 0 && (item.rangeFromOrigin ? d >= item.maxDistance : d > item.maxDistance + Math.max(reach * Math.hypot(copy.matrix[0], copy.matrix[1], copy.matrix[2]), 0.25)))) continue;
+      }
       draw(item, copy, kind, sides, noDepth);
     }
   };

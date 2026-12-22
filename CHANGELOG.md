@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Opt-in scatter plant options (`rangeFromOrigin`, `minDistance`, `leafLighting`, and material `scatterCollapse`, including stationary world-space coverage transitions) and shared WebGPU scatter cull uniform atlases with layer-filtered culling.
 - Scene snapshots retain scatter visibility masks independently of shadow masks (`layerMask` and `shadowLayerMask`).
 - React now forwards `shadowRefreshMs` directly to the viewer without leaking it onto HTML.
 - Animated skins now preserve cached sun and local shadow passes when their visible meshes cast no shadows. Shared palettes refresh only the layers of visible casters.
