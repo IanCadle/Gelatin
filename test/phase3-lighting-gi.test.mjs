@@ -115,12 +115,7 @@ test('Phase 3: Selectable tone mapping (agx / pbr-neutral / none / extended HDR 
   assert.equal(r.swapFormat, 'rgba16float');
   r.render(CAMERA, 0.016, { force: true });
   assert.equal((r._fU[99] >>> 24) & 3, 2);
-  // TODO(Item 1.2 / F52): setToneMapping('extended') reconfigures the canvas to rgba16float without rebuilding
-  // swapchain pipelines, so post-composite still targets bgra8unorm. Revert this assertion to [] in Item 1.2.
-  assert.deepEqual(log.errors, [
-    'setPipeline (pass "post-composite"): color target 0 format bgra8unorm differs from pass color attachment format rgba16float',
-  ]);
-  log.errors.length = 0;
+  assert.deepEqual(log.errors, []);
 
   // Switch back to AgX
   assert.equal(r.setToneMapping('agx'), true);

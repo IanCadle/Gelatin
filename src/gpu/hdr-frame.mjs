@@ -128,17 +128,7 @@ export function makeInlineOceanFallback(device, anisoSmp) {
 }
 
 export function rebuildForStencil(r, kinds) {
-  if (!r.device || r.deviceLost || r.disposed) return;
-  const w = r.width, h = r.height;
-  r._destroyCaches();
-  r._pipes = r._makePipes(r._pipes?.layouts ?? null);
-  if (r._stencilActive) r._pipes.start(['dCopy1x', 'dCopyToTd']);
-  r._freeTargets(); r.width = r.height = 0; r.resize(w, h);
-  if (r._world) {
-    r._world.layouts = r._pipes.layouts; r._pipes.traits = r._world.traits;
-    r._pipes.simpleFlags = r._computeSimpleFlags(r._world); r._world.regroup();
-  }
-  for (const kind of kinds) for (const { desc } of [...r._passes[kind].values()]) r._addPass(kind, desc);
+  return r._op?.('rebuildForStencilOp', kinds);
 }
 
 function compositePipe(pipes, format) {

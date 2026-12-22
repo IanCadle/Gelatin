@@ -409,20 +409,70 @@ export function getFrameGraphTargetsOp(r) {
   };
 }
 
-export function rebuildForMsaaOp(r, nextMsaa, kinds) {
-  if (r._settings.msaa === nextMsaa) return;
-  r._settings.msaa = nextMsaa;
+export function rebuildForStateOp(r, kinds, { startStencilCopy = false } = {}) {
   if (!r.device || r.deviceLost || r.disposed) return;
   const w = r.width, h = r.height;
+  const hadH = Boolean(r._rt.h), hadTransDepth = Boolean(r._rt.td);
+  const lists = r._world?.lists;
+  const hadSeeThrough = Boolean(lists && (lists.water.length + lists.glass.length + lists.blend.length + (lists.wboit?.length ?? 0) + (lists.overlay?.length ?? 0) > 0));
+  const savedMirrors = r._planarMirrors, savedCookies = r._lightCookies, savedCookiesMod = r._lightCookiesMod;
+  if (savedMirrors) r._cacheRegistry.delete(savedMirrors);
+  if (savedCookies) r._cacheRegistry.delete(savedCookies);
   r._destroyCaches();
+  r._planarMirrors = savedMirrors; r._lightCookies = savedCookies; r._lightCookiesMod = savedCookiesMod;
   r._pipes = r._makePipes(r._pipes?.layouts ?? null);
+  if (startStencilCopy && r._stencilActive) r._pipes.start(['dCopy1x', 'dCopyToTd']);
   r._freeTargets(); r.width = r.height = 0; r.resize(w, h);
+  if (hadH || hadSeeThrough || hadTransDepth) r._ensureOptionalTargets(hadH, hadSeeThrough, hadTransDepth);
   if (r._world) {
     r._world.layouts = r._pipes.layouts; r._pipes.traits = r._world.traits;
     r._pipes.simpleFlags = r._computeSimpleFlags(r._world); r._world.regroup();
+    for (const s of r._world.scatter) if (s.material?.look?.fieldGraph?.wgsl) r._world.dressScatter(s);
   }
-  for (const kind of kinds) for (const { desc } of [...r._passes[kind].values()]) r._addPass(kind, desc);
+  for (const kind of kinds) {
+    for (const { desc } of [...r._passes[kind].values()]) {
+      if (desc.id !== '__g4_planet_atmo_sky__') r._addPass(kind, desc);
+    }
+  }
   initTimestampProfilerOp(r);
+  const gen = (r._rebuildGen = (r._rebuildGen | 0) + 1);
+  const replay = replayLiveState(r, { sameDevice: true });
+  const job = replay.then(async () => {
+    if (r.disposed || r.deviceLost || r._rebuildGen !== gen) return;
+    if (r._world && r._pipes) {
+      r._world.traits = r._computeSceneTraits(r._world);
+      r._pipes.traits = r._world.traits;
+      r._pipes.simpleFlags = r._computeSimpleFlags(r._world);
+      await r._sync();
+      if (r.disposed || r.deviceLost || r._rebuildGen !== gen) return;
+    }
+    r._ensureOptionalTargets(hadH || r._wantHdr(), hadSeeThrough, hadTransDepth);
+    r._writePost(); r._bind();
+    if (r._world && r._pipes) {
+      const active = r._activeTrimPipes();
+      if (active.length) await r._pipes.ensureTrimmed(active, r._world.traits);
+      if (r._wantHdr()) {
+        const hdrTrim = r._activeTrimPipes(true);
+        if (hdrTrim.length) await r._pipes.ensureTrimmed(hdrTrim, r._world.traits);
+      }
+    }
+    r.opts.onNeedsFrame?.();
+  }).catch((e) => {
+    if (!r.disposed && !r.deviceLost) r._reportWarning('rebuild-replay-failed', e?.message ?? String(e), e);
+  }).finally(() => {
+    if (r._rebuildReady === job) r._rebuildReady = null;
+  });
+  r._rebuildReady = job;
+}
+
+export function rebuildForMsaaOp(r, nextMsaa, kinds) {
+  if (r._settings.msaa === nextMsaa) return;
+  r._settings.msaa = nextMsaa;
+  rebuildForStateOp(r, kinds);
+}
+
+export function rebuildForStencilOp(r, kinds) {
+  rebuildForStateOp(r, kinds, { startStencilCopy: true });
 }
 
 /** Public runtime MSAA switcher (`1 | 4`); disables incompatible TAA when switching to 4x and rebuilds pipelines & custom passes. */
@@ -958,7 +1008,7 @@ function sleepBackoff(r, ms) {
   });
 }
 
-async function replayLiveState(r) {
+async function replayLiveState(r, { sameDevice = false } = {}) {
   const live = r._live;
   if (!live || r.disposed || r.deviceLost) return;
   const jobs = [];
@@ -971,18 +1021,26 @@ async function replayLiveState(r) {
   if (r._worldHasSsss?.()) jobs.push(loadSsssOp(r));
   if (live.clipPlanes) runSetClipPlanes(r, live.clipPlanes);
   if (live.selection?.ids?.length) jobs.push(runSetSelection(r, live.selection.ids, live.selection.opts));
-  if (r._liveTex?.recover) r._liveTex.recover(r.device);
-  if (r._planarMirrors) { r._planarMirrors.rebuild(); r._registerCache(r._planarMirrors); }
+  if (!sameDevice && r._liveTex?.recover) r._liveTex.recover(r.device);
+  if (r._planarMirrors) {
+    if (!sameDevice || r._planarMirrors.disposed) r._planarMirrors.rebuild();
+    else for (const entry of r._planarMirrors.entries.values()) entry.lastFrame = -1;
+    r._registerCache(r._planarMirrors);
+  }
   if (r._lightCookies && r._lightCookiesMod) {
     r._pipes?.setLightExtInjector?.(r._lightCookiesMod.injectLightExtWgsl);
-    r._lightCookies.rebuild(r.device, r._pipes.layouts.lightExt);
+    if (!sameDevice || r._lightCookies.disposed || r._lightCookies.layout !== r._pipes.layouts.lightExt) {
+      r._lightCookies.rebuild(r.device, r._pipes.layouts.lightExt);
+    }
     r._registerCache(r._lightCookies);
+    const bg = r._lightCookies.sync(r._settings.lights, r._settings.environment, r._rteActive ? r._rteOrigin : null, r._world);
+    if (bg) r._bg.lightExt = bg;
     r._lightsDirty = true;
   }
-  if (live.shoreMap || live.oceanIfft) {
+  if ((!sameDevice && (live.shoreMap || live.oceanIfft)) || (live.shoreMap && !r._shoreMap) || (live.oceanIfft && !r._oceanIfft)) {
     jobs.push((async () => {
-      if (live.shoreMap) await r.bakeShoreBathymetry(live.shoreMap.source, live.shoreMap.opts);
-      if (live.oceanIfft) await r.setOceanIfft(live.oceanIfft);
+      if (live.shoreMap && (!sameDevice || !r._shoreMap)) await r.bakeShoreBathymetry(live.shoreMap.source, live.shoreMap.opts);
+      if (live.oceanIfft && (!sameDevice || !r._oceanIfft)) await r.setOceanIfft(live.oceanIfft);
     })());
   }
   for (const [name, arg] of [...live.ext.entries()]) jobs.push(runExtOp(r, name, arg));
@@ -1727,11 +1785,15 @@ export function updateClusterZBounds(r, eyeRel, ahead, near, far, maxClusterLigh
 }
 
 export async function runWhenLoaded(r) {
-  if (!r._pipes || r.deviceLost) return;
+  if (r._rebuildReady) await r._rebuildReady;
+  if (!r._pipes || r.deviceLost || r.disposed) return;
   if (!r._world) { await r._pipes.idle(); return; }
   for (let pass = 0; pass < 6; pass++) {
     const t0 = r._textures;
     await r._sync();
+    if (r.disposed || r.deviceLost) return;
+    if (r._ensureStencilFormat(r._worldNeedsStencil()) && r._rebuildReady) await r._rebuildReady;
+    if (r._rebuildReady) await r._rebuildReady;
     if (r.disposed || r.deviceLost) return;
     await t0.ready;
     if (r.disposed || r.deviceLost) return;
@@ -1741,6 +1803,7 @@ export async function runWhenLoaded(r) {
     if (r.disposed || r.deviceLost || !r._world || !r._pipes) return;
     const lxW = prepLightExtOp(r);
     if (lxW) await lxW;
+    if (r._worldHasSsss?.() && !r._ssss && !r._ssssLoading) await r._loadOp('_ssss', '_ssssLoading', 'loadSsssOp');
     if (r._lightCookiesLoading) await r._lightCookiesLoading;
     if (r._preSkinLoading) await r._preSkinLoading;
     if (r._preSkin?._csrLoading) await r._preSkin._csrLoading;
@@ -1749,6 +1812,9 @@ export async function runWhenLoaded(r) {
     if (r._strandsLoading) await r._strandsLoading;
     if (r._ribbonsLoading) await r._ribbonsLoading;
     if (r._pointCloudLoading) await r._pointCloudLoading;
+    if (r._extLoading) await r._extLoading;
+    if (r._worldPassesProm) await r._worldPassesProm;
+    if (r._rebuildReady) await r._rebuildReady;
     if (r.disposed || r.deviceLost || !r._world || !r._pipes) return;
     r._world.traits = r._computeSceneTraits(r._world);
     if (r._pipes.traits !== r._world.traits) {
@@ -1763,7 +1829,7 @@ export async function runWhenLoaded(r) {
     }
     await r._pipes.idle();
     if (r.disposed || r.deviceLost || !r._world || !r._pipes) return;
-    if (r._textures !== t0 || r._world.texturesDirty || r._world.listsDirty || r._world.waits.size || r._pipes.building.size) continue;
+    if (r._textures !== t0 || r._world.texturesDirty || r._world.listsDirty || r._world.waits.size || r._pipes.building.size || r._rebuildReady) continue;
     break;
   }
 }
@@ -1871,9 +1937,11 @@ export async function runExtOp(r, name, arg) {
       if (name !== 'cameraExposure' && !r._ext && !r._extLoading) return null;
     }
   }
-  r._extLoading ??= import('./phase3-ext.mjs').then(({ Phase3Extension }) => {
-    if (r.disposed) return null;
-    r._ext = r._registerCache(new Phase3Extension({
+  let loadP = r._extLoading;
+  if (!loadP) {
+    loadP = import('./phase3-ext.mjs').then(({ Phase3Extension }) => {
+      if (r.disposed || r._extLoading !== loadP) return null;
+      r._ext = r._registerCache(new Phase3Extension({
       getDevice: () => r.device,
       getRenderer: () => r,
       getCaps: () => r.capabilities(),
@@ -1892,9 +1960,12 @@ export async function runExtOp(r, name, arg) {
       },
       onNeedsFrame: () => r.opts.onNeedsFrame?.(),
     }));
-    return r._ext;
-  }, (e) => { r._extLoading = null; r._reportWarning('phase3-ext-load-failed', e?.message ?? String(e), e); throw e; });
-  const ext = await r._extLoading;
+      return r._ext;
+    }, (e) => { if (r._extLoading === loadP) r._extLoading = null; r._reportWarning('phase3-ext-load-failed', e?.message ?? String(e), e); throw e; });
+    r._extLoading = loadP;
+  }
+  const ext = await loadP;
+  if (r.disposed || r._extLoading !== loadP) return null;
   const res = ext ? await ext.configure(name, arg) : null;
   if (!r.disposed && !r.deviceLost && ext?.needsHdr && r._hdrReady) await r._hdrReady;
   return res;
@@ -3310,13 +3381,16 @@ export function maybeAutoCompactOp(r) {
   return runCompactMemoryOp(r, { force: false });
 }
 
-export function setToneMappingOp(r, mode, toneModes) {
+export function setToneMappingOp(r, mode, toneModes, kinds) {
   if (!(mode in toneModes)) return false;
-  const prevExt = r._toneName === 'extended';
+  const prevExt = r._toneName === 'extended', prevSwap = r.swapFormat;
   r._toneName = mode;
   r._toneMode = toneModes[mode];
   r._syncSimpleFlags();
-  if (r.context && r.device && (mode === 'extended' || prevExt)) r._configureCanvas();
+  if (r.context && r.device && (mode === 'extended' || prevExt)) {
+    r._configureCanvas();
+    if (r.swapFormat !== prevSwap && kinds) rebuildForStateOp(r, kinds);
+  }
   return true;
 }
 
