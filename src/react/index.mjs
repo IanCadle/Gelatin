@@ -9,7 +9,7 @@ const DIRECT_VIEWER_PROPS = new Set([
   'interactive', 'ignoreAddressBarResize', 'resizeDebounceMs', 'prewarmPipelines', 'gpu', 'powerPreference',
   'extraFieldMaterials', 'camera', 'autoFrame', 'continuous', 'pauseWhenHidden', 'reducedMotion', 'debug', 'alphaMode',
   'compactTextures', 'maxExternalTextureSize', 'shadowRefreshMs',
-  'drs', 'targetFrameMs', 'grid', 'forceBaseline', 'gpuCull', 'recoveryBackoffMs', 'maxFieldPipelines',
+  'drs', 'targetFrameMs', 'grid', 'forceBaseline', 'gpuCull', 'deferMaterialVariants', 'recoveryBackoffMs', 'maxFieldPipelines',
   'toneMapping', 'gi', 'rvt', 'atmosphere', 'swRaster', 'floatingOrigin',
   'onDeviceLostPermanent', 'ariaLabel',
   'onPick', 'onAovChange', 'onBackendSelected', 'onTick', 'onDeviceLost', 'onDeviceRestored',

@@ -425,7 +425,10 @@ export class GpuScene extends LiveScene {
     const at = (m.slot * MATERIAL_GPU_BYTES) / 4, eat = (m.slot * EXT_BYTES) / 4;
     packMaterialGpu(m.look, this.materials.f32, at, { images: m.images, customLayerMap: this.baker.customLayerMap });
     packMaterialExt(m.look, this.materialExt.f32, eat, { images: m.images });
-    this.traits |= materialTraits(this.materials.f32, at, Boolean(m.look.fieldGraph), this.materialExt.f32, eat);
+    // Track the current material separately from the scene's accumulated features.
+    // Texture placement and live edits both repack here.
+    m.localTraits = materialTraits(this.materials.f32, at, Boolean(m.look.fieldGraph), this.materialExt.f32, eat);
+    this.traits |= m.localTraits;
     if (m.look.lightmapTexture != null) { const b = traitBits({ LIGHTMAP: true }); this.traits |= b > 0 ? b : (1 << 19); }
     if (m.look.wind > 0.001) this.hasWind = true;
     this.materials.touch(m.slot); this.materialExt.touch(m.slot);

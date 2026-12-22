@@ -425,8 +425,10 @@ export interface MountViewerOptions {
   grid?: boolean | { size?: number; step?: number; color?: string; y?: number };
   /** Force baseline WebGPU 1.0 path with all optional accelerators disabled (Policy R1 CI toggle). */
   forceBaseline?: boolean;
-  /** Force GPU compute frustum/Hi-Z culling + `drawIndexedIndirect`. */
-  gpuCull?: boolean;
+  /** True forces GPU Hi-Z culling. 'bounds' tests static batch bounds on CPU while scatter stays GPU culled. */
+  gpuCull?: boolean | 'bounds';
+  /** With gpuCull set to bounds, use scene-wide shaders until resumeMaterialVariants() on the WebGPU renderer. */
+  deferMaterialVariants?: boolean;
   /** Minimum interval for fixed sun map updates from moving objects. Default 0. */
   shadowRefreshMs?: number;
   /** Pack external maps tightly. Adding more maps may require rebuilding the arrays. */

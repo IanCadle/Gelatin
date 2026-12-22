@@ -588,8 +588,10 @@ export interface WebGpuCinemaRendererOptions {
   cameraExposure?: Record<string, unknown>;
   /** Force baseline WebGPU 1.0 path with all optional accelerators disabled (Policy R1 CI toggle). */
   forceBaseline?: boolean;
-  /** Force automatic GPU compute frustum/Hi-Z culling + `drawIndexedIndirect` regardless of scene object count. */
-  gpuCull?: boolean;
+  /** True forces GPU Hi-Z culling. 'bounds' tests static batch bounds on CPU while scatter stays GPU culled. */
+  gpuCull?: boolean | 'bounds';
+  /** With gpuCull set to bounds, use scene-wide shaders until resumeMaterialVariants() on the WebGPU renderer. */
+  deferMaterialVariants?: boolean;
   /** Minimum interval for fixed sun map updates from moving objects. Default 0. */
   shadowRefreshMs?: number;
   /** Pack external maps tightly. Adding more maps may require rebuilding the arrays. */
@@ -1357,6 +1359,8 @@ export declare class WebGpuCinemaRenderer {
   whenTexturesReady(): Promise<void>;
   /** Wait until material textures, HDRI/HDR targets, and all async GPU pipelines finish compiling. */
   whenReady(): Promise<void>;
+  /** Schedule deferred material variants for subsequent draws, one per idle interval. */
+  resumeMaterialVariants(): void;
   whenHdriReady(): Promise<HdriEnvironment | null>;
   /** What could not be loaded since the last `setScene()`. */
   getLoadErrors(): GpuLoadError[];

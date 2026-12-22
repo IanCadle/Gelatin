@@ -1,6 +1,7 @@
 // WebGpuCinemaRenderer: the frame graph, lazy code-split features, direct-to-swapchain fast path,
 // RTE Float64 camera-relative transforms, GPU culling, GPURenderBundle caching, and exponential-backoff TDR recovery.
 import { aovName, clamp, MAX_CLUSTER_LIGHTS, normalizeEnvironment, TEXTURE_SLOTS, warnOnce, warnUnknownKeys } from '../core/index.mjs';
+import { visibleBatches } from './batch-cull.mjs';
 import { FrameTimes } from './frame-times.mjs';
 import { GpuScene } from './gpu-scene.mjs';
 import { asScene, SceneEdits } from './live-scene.mjs';
@@ -29,7 +30,7 @@ const EMPTY_ARR = Object.freeze([]);
 const ZPRE_MAP = { pO: 'zPreO', pOCW: 'zPreOCW', pD: 'zPreD', pDCW: 'zPreD' };
 
 const TONE_MODES = { agx: 0, 'pbr-neutral': 1, pbrNeutral: 1, none: 2, extended: 2 };
-const KNOWN_OPTIONS = /* @__PURE__ */ new Set('shadowSize environment antialias powerPreference extraFieldMaterials msaa ssao ssgi ssr taa shadows pbrTexSize maxExternalTextureSize compactTextures pbrLayers preserveDrawingBuffer prewarmPipelines gpu alphaMode width height onDeviceLost onDeviceRestored onDeviceLostPermanent onNeedsFrame onWarning forceBaseline gpuCull recoveryBackoffMs maxFieldPipelines toneMapping autoExposure taau xegtao froxelFog gi pathTrace decals areaLights dof reflectionProbes ssrVndf preSkin style oceanIfft wboit preLightingHook localShadowAtlas cameraExposure contactShadows rvt atmosphere floatingOrigin swRaster timestampQueries shadowRefreshMs trackVram stencil'.split(' '));
+const KNOWN_OPTIONS = /* @__PURE__ */ new Set('shadowSize environment antialias powerPreference extraFieldMaterials msaa ssao ssgi ssr taa shadows pbrTexSize maxExternalTextureSize compactTextures pbrLayers preserveDrawingBuffer prewarmPipelines gpu alphaMode width height onDeviceLost onDeviceRestored onDeviceLostPermanent onNeedsFrame onWarning forceBaseline gpuCull deferMaterialVariants recoveryBackoffMs maxFieldPipelines toneMapping autoExposure taau xegtao froxelFog gi pathTrace decals areaLights dof reflectionProbes ssrVndf preSkin style oceanIfft wboit preLightingHook localShadowAtlas cameraExposure contactShadows rvt atmosphere floatingOrigin swRaster timestampQueries shadowRefreshMs trackVram stencil'.split(' '));
 
 const destroyAll = (list) => { for (const x of list) x?.destroy?.(); };
 const hasBlend = (l) => Boolean(l && ((l.blending && l.blending !== 'normal') || l.blend));
@@ -449,6 +450,11 @@ export class WebGpuCinemaRenderer extends SceneEdits {
       msaa: this._settings.msaa, swapFormat: this.swapFormat, depthFormat: this._depthFormat, layouts, maxFieldPipelines: this.opts.maxFieldPipelines ?? 64,
       onReady: () => { this._invalidateBundles(); if (this._staticSunCount === 0) this._sunShadowInvalid = true; this.opts.onNeedsFrame?.(); },
     });
+    if (this.opts.deferMaterialVariants) p.deferMaterials({
+      live: () => this._pipes === p && !this.disposed && !this.deviceLost,
+      resumed: () => this._materialVariantsResumed,
+      onReady: () => this.opts.onNeedsFrame?.(),
+    });
     if (opsMod?.injectLightmapWgsl) p.setLightmapInjector(opsMod.injectLightmapWgsl);
     if (this._lightCookiesMod?.injectLightExtWgsl) p.setLightExtInjector(this._lightCookiesMod.injectLightExtWgsl);
     if (this._strandsMod?.injectSunVisWgsl) { p.setSunVisInjector(this._strandsMod.injectSunVisWgsl); if (this._strands?.hasDomCasters) p.setSunVisActive(true); }
@@ -569,6 +575,11 @@ export class WebGpuCinemaRenderer extends SceneEdits {
 
   whenTexturesReady() { return this._recovery ? this._recovery.then(() => this.whenTexturesReady()) : this._loaded(); }
   whenReady() { return this.whenTexturesReady(); }
+  resumeMaterialVariants() {
+    if (!this.opts.deferMaterialVariants || this._materialVariantsResumed || this.disposed) return;
+    this._materialVariantsResumed = true;
+    this.opts.onNeedsFrame?.();
+  }
   _loaded() { return ops().then((m) => m.runWhenLoaded(this)); }
   getLoadErrors() {
     if (this.initialized) this._sync();
@@ -699,6 +710,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     const getG3 = !isShadow && !isPick ? (l) => this._getGroup3ForLayout(l) : null;
     let pipe = null, skinned = null, calls = 0, vbBound = false, curIdxFmt = null, ribSlot = 0, ptSlot = 0, spSlot = 0;
     const ex = this._asideExclude, inB = Boolean(passOpts?.isBundle);
+    const specialize = this.opts.gpuCull === 'bounds' && !dr && !isShadow && !isPick && !inB && !this._oceanIfft;
     const rst = () => { pipe = skinned = curIdxFmt = null; vbBound = false; };
     for (const it of items) {
       if (!it.n || (filterL && (((it.layerMask ?? 1) & camMask) === 0))) continue;
@@ -736,9 +748,14 @@ export class WebGpuCinemaRenderer extends SceneEdits {
       const pipeNames = it.back ? [it.back, rawPipe] : [rttFormat ? rawPipe : (direct && DIRECT_PIPE_RE.test(rawPipe) ? `${rawPipe}Direct` : rawPipe)];
       const customState = !isShadow && !isPick && !rttFormat && !rawPipe?.startsWith('pk') && hasCustomRenderState(look);
       for (const p of pipeNames) {
-        const made = rttFormat
-          ? this._pipes.rtt(p, rttFormat)
-          : (customState ? this._pipes.stateVariant(p, look, { sampleCount: ms, depthFormat: dsFmt, colorFormat: fmt }) : (this._pipes.use(p) ?? (syncFallback && PBR_BASE_RE.test(p) ? this._pipes.get(p) : null)));
+        let made;
+        if (rttFormat) made = this._pipes.rtt(p, rttFormat);
+        else if (customState) made = this._pipes.stateVariant(p, look, { sampleCount: ms, depthFormat: dsFmt, colorFormat: fmt });
+        else {
+          made = specialize && it.n === 1 && !it.uniforms && /^p[OCD](CW)?$/.test(p)
+            ? this._pipes.useMaterial(p, it.r?.material, it.mesh) : this._pipes.use(p);
+          if (!made && syncFallback && PBR_BASE_RE.test(p)) made = this._pipes.get(p);
+        }
         if (!made) continue;
         if (!bindPipelineGroups23(pass, this._pipes, made, it.uniforms, this._bg.empty, getG3)) {
           if (passOpts && 'skippedG3' in passOpts) passOpts.skippedG3 = true;
@@ -757,6 +774,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
 
   /** Build or reuse a cached GPURenderBundle for static opaque or shadow draw lists (feature-detected). */
   _tryExecuteBundle(pass, slotKey, items, colorFormats, sampleCount, mainGroup, direct, layerMask = 1) {
+    if (this.opts.gpuCull === 'bounds' && typeof slotKey === 'string') return -1;
     return opsMod ? opsMod.tryExecuteBundleOp(this, pass, slotKey, items, colorFormats, sampleCount, mainGroup, direct, layerMask, DIRECT_PIPE_RE) : -1;
   }
 
@@ -765,7 +783,9 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     let calls = 0, curIdxFmt = null, vbBound = false;
     for (const s of w.scatter) {
       if (s.hidden) continue;
-      const name = pipeOf(s), p = name && this._pipes.use(name);
+      const name = pipeOf(s);
+      const p = name && (this.opts.gpuCull === 'bounds' && !this._oceanIfft && /^pSc[OCD]$/.test(name)
+        ? this._pipes.useMaterial(name, s.material, s.mesh) : this._pipes.use(name));
       if (!p) continue;
       if (!vbBound) { pass.setVertexBuffer(0, w.vertexBuffer); pass.setVertexBuffer(1, w.extraBuffer); vbBound = true; }
       const idxFmt = s.mesh.indexFormat ?? 'uint32';
@@ -837,7 +857,8 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     const totalInstances = w.records?.size ?? 0;
     const multiBatch = lists.main.length >= 16;
     const allowAutoCull = !this._isMobileTbdr || (totalInstances > 2048 && multiBatch) || w.triangles >= AUTO_GPU_CULL_TRIS;
-    const wantGpuCull = this.opts.gpuCull === true || (this.opts.gpuCull !== false && allowAutoCull && ((totalInstances >= AUTO_GPU_CULL_INSTANCES && multiBatch) || w.triangles >= AUTO_GPU_CULL_TRIS));
+    const batchCull = this.opts.gpuCull === 'bounds';
+    const wantGpuCull = this.opts.gpuCull === true || (!batchCull && this.opts.gpuCull !== false && allowAutoCull && ((totalInstances >= AUTO_GPU_CULL_INSTANCES && multiBatch) || w.triangles >= AUTO_GPU_CULL_TRIS));
     if (wantGpuCull) this._ensureCuller();
 
     const eye = this._writeFrame(camera, time, viewport);
@@ -884,6 +905,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     if (this._preSkinActive && this._preSkin && !this._aside) this._preSkin.syncNewSlots(enc);
     opsMod?.runScatterAndClusterOp(this, enc, eye, w, s, pipes, bg, MAX_UNIFORM_LIGHTS, CLUSTER_COUNT);
 
+    if (batchCull && !w._dirtyPosPlans?.size) lists = visibleBatches(lists, this._frustum, this._rteOrigin, activeMask);
     const wantZPrepass = Boolean(!direct && !opaqueHdr && hdrFrameMod?.prepZPrepass(this, lists, MAX_UNIFORM_LIGHTS, ZPRE_MAP));
 
     // Automatic GPU frustum + Hi-Z culling for large instance counts (>= 512) or heavy scenes (>= 250k tris) — async pipeline warm prevents sync stalls!

@@ -107,6 +107,8 @@ export interface MeshGroup {
  * `attributes` packs 4 floats per vertex: `[curvature, cavityAO, windFactor, thickness]`.
  */
 export interface MeshData {
+  /** Set false for small opaque detail to skip depth prefill in WebGPU bounds mode. Its colour pass still writes depth. */
+  depthPrepass?: boolean;
   positions: Float32Array;
   normals: Float32Array;
   /** Two per vertex: u runs left to right, v from the top row of a picture (0) to the bottom (1). */

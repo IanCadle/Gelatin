@@ -72,7 +72,9 @@ export interface GelatinCanvasProps {
   targetFrameMs?: number;
   grid?: boolean | Record<string, unknown>;
   forceBaseline?: boolean;
-  gpuCull?: boolean;
+  gpuCull?: boolean | 'bounds';
+  /** With gpuCull set to bounds, use scene-wide shaders until resumeMaterialVariants() on the WebGPU renderer. */
+  deferMaterialVariants?: boolean;
   /** Minimum interval for fixed sun map updates from moving objects. Default 0. */
   shadowRefreshMs?: number;
   /** Pack external maps tightly. Adding more maps may require rebuilding the arrays. */
