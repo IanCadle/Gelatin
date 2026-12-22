@@ -391,6 +391,7 @@ export class GpuScene extends LiveScene {
   }
   closeMaterial(m) {
     if (m.textures || m.oldTextures) { this.textures.detach(m); this.texturesDirty = true; }
+    else if (m.look?.texture != null) this.texturesDirty = true;
     m.uniforms?.destroy();
     this.materialSlots.release(m.slot, 1);
   }
@@ -402,7 +403,10 @@ export class GpuScene extends LiveScene {
     // Switching to a masked layer must restore the original texture alpha.
     const scanChanged = (look.deriveRoughness || before.deriveRoughness) &&
       ['deriveRoughness', 'layer', 'hashedAlpha', 'wrapS', 'wrapT'].some((key) => look[key] !== before[key]);
-    if (again || scanChanged || TEXTURE_SLOTS.some((k) => look[k] !== before[k]) || look.texture !== before.texture) this.readTextures(m, again);
+    if (again || scanChanged || TEXTURE_SLOTS.some((k) => look[k] !== before[k]) || look.texture !== before.texture) {
+      this.readTextures(m, again);
+      if (look.texture !== before.texture) this.texturesDirty = true;
+    }
     if (look.fieldGraph !== before.fieldGraph) this.readFields(m);
     else if (patch.uniforms && m.uniforms && fieldUniMod) this.device.queue.writeBuffer(m.uniforms, 0, fieldUniMod.packUniforms(m.fields, look.uniforms));
     if (look.fieldGraph !== before.fieldGraph || classKey(look) !== classKey(before)) this.regroup((y) => y.material === m);

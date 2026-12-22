@@ -21,23 +21,26 @@ async function open(compactTextures,maxExternalTextureSize,useBase=false) {
   return r;
 }
 
-test('large static atlas trims spare and unused map layers while retaining valid auxiliary and live assignments',async()=>{
+test('large static atlas trims spare and unused map layers while splitting small maps off 2K',async()=>{
   const r=await open(true);
   try{
-    const t=r._textures, arrays=t.arrays;
+    const t=r._textures, arrays=t.arrays, small=t.smallArrays;
     assert.equal(arrays.size,2048);
-    assert.equal(arrays.layerCount,6);
-    assert.equal(depth(arrays.ormArray),3);
-    assert.equal(depth(arrays.normalArray),4);
+    assert.equal(arrays.layerCount,1);
+    assert.ok(small && small.size<=1024);
+    assert.equal(small.layerCount,5);
+    assert.equal(depth(small.ormArray),3);
+    assert.equal(depth(small.normalArray),4);
     for(const s of t.sets){
-      assert.ok(s.baseLayer+s.size<=arrays.layerCount);
-      if(s.thick||s.mr) assert.ok(s.baseLayer+s.size<=depth(arrays.ormArray));
-      if(s.normal) assert.ok(s.baseLayer<depth(arrays.normalArray));
+      const page = s.small ? small : arrays;
+      assert.ok(s.baseLayer+s.size<=page.layerCount);
+      if(s.thick||s.mr) assert.ok(s.baseLayer+s.size<=depth(page.ormArray));
+      if(s.normal) assert.ok(s.baseLayer<depth(page.normalArray));
     }
     assert.equal(r.updateMaterial('other',{occlusionTexture:image()}),true);
     await r.whenTexturesReady();await r.whenReady();
     const rec=r._world.records.find('other');
-    assert.ok(rec.material.images.layer<depth(t.arrays.ormArray));
+    assert.ok(rec.material.images.layer<depth(t.smallArrays.ormArray));
     assert.equal(rec.material.images.flags & 128,0);
     assert.deepEqual(log.errors,[]);
   }finally{r.dispose()}
@@ -76,7 +79,7 @@ test('capped compact atlas separates original baked maps from imported colour an
   } finally {r.dispose()}
 });
 
-test('separate base layers do not reduce a 25-layer compact photographic array to 512',async()=>{
+test('compact photographic arrays with built-in base layers keep 2K sharp and move small pictures into the base page',async()=>{
   const scene=createScene('outdoor'),mesh=geom.sphere(.35,8,5)
   scene.add('base',mesh,{texture:'plaster'})
   for(let i=0;i<25;i++)scene.add('external'+i,mesh,{baseColorTexture:image(i?8:2048)})
@@ -85,8 +88,10 @@ test('separate base layers do not reduce a 25-layer compact photographic array t
     await r.init(canvas());await r.setScene(scene);await r.whenTexturesReady();await r.whenReady()
     const t=r._textures
     assert.equal(t.arrays.size,2048)
-    assert.ok(t.separate)
-    assert.equal(t.arrays.layerCount,25)
+    assert.equal(t.arrays.layerCount,1)
+    assert.ok(t.smallArrays && t.smallArrays.size<=1024)
+    assert.equal(t.smallArrays.baseCount,r.pbrBaker.layerCount)
+    assert.equal(t.smallArrays.layerCount,t.smallArrays.baseCount+24)
     assert.deepEqual(log.errors,[])
   }finally{r.dispose()}
 })
