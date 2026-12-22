@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Opt-in per-vertex indirect irradiance and sky visibility (`vertexIrradiance: true`, encoding `[E.r, E.g, E.b, -1 - skyVisibility]` in `attributes`) across WebGPU (standard, field, MRT, and direct PBR) and WebGL 2 (plain and field PBR), scaling sky diffuse/specular/sheen/coat IBL and suppressing cavity/wear only on marked triangles.
 - Compact WebGPU material arrays (`compactTextures`, `maxExternalTextureSize`) can split small maps into separate 1024-pixel slots alongside 2K/compressed pages (including half-size 1K ORM with matched normal-mip filtering, 32 MiB clipmap headroom, shared roughness/occlusion upload dedup, page-guarded MRT sampling, and accurate dual-page telemetry/compaction), and no longer double-count procedural base layers when selecting photograph resolution.
 - Opt-in opaque WebGPU material flags `deriveRoughness` (inferring local relief into unused albedo alpha at upload, or accepting offline `packedScanRelief: true` BC7 scans), `surfaceMicro`, and `terrainClip`.
 - React now forwards `compactTextures` and `maxExternalTextureSize` alongside `shadowRefreshMs` directly to the viewer without leaking them onto HTML.

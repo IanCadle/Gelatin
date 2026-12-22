@@ -437,6 +437,12 @@ export interface MaterialInput {
    * On leafLighting layers x=-32767 keeps detail stationary. x=-32766 uses y as the optional
    * inner range and z as wind flexibility. Use the same range across all vertices of a primitive. */
   scatterCollapse?: boolean;
+  /** Static WebGPU and WebGL 2 PBR meshes may supply attributes = [E.r, E.g, E.b, -1 - skyVisibility].
+   * E is linear RGB indirect irradiance before division by pi. Visibility masks sky lighting
+   * and reflections, from 0 (enclosed) to 1 (outside). Keep the same encoding on every
+   * vertex of a triangle. Replaces wear, cavity, wind and thickness on marked triangles.
+   * Ignored for wind and scatterCollapse materials. */
+  vertexIrradiance?: boolean;
   edgeWear?: number;
   edgeWearColor?: ColorInput;
   edgeWearRoughDelta?: number;
@@ -551,6 +557,7 @@ export interface ResolvedMaterial {
   clearcoatMode?: ClearcoatMode;
   normalSpace?: 'tangent' | 'world';
   geometricAA?: boolean;
+  vertexIrradiance?: boolean;
   emissive: Vec3;
   emissiveIntensity: number;
   ior: number;

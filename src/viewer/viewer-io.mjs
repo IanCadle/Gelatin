@@ -789,7 +789,7 @@ bool hasVT=dot(wt.xyz,wt.xyz)>.25;vec3 vT=vec3(1.,0.,0.),vB=vec3(0.,0.,1.);vec4 
 if(hasVT){vec3 t0=wt.xyz-n0*dot(wt.xyz,n0);float tl=dot(t0,t0);if(tl>1e-8){vT=t0*inversesqrt(tl)*fs;float hs=wt.w<0.?-1.:1.;vB=cross(n0,vT)*hs;wtF=vec4(vT,hs);}else hasVT=false;}
 G4MaterialOut o=g4_eval_material(G4FieldInput(${fiArgs.join(',')})${fields.length ? `,G4FieldUniforms(${fields.map((f, i) => `U[${i}]${{ f32: '.x', bool: '.x>.5', vec2: '.xy', vec3: '.xyz' }[f.type] ?? ''}`).join()})` : ''});
 vec3 N=G;${normPerturb}${heightBump}${hNo ? 'N=normalize(N+o.normalOffset);' : ''}
-vec3 al=max(o.color,vec3(0.))*vc.rgb;float rg=clamp(o.roughness,.03,.98),ao=clamp(mix(1.,clamp(at.y,.05,1.),clamp(M[3].y*.45,0.,1.))${hAo ? '*clamp(o.ao,.05,1.)' : ''},.08,1.);${extOverrides}
+vec3 al=max(o.color,vec3(0.))*vc.rgb;float rg=clamp(o.roughness,.03,.98),ao=clamp(mix(1.,hasVertexIrradiance()?1.:clamp(at.y,.05,1.),clamp(M[3].y*.45,0.,1.))${hAo ? '*clamp(o.ao,.05,1.)' : ''},.08,1.);${extOverrides}
 fc=A!=0&&A!=8&&A!=9?vec4(aov(al,N,rg,at.x,ao),1.):show(surface(G,N,al,rg,clamp(o.metallic,0.,1.),${hCo ? 'clamp(o.clearcoat,0.,1.)' : 'M[1].y'},ao,${hEm ? 'max(o.emissive,vec3(0.))*M[2].w' : 'M[2].rgb*M[2].w'},vT,vB,hasVT),A==0?clamp(M[6].z*vc.a${hOp ? '*clamp(o.opacity,0.,1.)' : ''},0.,1.):1.);}`;
 };
 
@@ -988,6 +988,7 @@ function slotUvXf(m, key) {
 
 export function packGlMat(m, maps) {
   let tm = m.emissiveTexture ? 16 : 0, um = 0;
+  if (m.vertexIrradiance && !m.wind && !m.scatterCollapse) tm |= 256;
   for (let i = 1; i < GL_MAT_SLOTS.length; i++) {
     if (maps[i]) tm |= 1 << (i <= 4 ? i - 1 : i);
     if (m[GL_MAT_SLOTS[i]]?.texCoord === 1) um |= 1 << (i - 1);
