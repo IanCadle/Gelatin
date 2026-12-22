@@ -3,7 +3,10 @@
 // ONLY on explicit opt-in, keeping the minimal 1-ball WebGPU bundle at 0 KB & 0 ms overhead when disabled.
 import { COMMON_WGSL } from './pbr-include.mjs';
 import { G0_F, POST_VS } from './shaders-core.mjs';
-import { VERTEX_STRIDE_BYTES } from '../core/index.mjs';
+import { VERTEX_STRIDE_BYTES, warnOnce } from '../core/index.mjs';
+
+const VSM_EXPERIMENTAL_WARN = 'shadows: "vsm" / setVsm() is experimental: pages can leave unshadowed gaps and stale shadows on moving objects, skip scattered plants, skinned characters, and streaming terrain casters, darken lamp light, emissives, and haze, use coarse far-level bias, and omit sun shadows in reflections. Use standard sun shadows (shadows: true, with optional shadowBounds) instead.';
+const RVT_EXPERIMENTAL_WARN = 'rvt / setRvt() (Runtime Virtual Texturing) is experimental: its screen-space overlay repaints upward-facing surfaces without a per-object mask and wipes out normal sun shadows and lamp lighting. Use standard PBR or defineMaterial() ground materials instead.';
 
 const PLANET_SKY_PASS_ID = '__g4_planet_atmo_sky__';
 
@@ -328,6 +331,7 @@ export class HugeWorldPasses {
     }
     const dev = r.device;
     if (!dev || r.deviceLost) return null;
+    warnOnce(VSM_EXPERIMENTAL_WARN);
     const cfg = typeof opts === 'object' ? opts : {};
     const { VirtualShadowMapSystem, VSM_SAMPLE_INCLUDE_WGSL } = await import('./vsm.mjs');
     if (this._disposed || r.disposed || r.deviceLost || r.device !== dev || turn !== this._req.vsm) return null;
@@ -365,6 +369,7 @@ export class HugeWorldPasses {
     }
     const dev = r.device;
     if (!dev || r.deviceLost) return null;
+    warnOnce(RVT_EXPERIMENTAL_WARN);
     const cfg = typeof opts === 'object' ? opts : {};
     const { RuntimeVirtualTextureSystem, RVT_SAMPLE_INCLUDE_WGSL } = await import('./rvt.mjs');
     if (this._disposed || r.disposed || r.deviceLost || r.device !== dev || turn !== this._req.rvt) return null;

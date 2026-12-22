@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Added one-time honest warnings (and updated `llms.txt` and JSDoc) for experimental or non-effective options: `shadows: 'vsm'` / `setVsm()`, `rvt` / `setRvt()`, `scene.addGiVolume()` / `setGI({ volumes })`, `localShadowAtlas`, `ssrVndf` (no-op), and `cameraExposure` requests clamped by the `0.05` composite exposure floor.
+- Fixed the `defineMaterial()` channel name in the `CHANGELOG.md` migration table (`specular` instead of `specularFactor`/`specularColor`).
+
 ## v1.7.4 — Full Safari 26 / iOS 26 WebGPU Compatibility & Engine Hardening
 
 - **Safari 26 / WebKit 26 WebGPU Compatibility (verified on real Apple Silicon macOS 26 Safari 26.4 — 0 pipeline errors, 0 GPU errors, 0 warnings):**
@@ -271,7 +276,7 @@ An old setting name warns in the console and says what to write (in physics and 
 | `attenuationColor`, `attenuationDistance` | `absorption: -ln(attenuationColor) / attenuationDistance`, per channel |
 | `sssWrap`, `subsurface` / `windAmp` | `sss` / `wind` |
 | `moss`, `mossTop`, `mossAmount`, `shorelineWetness`, `wetness` | `defineMaterial()`; cookbook recipes 4 and 9 |
-| `bakePreset`, `sheen`, `iridescence`, `specular` (plain `MaterialDesc`) | use `defineMaterial()` extended channels (`sheen`, `iridescence`, `specularFactor`/`specularColor`) instead of plain `MaterialDesc` keys |
+| `bakePreset`, `sheen`, `iridescence`, `specular` (plain `MaterialDesc`) | use `defineMaterial()` extended channels (`sheen`, `iridescence`, `specular`) instead of plain `MaterialDesc` keys |
 | **Environment** | |
 | `mode`, `modeName` | `preset` |
 | `sunDirection` / `sunPower` | `sunDir` / `sunIntensity` |

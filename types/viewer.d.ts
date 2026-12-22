@@ -384,11 +384,11 @@ export interface MountViewerOptions {
   ssgi?: boolean;
   ssr?: boolean;
   taa?: boolean;
-  /** Shadow rendering mode (`true`/`false` for CSM, `'vsm'` or VSM config object for Virtual Shadow Maps). */
+  /** Shadow rendering mode (`true`/`false` for standard CSM, or experimental `'vsm'` / VSM config which warns once; prefer `shadows: true` with optional `shadowBounds`). */
   shadows?: boolean | 'vsm' | Record<string, unknown>;
   /** Global illumination mode (`'ddgi'` for toroidal cascaded DDGI, `'off'` to disable). */
   gi?: 'ddgi' | 'off' | boolean | Record<string, unknown>;
-  /** Runtime Virtual Texturing (RVT) for large procedural terrain/world blending. */
+  /** Experimental Runtime Virtual Texturing (RVT) overlay (warns once: wipes out normal shadows and lamp light on upward-facing surfaces; prefer standard PBR or `defineMaterial()`). */
   rvt?: boolean | Record<string, unknown>;
   /** Atmosphere backend (`'planet'` for orbital Hillaire multi-scattering atmosphere from 0 m to 500+ km). */
   atmosphere?: 'planet' | 'legacy' | Record<string, unknown>;

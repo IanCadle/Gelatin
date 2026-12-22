@@ -566,6 +566,7 @@ export function createScene(environment = {}, opts = null) {
     };
     if (desc.portals) entry.portals = desc.portals;
     if (desc.userData !== undefined) entry.userData = desc.userData;
+    warnOnce('scene.addGiVolume() / setGI({ volumes }) is an experimental preview: room-bounded GI volumes are not wired into live scene shading and activate no bounced light. Use gi: "ddgi" (or viewer.setGI("ddgi")) for live bounced light instead.');
     giVolumes.push(entry);
     return entry;
   }

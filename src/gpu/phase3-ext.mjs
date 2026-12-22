@@ -337,7 +337,12 @@ export class Phase3Extension {
     if (name === 'cameraExposure') {
       const { computePhysicalExposure } = await import('./ltc-decals.mjs');
       const res = computePhysicalExposure(typeof arg === 'object' ? arg : {});
-      if (Number.isFinite(res?.exposure)) this.host.setExposure(res.exposure);
+      if (Number.isFinite(res?.exposure)) {
+        if (res.exposure < 0.05) {
+          warnOnce("cameraExposure requested an exposure below the renderer's 0.05 floor (the composite shader clamps exposure to at least 0.05, so brighter EV100 camera settings produce the same brightness). Use environment.exposure (>= 0.05) or autoExposure: true instead.");
+        }
+        this.host.setExposure(res.exposure);
+      }
       return res;
     }
 
