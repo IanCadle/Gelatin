@@ -387,6 +387,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
 
   _makeWorld(scene) {
     return new GpuScene(scene, {
+      rteOrigin: this._rteOrigin,
       device: this.device, layouts: this._pipes.layouts, baker: this.pbrBaker, textures: this._textures,
       fieldPipes: (graph, mode, label) => this._pipes.field(graph, mode, label, () => this._world?.regroup()),
       startPipes: (names) => {
