@@ -223,10 +223,14 @@ fn vmfRough(baseRough:f32,avgN:vec3f)->f32{
 // - flag & 1: input is LINEAR and target is sRGB-viewed albedoArray -> encode linearToSrgb
 // - flag & 2: pack ORM (R=occ if flag&4 else 1, G=rough, B=metal, A=trans if flag&16 else 1)
 // - flag & 32: pack aux layer (RGB=aniso if flag&64 else (1,0.5,1), A=thick.g if flag&128 else 1)
+// - flag & 256: opaque scan, pack signed relief into unused alpha
 export const EXT_PACK_WGSL = `struct EP{sz:u32,fl:u32,p0:u32,p1:u32};@group(0)@binding(0)var<uniform>u:EP;@group(0)@binding(1)var aT:texture_2d<f32>;@group(0)@binding(2)var bT:texture_2d<f32>;@group(0)@binding(3)var sp:sampler;@group(0)@binding(4)var dT:texture_storage_2d<rgba8unorm,write>;@group(0)@binding(5)var cT:texture_2d<f32>;
+fn scanValley(uv:vec2f,stepUv:vec2f)->f32{let u=vec2f(stepUv.x,0.);let v=vec2f(0.,stepUv.y);let x=textureSampleLevel(bT,sp,fract(uv-u),0.).x-textureSampleLevel(bT,sp,fract(uv+u),0.).x;let y=textureSampleLevel(bT,sp,fract(uv+v),0.).y-textureSampleLevel(bT,sp,fract(uv-v),0.).y;return x+y;}
+fn scanRelief(uv:vec2f,center:vec3f)->f32{let pitch=vec2f(1.)/vec2f(textureDimensions(bT,0));let cavity=scanValley(uv,1.5*pitch)*.62+scanValley(uv,5.5*pitch)*.38;let d=vec2f(3.5)/vec2f(textureDimensions(aT,0));let e=vec2f(-d.x,d.y);let mean=(textureSampleLevel(aT,sp,fract(uv+d),0.).rgb+textureSampleLevel(aT,sp,fract(uv-d),0.).rgb+textureSampleLevel(aT,sp,fract(uv+e),0.).rgb+textureSampleLevel(aT,sp,fract(uv-e),0.).rgb)*.25;let contrast=dot(mean-center,vec3f(.213,.715,.072));return clamp(.5+.8*cavity+1.5*contrast,0.,1.);}
 fn lin2srgb(c:vec3f)->vec3f{let x=clamp(c,vec3f(0.0),vec3f(1.0));return select(1.055*pow(max(x,vec3f(1e-6)),vec3f(1.0/2.4))-0.055,x*12.92,x<=vec3f(0.0031308));}
 @compute @workgroup_size(8,8,1)fn cs_ext_pack(@builtin(global_invocation_id)g:vec3u){if(g.x>=u.sz||g.y>=u.sz){return;}let uv=(vec2f(g.xy)+0.5)/f32(u.sz);let a=textureSampleLevel(aT,sp,uv,0.0);var o=a;
 if((u.fl&1u)!=0u){o=vec4f(lin2srgb(a.rgb),a.a);}
+if((u.fl&256u)!=0u){o.a=scanRelief(uv,a.rgb);}
 if((u.fl&2u)!=0u){let b=textureSampleLevel(bT,sp,uv,0.0);let tr=select(1.0,textureSampleLevel(cT,sp,uv,0.0).r,(u.fl&16u)!=0u);o=vec4f(select(1.0,b.r,(u.fl&4u)!=0u),a.g,a.b,tr);}
 if((u.fl&32u)!=0u){let an=select(vec3f(1.0,0.5,1.0),a.rgb,(u.fl&64u)!=0u);let th=select(1.0,textureSampleLevel(bT,sp,uv,0.0).g,(u.fl&128u)!=0u);o=vec4f(an,th);}textureStore(dT,vec2i(g.xy),o);}`;
 
@@ -265,7 +269,7 @@ function buildMipUniBuf(device, size, mips, alphaCutoffQ = 0) {
 }
 
 /** Run 4-mip workgroup chain for albedo (sRGB-aware + cutout alpha coverage), 4-mip workgroup vMF chain for ORM, and fragment render passes for rg8unorm normals. */
-function runPbrMipChains(device, encoder, ctx, uniBuf, size, mips, { albedoLayers = [], normalLayers = [], ormLayers = [], cutUniBuf = null }) {
+function runPbrMipChains(device, encoder, ctx, uniBuf, size, mips, { albedoLayers = [], normalLayers = [], ormLayers = [], cutUniBuf = null, normalMipOffset = 0 }) {
   if (mips <= 1) return;
   // 1. Normal mip chain via fragment RENDER_ATTACHMENT passes (100% WebGPU 1.0 legal for rg8unorm!)
   for (const [tex, layer] of normalLayers) {
@@ -321,7 +325,7 @@ function runPbrMipChains(device, encoder, ctx, uniBuf, size, mips, { albedoLayer
           entries: [
             { binding: 0, resource: { buffer: uniBuf, offset: p * 256, size: 16 } },
             { binding: 1, resource: v2d(ormTex, layer, startMip) },
-            { binding: 2, resource: v2d(normTex, layer, startMip) },
+            { binding: 2, resource: v2d(normTex, layer, startMip + normalMipOffset) },
             { binding: 3, resource: dst(0) },
             { binding: 4, resource: dst(1) },
             { binding: 5, resource: dst(2) },
@@ -603,7 +607,7 @@ export async function bakeHoistedMaterial(device, fieldGraphOrMat, opts = {}) {
 }
 
 // External pack flags: 0 = pass-through sRGB; 1 = linear->sRGB; 2 = ORM; 6 = ORM+occ; 18 = ORM+trans; 22 = ORM+occ+trans; 96 = aniso; 160 = thick; 224 = aniso+thick.
-const EXT_FLAGS = [0, 1, 2, 6, 18, 22, 96, 160, 224];
+const EXT_FLAGS = [0, 1, 2, 6, 18, 22, 96, 160, 224, 256, 257];
 
 function getExtCtx(device, baker) {
   if (baker._extCtx) return baker._extCtx;
@@ -787,16 +791,31 @@ export function createExternalMaterialArrays(device, baker, extSpecs, opts = {})
     ? detectNativeCompressedArray(device, extSpecs, (s) => [s.mr], size, mipCount)
     : null;
 
+  const normalLayers = opts.normalLayers ?? totalLayers;
+  const ormLayers = opts.ormLayers ?? totalLayers;
+  // A native albedo page has no bearing on scalar-map dimensions. The
+  // roughness downsampler does depend on all corresponding normal levels.
+  const halfOrm = opts.halfOrm && !includeBase && !compOrm && size === 2048 &&
+    (!compNrm || compNrm.mipCount === mipCount) &&
+    extSpecs.every((s) => !s.mr?.compressed && !s.occ?.compressed);
+  const ormSize = halfOrm ? size / 2 : size, ormMips = halfOrm ? mipCount - 1 : mipCount;
+  const ormMipBuf = halfOrm ? buildMipUniBuf(device, ormSize, ormMips) : null;
+  const fits = (s) => {
+    const end = s.baseLayer + (s.size ?? 1);
+    if (s.mr || s.occ || s.trans || s.aniso || s.thick) return end <= ormLayers && end <= normalLayers;
+    if (s.normal || s.ccNormal) return end <= normalLayers;
+    return true;
+  };
   const COMP_USAGE = GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST;
   const albedoArray = compAlb
     ? device.createTexture({ label: `ext-albedo-array-${compAlb.format}`, size: [size, size, totalLayers], mipLevelCount: compAlb.mipCount, format: compAlb.format, usage: COMP_USAGE })
     : mkAlbedoArr(device, size, totalLayers, mipCount);
   const normalArray = compNrm
     ? device.createTexture({ label: `ext-normal-array-${compNrm.format}`, size: [size, size, totalLayers], mipLevelCount: compNrm.mipCount, format: compNrm.format, usage: COMP_USAGE })
-    : mkNormalArr(device, size, totalLayers, mipCount);
+    : mkNormalArr(device, size, normalLayers, mipCount);
   const ormArray = compOrm
     ? device.createTexture({ label: `ext-orm-array-${compOrm.format}`, size: [size, size, totalLayers], mipLevelCount: compOrm.mipCount, format: compOrm.format, usage: COMP_USAGE })
-    : mkOrmArr(device, size, totalLayers, mipCount);
+    : mkOrmArr(device, ormSize, ormLayers, ormMips);
 
   const needUncompCtx = Boolean(!compAlb || !compNrm || !compOrm || includeBase);
   const ctx = needUncompCtx ? getExtCtx(device, baker) : null;
@@ -806,7 +825,7 @@ export function createExternalMaterialArrays(device, baker, extSpecs, opts = {})
   let uniBuf = null;
   if (needUncompCtx) {
     const ud = new ArrayBuffer(EXT_FLAGS.length * 256);
-    for (let i = 0; i < EXT_FLAGS.length; i++) new Uint32Array(ud, i * 256, 2).set([size, EXT_FLAGS[i]]);
+    for (let i = 0; i < EXT_FLAGS.length; i++) new Uint32Array(ud, i * 256, 2).set([i >= 2 && i <= 8 ? ormSize : size, EXT_FLAGS[i]]);
     uniBuf = device.createBuffer({ label: 'ext-pack-uniforms', size: ud.byteLength, usage: UNIF });
     device.queue.writeBuffer(uniBuf, 0, ud);
   }
@@ -847,7 +866,8 @@ export function createExternalMaterialArrays(device, baker, extSpecs, opts = {})
     const nT = !compNrm ? upTex2D(device, s.normal, temps, cache) : null;
     const ccNT = (!compNrm && s.ccNormal && s.baseLayer + 1 < totalLayers) ? upTex2D(device, s.ccNormal, temps, cache) : null;
     const mT = !compOrm ? upTex2D(device, s.mr, temps, cache) : null;
-    const oT = !compOrm ? upTex2D(device, s.occ, temps, cache) : null;
+    const sharedOrm = mT && s.mr.key != null && s.mr.key === s.occ?.key;
+    const oT = sharedOrm ? mT : !compOrm ? upTex2D(device, s.occ, temps, cache) : null;
     const tT = !compOrm ? upTex2D(device, s.trans, temps, cache) : null;
     const eT = (!compAlb && s.hasEmissive && s.baseLayer + 1 < totalLayers) ? upTex2D(device, s.emissive, temps, cache) : null;
     const anT = (!compOrm && (s.aniso || s.thick) && s.baseLayer + 1 < totalLayers) ? upTex2D(device, s.aniso, temps, cache) : null;
@@ -869,11 +889,13 @@ export function createExternalMaterialArrays(device, baker, extSpecs, opts = {})
             { binding: 5, resource: c },
           ],
         }));
-        p.dispatchWorkgroups(wg0, wg0, 1);
+        const groups = isAlbedo ? wg0 : Math.ceil(ormSize / 8);
+        p.dispatchWorkgroups(groups, groups, 1);
       };
       if (!compAlb) {
         const albEncodeLin = Boolean(aT && (s.baseColor?.srgb === false || aT.hardwareSrgb));
-        pk(albEncodeLin ? 1 : 0, aT?.view ?? ctx.wV, ctx.wV, ctx.wV, albedoArray, s.baseLayer, true);
+        const relief = s.scanRelief && aT && nT;
+        pk((relief ? 9 : 0) + Number(albEncodeLin), aT?.view ?? ctx.wV, relief ? nT.view : ctx.wV, ctx.wV, albedoArray, s.baseLayer, true);
         albM.push([albedoArray, s.baseLayer, Boolean(s.isCutout)]);
         if (s.hasEmissive && s.baseLayer + 1 < totalLayers) {
           const emEncodeLin = Boolean(eT && (s.emissive?.srgb === false || eT.hardwareSrgb));
@@ -914,7 +936,9 @@ export function createExternalMaterialArrays(device, baker, extSpecs, opts = {})
     }
     if (mipCount > 1 && (albM.length || nrmM.length || ormM.length)) {
       const cutUni = s.isCutout ? ensureCutMipBuf(s.alphaCutoff) : null;
-      runPbrMipChains(device, enc, ctx.mipCtx, mipBuf, size, mipCount, { albedoLayers: albM, normalLayers: nrmM, ormLayers: ormM, cutUniBuf: cutUni });
+      runPbrMipChains(device, enc, ctx.mipCtx, mipBuf, size, mipCount, { albedoLayers: albM, normalLayers: nrmM, ormLayers: halfOrm ? [] : ormM, cutUniBuf: cutUni });
+      // Keep the vMF roughness filter aligned with the matching normal mip.
+      if (halfOrm && ormM.length) runPbrMipChains(device, enc, ctx.mipCtx, ormMipBuf, ormSize, ormMips, { ormLayers: ormM, normalMipOffset: 1 });
     }
     device.queue.submit([enc.finish()]);
     // Stream layer-by-layer teardown (`18.02`, `33.03`): release staging temps immediately after queue.submit (WebGPU defers free until GPU completes).
@@ -968,8 +992,8 @@ export function createExternalMaterialArrays(device, baker, extSpecs, opts = {})
   const albView = compAlb
     ? arrV(albedoArray, totalLayers, compAlb.mipCount)
     : srgbArrV(albedoArray, totalLayers, mipCount);
-  const nrmView = arrV(normalArray, totalLayers, compNrm ? compNrm.mipCount : mipCount);
-  const ormView = arrV(ormArray, totalLayers, compOrm ? compOrm.mipCount : mipCount);
+  const nrmView = arrV(normalArray, normalLayers, compNrm ? compNrm.mipCount : mipCount);
+  const ormView = arrV(ormArray, ormLayers, compOrm ? compOrm.mipCount : ormMips);
   const isCompressed = Boolean(compAlb || compNrm || compOrm);
 
   let dead = false;
@@ -983,6 +1007,7 @@ export function createExternalMaterialArrays(device, baker, extSpecs, opts = {})
     layerCount: totalLayers, baseCount, size, mipCount: compAlb ? compAlb.mipCount : mipCount,
     canUpdateSpec(spec) {
       if (!spec) return true;
+      if (!fits(spec)) return false;
       const canCompress = (src) => Boolean(!includeBase && src?.compressed && src?.gpuFormat && COMPRESSED_FORMAT_FEATURE[src.gpuFormat] && device.features?.has?.(COMPRESSED_FORMAT_FEATURE[src.gpuFormat]));
       if (compAlb) {
         if (spec.baseColor && (!spec.baseColor.compressed || spec.baseColor.gpuFormat !== compAlb.format || spec.baseColor.width !== size || spec.baseColor.height !== size)) return false;
@@ -997,10 +1022,10 @@ export function createExternalMaterialArrays(device, baker, extSpecs, opts = {})
       return true;
     },
     updateSpec(spec) {
-      if (dead || !spec || spec.baseLayer >= totalLayers) return false;
+      if (dead || !spec || spec.baseLayer >= totalLayers || !fits(spec)) return false;
       uploadOneSpec(spec);
       return true;
     },
-    destroy() { dead = true; for (const t of [albedoArray, normalArray, ormArray, uniBuf, ownMipBuf, cutMipBuf]) try { t?.destroy(); } catch { /* went with the device */ } },
+    destroy() { dead = true; for (const t of [albedoArray, normalArray, ormArray, uniBuf, ownMipBuf, cutMipBuf, ormMipBuf]) try { t?.destroy(); } catch { /* went with the device */ } },
   };
 }

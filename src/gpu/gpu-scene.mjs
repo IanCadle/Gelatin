@@ -399,7 +399,10 @@ export class GpuScene extends LiveScene {
   dressed(m, before, patch) {
     const look = m.look, again = TEXTURE_SLOTS.some((k) => patch[k] && typeof patch[k] === 'object');
     const prevTraits = this.traits;
-    if (again || TEXTURE_SLOTS.some((k) => look[k] !== before[k]) || look.texture !== before.texture) this.readTextures(m, again);
+    // Switching to a masked layer must restore the original texture alpha.
+    const scanChanged = (look.deriveRoughness || before.deriveRoughness) &&
+      ['deriveRoughness', 'layer', 'hashedAlpha', 'wrapS', 'wrapT'].some((key) => look[key] !== before[key]);
+    if (again || scanChanged || TEXTURE_SLOTS.some((k) => look[k] !== before[k]) || look.texture !== before.texture) this.readTextures(m, again);
     if (look.fieldGraph !== before.fieldGraph) this.readFields(m);
     else if (patch.uniforms && m.uniforms && fieldUniMod) this.device.queue.writeBuffer(m.uniforms, 0, fieldUniMod.packUniforms(m.fields, look.uniforms));
     if (look.fieldGraph !== before.fieldGraph || classKey(look) !== classKey(before)) this.regroup((y) => y.material === m);

@@ -21,6 +21,24 @@ const MAPS = {
 
 const sourcesOf = (set) => Object.values(MAPS).map((k) => set[k]).filter(Boolean);
 const sameSource = (a, b) => (a?.key ?? null) === (b?.key ?? null) && (a?.srgb !== false) === (b?.srgb !== false);
+// A packed scan occupies the alpha of a static, opaque albedo only. A
+// cutout sharing the same files must continue sampling the original alpha.
+function packedScan(m, maps) {
+  if (!m.deriveRoughness || m.layer !== 'opaque' || m.hashedAlpha || maps.mr || maps.occ ||
+      !maps.baseColor || !maps.normal || m.wrapS || m.wrapT) return false;
+  for (const slot of [m.baseColorTexture, m.normalTexture]) {
+    if (slot?.texCoord || slot?.uvRotation || slot?.uvScale != null || slot?.uvOffset != null) return false;
+  }
+  // Offline-packed opaque BC7 scans may supply exactly the same relief
+  // channel as the external scan baker. Never reinterpret arbitrary alpha.
+  if (maps.baseColor.compressed && maps.normal.compressed) {
+    return m.baseColorTexture?.packedScanRelief === true && maps.baseColor.gpuFormat === 'bc7-rgba-unorm-srgb';
+  }
+  for (const src of [maps.baseColor, maps.normal]) {
+    if (src.dynamic || src.compressed || src.isKtx2 || src.gpuTexture) return false;
+  }
+  return true;
+}
 const isImg = (b) => typeof HTMLImageElement !== 'undefined' && b instanceof HTMLImageElement;
 
 export class MaterialTextures {
@@ -28,7 +46,10 @@ export class MaterialTextures {
    * `onReady` runs when pictures have arrived: the caller then runs `place` again. `oneSet` keeps built-in and loaded
    * pictures in the same arrays whatever their size, for a shader that binds only one set.
    */
-  constructor(device, baker, { lazyBase = false, oneSet = false, onReady }) {
+  constructor(device, baker, { lazyBase = false, oneSet = false, compactTextures = false, maxExternalTextureSize = 2048, onReady }) {
+    this.compactTextures = compactTextures;
+    this.maxExternalTextureSize = Number.isFinite(maxExternalTextureSize) && maxExternalTextureSize > 0
+      ? 2 ** Math.floor(Math.log2(Math.max(256, Math.min(2048, maxExternalTextureSize)))) : 2048;
     this.oneSet = oneSet; this.device = device; this.baker = baker; this.lazyBase = lazyBase; this.onReady = onReady; this.outdated = false;
     this.sets = new Set(); this.images = new Map(); this.loading = new Map(); this.namesBaked = new Set();
     this.arrays = null; this.separate = false; this.layers = null; this.disposed = false; this.rebuildCount = 0;
@@ -71,11 +92,12 @@ export class MaterialTextures {
     }
     let set = null;
     if (sourcesOf(maps).length) {
-      for (const s of this.sets) if (Object.values(MAPS).every((k) => sameSource(s[k], maps[k]))) { set = s; break; }
+      const scanRelief = packedScan(mat.look, maps);
+      for (const s of this.sets) if (s.scanRelief === scanRelief && Object.values(MAPS).every((k) => sameSource(s[k], maps[k]))) { set = s; break; }
       if (!set) {
         const hasEm = Boolean(maps.emissive), hasLm = Boolean(maps.lightmap), hasAux = Boolean(hasEm || hasLm || maps.aniso || maps.thick || maps.ccNormal);
         const lmOff = hasLm ? (hasEm ? 2 : 1) : 0;
-        set = { ...maps, hasEmissive: hasEm, hasLightmap: hasLm, lightmapOffset: lmOff, hasAux, isCutout: false, alphaCutoff: 0, size: (hasEm && hasLm) ? 3 : hasAux ? 2 : 1, baseLayer: -1, users: 0, stale: true, noRoom: false, settled: false, label: id };
+        set = { ...maps, scanRelief, hasEmissive: hasEm, hasLightmap: hasLm, lightmapOffset: lmOff, hasAux, isCutout: false, alphaCutoff: 0, size: (hasEm && hasLm) ? 3 : hasAux ? 2 : 1, baseLayer: -1, users: 0, stale: true, noRoom: false, settled: false, label: id };
         this.sets.add(set);
       }
       if ((mat.look.alphaCutoff ?? 0) > 0.001) {
@@ -114,7 +136,10 @@ export class MaterialTextures {
    * Hand out layers, build or grow the 2D-array atlas pages, upload what is there and start loading the rest.
    */
   place(materials) {
-    for (const s of this.sets) if (!s.users) { this.sets.delete(s); this.forget(s); if (s.baseLayer >= 0 && this.layers) this.layers.release(s.baseLayer, s.size); for (const o of this.sets) o.noRoom = false; }
+    const wantsClip = materials.some((m) => m.look.terrainClip);
+    if (this.wantsClip !== wantsClip && this.arrays) this.outdated = true;
+    this.wantsClip = wantsClip;
+    for (const s of this.sets) if (!s.users) { this.sets.delete(s); this.forget(s); if (this.smallArrays) this.outdated = true; else if (s.baseLayer >= 0 && this.layers) this.layers.release(s.baseLayer, s.size); for (const o of this.sets) o.noRoom = false; }
     const live = new Set();
     for (const s of this.sets) for (const src of sourcesOf(s)) live.add(src.key);
     for (const [k, bm] of this.images) if (!live.has(k)) { this.images.delete(k); bm.close?.(); }
@@ -124,21 +149,22 @@ export class MaterialTextures {
     const baked = this.bakeNames(names), changed = [];
     let replaced = false;
     if (!this.sets.size) {
-      if (this.arrays) { this.arrays.destroy(); this.arrays = this.layers = null; this.separate = false; replaced = true; }
+      if (this.arrays) { this.smallArrays?.destroy(); this.smallArrays = null; this.arrays.destroy(); this.arrays = this.layers = null; this.separate = false; replaced = true; }
     } else if (!bakerModCache) {
       this._await(loadBakerMod().then(() => { if (!this.disposed) { this.outdated = true; this.onReady(); } }));
       this.load();
     } else {
       const size = this.wantedSize(usesBase);
       const wantBase = usesBase && this.baker.layerCount > 0;
-      let rebuild = this.outdated || !this.arrays || size > this.arrays.size || (wantBase && !this.separate && !this.arrays.baseCount);
+      let rebuild = (this.smallArrays && (wantBase || [...this.sets].some((s) => s.stale || s.baseLayer < 0))) || this.outdated || !this.arrays || size > this.arrays.size || (wantBase && !this.separate && !this.arrays.baseCount);
       if (!rebuild) {
         for (const s of this.sets) if (s.stale && !this.arrays.canUpdateSpec?.(s)) { rebuild = true; break; }
       }
       if (!rebuild) for (const s of this.sets) {
         if (s.baseLayer >= 0 || s.noRoom) continue;
         s.baseLayer = this.layers.alloc(s.size);
-        if (s.baseLayer < 0) { rebuild = true; break; }
+        // A free colour slot can lie outside the compact normal or ORM tail.
+        if (s.baseLayer < 0 || !this.arrays.canUpdateSpec(s)) { rebuild = true; break; }
       }
       if (rebuild) { this.build(size, wantBase); replaced = true; }
       else for (const s of this.sets) if (s.stale && s.baseLayer >= 0) { this.arrays.updateSpec(s); this._uploadLightmap(s); }
@@ -151,10 +177,18 @@ export class MaterialTextures {
       const s = m.oldTextures ?? m.textures, has = s && s.baseLayer >= 0;
       const images = has ? {
         layer: s.baseLayer,
+        scanRelief: s.scanRelief && this.hasImage(s.baseColor) && this.hasImage(s.normal),
         lightmapOffset: s.lightmapOffset || 0,
-        flags: 1 | (s.hasEmissive ? 2 : 0) | (this.separate ? 16 : 0) | (s.trans ? 32 : 0) | (s.normal ? 0 : 64) | (s.mr || s.occ ? 0 : 128) | (s.aniso ? 1048576 : 0) | (s.thick ? 2097152 : 0) | (s.ccNormal ? 4194304 : 0),
+        flags: 1 | (s.hasEmissive ? 2 : 0) | (this.separate || (this.smallArrays && !s.small) ? 16 : 0) | (s.trans ? 32 : 0) | (s.normal ? 0 : 64) | (s.mr || s.occ ? 0 : 128) | (s.aniso ? 1048576 : 0) | (s.thick ? 2097152 : 0) | (s.ccNormal ? 4194304 : 0),
       } : null;
-      if (m.images?.layer === images?.layer && m.images?.flags === images?.flags && m.images?.lightmapOffset === images?.lightmapOffset) continue;
+      // These bits are otherwise part of the opacity field. Keep opacity
+      // packing intact for translucent and alpha-tested materials.
+      const detail = m.look;
+      if (images && detail && m.look.layer === 'opaque' && m.look.opacity >= 0.9999) {
+        if (detail.surfaceMicro && s.normal) images.flags |= 512;
+        if (detail.terrainClip && this.smallArrays && this.clipLayer >= 0) images.flags |= 1024;
+      }
+      if (m.images?.layer === images?.layer && m.images?.flags === images?.flags && m.images?.lightmapOffset === images?.lightmapOffset && m.images?.scanRelief === images?.scanRelief) continue;
       m.images = images; changed.push(m);
     }
     return { replaced, changed, baked };
@@ -188,20 +222,59 @@ export class MaterialTextures {
 
   wantedSize(usesBase) {
     const maxDim = Math.min(2048, this.device.limits?.maxTextureDimension2D ?? 2048);
-    let big = 0, layers = usesBase ? Math.max(this.baker.layerCount, PBR_BASE_LAYER_COUNT) : 0;
+    const baseLayers = usesBase ? Math.max(this.baker.layerCount, PBR_BASE_LAYER_COUNT) : 0;
+    let big = 0, layers = baseLayers;
     for (const s of this.sets) { layers += s.size; for (const src of sourcesOf(s)) big = Math.max(big, this.sizeOf(src)); }
-    if (!big) return Math.max(64, this.baker.size || 512);
+    if (!big) return Math.min(this.maxExternalTextureSize, maxDim, Math.max(64, this.baker.size || 512));
     const hasComp = [...this.sets].some((s) => sourcesOf(s).some((src) => src.compressed && src.gpuFormat));
     let size = hasComp ? 4 : 64;
     while (size < big && size < maxDim) size <<= 1;
-    while (layers > 32 && size > 256 && layers * size * size * 16 > MB512) size >>= 1;
-    return Math.min(size, maxDim);
+    // A separate compact array has no built-in layers. Charging those
+    // layers a second time crossed the 32-slice threshold in mixed
+    // scenes and quartered the resolution of unrelated photographs.
+    const separate = this.compactTextures && !this.oneSet && (size > 1024 || hasComp || this.maxExternalTextureSize < 2048);
+    const slices = separate ? layers - baseLayers : layers;
+    // Slice 33 used to charge every thumbnail for a full 2K layer. Count
+    // the actual compact pages with their normal and ORM tails and mips.
+    if (slices > 32 && separate && !usesBase && size === 2048 &&
+        this.maxExternalTextureSize >= size && this.sets.size >= 12) {
+      const sets = [...this.sets];
+      if (sets.every((s) => !s.lightmap && sourcesOf(s).every((src) => !src.isVideo && !src.gpuTexture && this.sizeOf(src) > 0))) {
+        const small = sets.filter((s) => sourcesOf(s).every((src) => this.sizeOf(src) <= 1024));
+        if (small.length >= 4 && small.length < sets.length) {
+          const large = sets.filter((s) => !small.includes(s));
+          const budget = (page, side, spare) => {
+            let colour = spare, normals = 0, orm = 0;
+            const half = side === 2048 && page.every((s) => !s.trans && !s.aniso && !s.thick &&
+              [s.mr, s.occ].every((src) => !src || this.sizeOf(src) <= 1024));
+            for (const s of page) {
+              colour += s.size;
+              const packed = s.mr || s.occ || s.trans || s.aniso || s.thick;
+              if (packed || s.normal || s.ccNormal) normals += s.size;
+              if (packed) orm += s.size;
+            }
+            return side * side * 1.334 * (4 * colour + 2 * Math.max(1, normals) + (half ? 1 : 4) * Math.max(1, orm));
+          };
+          // A compact landscape loses its reserved detail layer entirely if
+          // the pages merge. Allow one mipmapped 2K RGBA + RG pair of
+          // headroom (32 MiB) for this case only. Still count both pages.
+          const limit = MB512 + (this.wantsClip ? 32 * 1024 * 1024 : 0);
+          if (hasComp || budget(small, 1024, Number(!!this.wantsClip)) + budget(large, 2048, 0) <= limit) return size;
+        }
+      }
+    }
+    while (slices > 32 && size > 256 && slices * size * size * 16 > MB512) size >>= 1;
+    // Block-compressed levels have fixed dimensions and cannot be resampled on upload.
+    return Math.min(size, maxDim, hasComp ? maxDim : this.maxExternalTextureSize);
   }
 
   build(size, usesBase) {
     const maxLayers = this.device.limits?.maxTextureArrayLayers ?? 256;
     const hasCompressed = [...this.sets].some((s) => sourcesOf(s).some((src) => src.compressed && src.gpuFormat));
-    this.separate = usesBase && !this.oneSet && (size > 1024 || hasCompressed);
+    // A capped static array should not duplicate the entire procedural
+    // baker at the resolution of its largest imported photograph.
+    const splitStatic = this.compactTextures && this.maxExternalTextureSize < 2048;
+    this.separate = usesBase && !this.oneSet && (size > 1024 || hasCompressed || splitStatic);
     const includeBase = usesBase && !this.separate && this.baker.layerCount > 0;
     const base = includeBase ? this.baker.layerCount : 0;
     let next = base;
@@ -213,8 +286,48 @@ export class MaterialTextures {
       else { next += s.size; fit.push(s); }
     }
     const old = this.arrays;
-    this.arrays = bakerModCache.createExternalMaterialArrays(this.device, this.baker, fit, { size, includeBase, spareLayers: Math.min(8, maxLayers - next), maxLayers, decodedCache: this.images });
-    this.layers = new RangeAllocator(this.arrays.layerCount); this.layers.alloc(next);
+    const compact = this.compactTextures && !includeBase && !this.oneSet;
+    // With no built-ins the main bindings are free. Keep smaller sources
+    // there, using the existing external flag for full-resolution scans.
+    // Use a single page for streamed resources and incompletely loaded maps.
+    const canSplit = compact && !usesBase && size > 1024 && fit.length >= 12 &&
+      fit.every((s) => !s.lightmap && sourcesOf(s).every((src) => !src.isVideo && !src.gpuTexture && this.sizeOf(src) > 0));
+    const small = canSplit ? fit.filter((s) => sourcesOf(s).every((src) => this.sizeOf(src) <= 1024)) : [];
+    const split = small.length >= 4 && small.length < fit.length;
+    const previous = this.smallArrays;
+    const pack = (specs, sz) => {
+      // Decide native formats within each page. A small uncompressed
+      // procedural texture must not force expansion of a larger BC array.
+      const tight = compact && (!hasCompressed || split);
+      let normalLayers = 1, ormLayers = 1;
+      if (tight) {
+        // Existing flags 64 and 128 guard missing normal and ORM slots. Put
+        // all sampled slots first, including the extra slices used by physical
+        // extensions. ORM mip generation also reads the corresponding normal.
+        const rank = (s) => (s.mr || s.occ || s.trans || s.aniso || s.thick ? 0 : s.normal || s.ccNormal ? 1 : 2);
+        specs.sort((a, b) => rank(a) - rank(b));
+        let at = 0;
+        for (const s of specs) {
+          s.baseLayer = at;
+          at += s.size;
+          if (rank(s) <= 1) normalLayers = at;
+          if (rank(s) === 0) ormLayers = at;
+        }
+      }
+      // A small roughness source need not inherit the albedo resolution.
+      // Split pages always rebuild on edits, including changes of map size.
+      const halfOrm = split && sz === 2048 && specs.every((s) => !s.trans && !s.aniso && !s.thick &&
+        [s.mr, s.occ].every((src) => !src || this.sizeOf(src) <= 1024));
+      return bakerModCache.createExternalMaterialArrays(this.device, this.baker, specs, { size: sz, includeBase, halfOrm,
+        spareLayers: this.compactTextures ? Number(split && this.wantsClip && sz === 1024) : Math.min(8, maxLayers - next), maxLayers, decodedCache: this.images,
+        ...(tight ? { normalLayers, ormLayers } : null) });
+    };
+    for (const s of fit) s.small = split && small.includes(s);
+    this.smallArrays = split ? pack(small, 1024) : null;
+    this.clipLayer = this.wantsClip && split && this.smallArrays.layerCount > small.reduce((n, s) => n + s.size, 0) ? this.smallArrays.layerCount - 1 : -1;
+    this.arrays = pack(split ? fit.filter((s) => !s.small) : fit, size);
+    previous?.destroy();
+    this.layers = new RangeAllocator(this.arrays.layerCount); this.layers.alloc(this.smallArrays ? this.arrays.layerCount : next);
     this.rebuildCount++;
     for (const s of fit) this._uploadLightmap(s);
     old?.destroy();
@@ -292,15 +405,21 @@ export class MaterialTextures {
       }
       return;
     }
-    if (wanted && !this.disposed) this.images.set(src.key, bm);
-    else if (bm !== src.bitmap) bm.close?.();
+    if (wanted && !this.disposed) {
+      // URL sources with no header dimensions prevented page selection.
+      // Re-evaluate once in the batch callback when the scans are decoded.
+      if (this.compactTextures && !this.oneSet && !this.smallArrays &&
+          this.arrays?.size > 1024 && this.sets.size >= 12 && this.sizeOf(src) === 0) this.outdated = true;
+      this.images.set(src.key, bm);
+    } else if (bm !== src.bitmap) bm.close?.();
   }
 
   /** Arrays for the material slots shared with built-in textures, and the separate ones when sizes differ too much. */
-  views() { return this.separate ? { main: this.baker, ext: this.arrays } : { main: this.arrays ?? this.baker, ext: null }; }
+  views() { return this.smallArrays ? { main: this.smallArrays, ext: this.arrays } : this.separate ? { main: this.baker, ext: this.arrays } : { main: this.arrays ?? this.baker, ext: null }; }
 
   dispose() {
     this.disposed = true;
+    this.smallArrays?.destroy(); this.smallArrays = null;
     this.arrays?.destroy(); this.arrays = null;
     for (const bm of this.images.values()) bm.close?.();
     for (const s of this.sets) this.forget(s);

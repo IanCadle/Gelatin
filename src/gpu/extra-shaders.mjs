@@ -625,9 +625,17 @@ if(G4_KHR_EXT&&dot(i.worldTan.xyz,i.worldTan.xyz)>0.25){hasVT=true;vT=safeNormal
 if(ht){
   let gx=matSlotUvD(ux,us,i.materialId,0u);let gy=matSlotUvD(uy,us,i.materialId,0u);
   let uv0=matSlotUv(slotPick(i.uv,i.uv1,i.materialId,0u),us,i.materialId,0u,max(max(abs(gx.x),abs(gx.y)),max(abs(gy.x),abs(gy.y))));
-  ta=select(textureSampleGrad(albedoTex,texSampler,uv0,lu,gx,gy),textureSampleGrad(extAlbedoTex,texSampler,uv0,lu,gx,gy),uExt);
-  if((mf&128u)==0u){to=select(textureSampleGrad(ormTex,texSampler,uv0,lu,gx,gy),textureSampleGrad(extOrmTex,texSampler,uv0,lu,gx,gy),uExt);}
-  if((mf&64u)==0u){let nxy=select(textureSampleGrad(normalTex,texSampler,uv0,lu,gx,gy),textureSampleGrad(extNormalTex,texSampler,uv0,lu,gx,gy),uExt).xy;let rn=recN(nxy);var tbn=cotF(Ng,dx,dy,gx,gy);if(G4_KHR_EXT&&hasVT){tbn=mat3x3f(vT,vB,Ng);}N=safeNormalize(tbn*vec3f(rn.xy*ns,max(rn.z,0.05)),Ng);}
+  var nxy=vec2f(0.5);
+  if(uExt){
+    ta=textureSampleGrad(extAlbedoTex,texSampler,uv0,lu,gx,gy);
+    if((mf&128u)==0u){to=textureSampleGrad(extOrmTex,texSampler,uv0,lu,gx,gy);}
+    if((mf&64u)==0u){nxy=textureSampleGrad(extNormalTex,texSampler,uv0,lu,gx,gy).xy;}
+  }else{
+    ta=textureSampleGrad(albedoTex,texSampler,uv0,lu,gx,gy);
+    if((mf&128u)==0u){to=textureSampleGrad(ormTex,texSampler,uv0,lu,gx,gy);}
+    if((mf&64u)==0u){nxy=textureSampleGrad(normalTex,texSampler,uv0,lu,gx,gy).xy;}
+  }
+  if((mf&64u)==0u){let rn=recN(nxy);var tbn=cotF(Ng,dx,dy,gx,gy);if(G4_KHR_EXT&&hasVT){tbn=mat3x3f(vT,vB,Ng);}N=safeNormalize(tbn*vec3f(rn.xy*ns,max(rn.z,0.05)),Ng);}
 }
 if(evalClip(i.worldPos,xF,u_frame)){discard;}
 if(holes&&m.optics.w>0.001&&clamp(ta.a*op*i.vCol.a,0.0,1.0)<m.optics.w){discard;}

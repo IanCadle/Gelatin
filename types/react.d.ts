@@ -75,6 +75,10 @@ export interface GelatinCanvasProps {
   gpuCull?: boolean;
   /** Minimum interval for fixed sun map updates from moving objects. Default 0. */
   shadowRefreshMs?: number;
+  /** Pack external maps tightly. Adding more maps may require rebuilding the arrays. */
+  compactTextures?: boolean;
+  /** Cap uncompressed external material textures at a power of two, 256 through 2048. Defaults to 2048. */
+  maxExternalTextureSize?: number;
   recoveryBackoffMs?: number;
   maxFieldPipelines?: number;
   onDeviceLostPermanent?: (info: { reason?: string; message?: string; attempts?: number }) => void;

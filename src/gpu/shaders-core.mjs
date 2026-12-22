@@ -72,6 +72,30 @@ if(!ht||!G4_TRIPLANAR||tw<0.01){
     var no:TexNO;var nGx=tB.gx;var nGy=tB.gy;
     if(G4_KHR_EXT&&uvMask(i.materialId)!=0u){let tN=slotUv(i,us,d0,d1,1u);let tM=slotUv(i,us,d0,d1,2u);let tO=slotUv(i,us,d0,d1,3u);nGx=tN.gx;nGy=tN.gy;no=sampNO(mf,lu,tN,tM,tO);}
     else{no=sampNO(mf,lu,tB,tB,tB);}
+    if((mf&1544u)!=0u&&(mf&8u)==0u){
+      let dist=distance(u_frame.camPosTime.xyz,i.worldPos);
+      if((mf&1024u)!=0u&&dist<184.){
+        let layer=textureNumLayers(albedoTex)-1u;
+        var tile=vec4f(0.);
+        if(dist<46.){tile=textureSampleLevel(albedoTex,texSampler,i.worldPos.xz/128.,layer,0.);}
+        if(dist>29.){let broad=textureSampleLevel(albedoTex,texSampler,i.worldPos.xz/512.,layer,1.);tile=mix(tile,broad,smoothstep(29.,46.,dist));}
+        let weight=(1.-smoothstep(122.,184.,dist))*tile.a;
+        let l=dot(tile.rgb,vec3f(.35,.53,.12));
+        ta=vec4f(ta.rgb*clamp(1.+(mix(vec3f(l),tile.rgb,.38)-.214)*weight*1.24,vec3f(.67),vec3f(1.52)),ta.a);
+      }
+      if((mf&512u)!=0u&&dist<3.8){
+        let fade=(1.-smoothstep(1.15,3.8,dist))*(1.-smoothstep(.0015,.006,max(length(tB.gx),length(tB.gy))));
+        if(fade>.001){
+          let fine=tB.uv*5.13+vec2f(.347,.612);let fx=tB.gx*5.13;let fy=tB.gy*5.13;
+          var grain:vec2f;
+          if(uExt){grain=textureSampleGrad(extNormalTex,texSampler,fine,lu,fx,fy).xy;}
+          else{grain=textureSampleGrad(normalTex,texSampler,fine,lu,fx,fy).xy;}
+          let relief=(grain-.5)*fade;
+          no.n=normalize(no.n+vec3f(relief*.40,0.));
+          no.o.g=clamp(no.o.g+dot(relief,vec2f(.07,-.052)),0.,1.);
+        }
+      }
+    }
     to=no.o;
     if((mf&64u)==0u){var tbn:mat3x3f;if(G4_KHR_EXT&&hasVT){tbn=mat3x3f(vT,vB,Ng);}else{tbn=cotF(Ng,dx,dy,nGx,nGy);}N=safeNormalize(tbn*vec3f(no.n.xy*ns,max(no.n.z,0.05)),Ng);}
   }
@@ -94,6 +118,13 @@ var mt=clamp(m.metalClearcoat.x*select(select(1.0,mix(0.88,1.06,to.b),ht&&m.meta
 let sdAbs=abs(i.instSeed);if(sdAbs>0.001&&sdAbs<1.5){al*=mix(vec3f(0.86,0.92,0.84),vec3f(1.12,1.06,0.94),sdAbs);}
 let cv=clamp(i.attr.y,0.05,1.0);let ew=clamp(i.attr.x*1.65,0.0,1.0)*m.wearCavity.x;
 if(ew>0.002){al=mix(al,m.wearColorAniso.rgb,ew*0.72);rg=clamp(rg+m.wearCavity.z*ew,0.04,0.98);}
+if((mf&8388608u)!=0u&&ht){
+let slope=clamp(1.-dot(N,Ng),0.,1.);
+let relief=select(0.,2.*ta.a-1.,(mf&264u)==256u);
+let pores=max(0.,relief);
+let spread=.28-.145*rg;
+rg=clamp(rg+spread*relief+.055*slope,.03,.98);
+to.r=1.-clamp(.54*pores+.14*slope,0.,.68);}
 let ao=clamp(mix(1.0,to.r,clamp(m.wearCavity.w,0.0,1.0))*mix(1.0,cv,clamp(m.wearCavity.y,0.0,1.0)),0.1,1.0);
 al*=mix(1.0,0.45+0.55*cv,clamp(m.wearCavity.y*0.55,0.0,0.85));
 let cc=m.metalClearcoat.y;let cr0=clamp(m.metalClearcoat.z,0.02,0.95);let cr=sqrt(clamp(cr0*cr0+gAa,0.0004,0.9025));

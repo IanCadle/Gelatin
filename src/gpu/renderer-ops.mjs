@@ -1758,7 +1758,7 @@ export function buildTelemetryOp(r, AOV_NAMES, KINDS) {
   for (const entry of r._rttDepths) targetB += texBytes(entry.texture);
   for (const [k, v] of Object.entries(r._rt ?? {})) if (!k.endsWith('v') && v && v.width) targetB += texBytes(v);
   const shadowB = texBytes(r._sunShadow) + texBytes(r._localShadow);
-  const textureB = arraySetBytes(r.pbrBaker) + arraySetBytes(r._textures?.arrays)
+  const textureB = arraySetBytes(r.pbrBaker) + arraySetBytes(r._textures?.arrays) + arraySetBytes(r._textures?.smallArrays)
     + texBytes(r._hdri?.envTex) + texBytes(r._hdri?.irrTex)
     + texBytes(r._skyBaker?.envTex) + texBytes(r._skyBaker?.irrTex)
     + texBytes(r._shoreMap?.texture);
@@ -2102,6 +2102,8 @@ export async function upgradeStubTextures(r, device, baker, stub, pending, needs
   const { MaterialTextures } = await import('./material-textures.mjs');
   if (r.disposed || r.device !== device) return;
   const real = new MaterialTextures(device, baker, {
+    compactTextures: r.opts.compactTextures === true,
+    maxExternalTextureSize: r.opts.maxExternalTextureSize,
     lazyBase: true,
     onReady: () => { if (r._world) { r._world.texturesDirty = true; r._sync(); } r._invalidateBundles(); r.opts.onNeedsFrame?.(); },
   });
@@ -3498,10 +3500,10 @@ export function runCompactMemoryOp(r, opts = null) {
     const usesBase = mats.some((m) => !m.textures && m.look?.texture);
     const wanted = r._textures.wantedSize(usesBase);
     if (wanted < r._textures.arrays.size) {
-      const before = arraySetBytes(r._textures.arrays);
+      const before = arraySetBytes(r._textures.arrays) + arraySetBytes(r._textures.smallArrays);
       r._textures.outdated = true;
       r._textures.place(mats);
-      const after = arraySetBytes(r._textures.arrays);
+      const after = arraySetBytes(r._textures.arrays) + arraySetBytes(r._textures.smallArrays);
       if (before > after) { freedBytes += (before - after); compacted = true; }
       r._bind();
     }

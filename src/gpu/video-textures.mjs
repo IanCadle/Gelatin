@@ -202,16 +202,17 @@ export function updateAtlasLayer(texSys, srcOrKey, opts = null) {
   let did = false;
   for (const s of texSys.sets) {
     if ((opts?.set && s !== opts.set) || s.baseLayer < 0) continue;
+    const page = s.small && texSys.smallArrays ? texSys.smallArrays : texSys.arrays;
     for (const [k, arr, off, srgb] of [
-      ['baseColor', texSys.arrays.albedoArray, 0, true],
-      ['emissive', texSys.arrays.albedoArray, 1, true],
-      ['lightmap', texSys.arrays.albedoArray, s.lightmapOffset, true],
-      ['mr', texSys.arrays.ormArray, 0, false],
+      ['baseColor', page.albedoArray, 0, true],
+      ['emissive', page.albedoArray, 1, true],
+      ['lightmap', page.albedoArray, s.lightmapOffset, true],
+      ['mr', page.ormArray, 0, false],
     ]) {
       if (opts?.slot && opts.slot !== k) continue;
       const src = s[k];
       if (!src || (src.key !== key && src.bitmap !== key && src !== key)) continue;
-      if (up(texSys.device, arr, texSys.arrays.size, texSys.arrays.mipCount, s.baseLayer + off, src, { ...opts, decoded: texSys.images.get(src.key), isSrgbTarget: srgb })) did = true;
+      if (up(texSys.device, arr, page.size, page.mipCount, s.baseLayer + off, src, { ...opts, decoded: texSys.images.get(src.key), isSrgbTarget: srgb })) did = true;
     }
   }
   return did;

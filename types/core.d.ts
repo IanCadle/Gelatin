@@ -332,7 +332,7 @@ export declare function packCompactScatterFlat(opts?: CompactScatterFlatOptions)
  * A picture for a material's texture slot: a URL (string or `URL`); a PNG, JPEG, WebP or AVIF file as a `File`, `Blob`, `ArrayBuffer`,
  * `Uint8Array` or `{ bytes, mimeType }`; raw pixels `{ rgba, width, height }` or an `ImageData`; an `<img>`, a canvas or an `ImageBitmap`;
  * or `{ index }`, a place in the `textures` of the scene. WebGPU also takes a `GPUTexture`.
- * Object descriptors may include per-slot UV transforms (`uvOffset`, `uvScale`, `uvRotation`, `texCoord`) and slot strengths (`scale`, `strength`).
+ * Object descriptors may include per-slot UV transforms (`uvOffset`, `uvScale`, `uvRotation`, `texCoord`), slot strengths (`scale`, `strength`), and `packedScanRelief: true` on offline-packed opaque BC7 `baseColorTexture` scans carrying signed relief in alpha for `deriveRoughness`.
  */
 export type TextureInput = string | object;
 
@@ -425,6 +425,14 @@ export interface MaterialInput {
   triplanar?: boolean | number;
   normalStrength?: number;
   aoStrength?: number;
+  /** WebGPU PBR only. Estimate roughness and occlusion from scan relief when no ORM is supplied.
+   * Static opaque repeating pairs with matching UVs store signed relief in albedo alpha on upload.
+   * Other pairs use normal slope only. */
+  deriveRoughness?: boolean;
+  /** Add filtered detail normals to opaque UV-mapped surfaces in WebGPU. */
+  surfaceMicro?: boolean;
+  /** Sample the optional final small-page clipmap layer for world-space ground colour. */
+  terrainClip?: boolean;
   /** Negative attributes.w encodes the fade distance for a local xyz anchor on compact scatter.
    * On leafLighting layers x=-32767 keeps detail stationary. x=-32766 uses y as the optional
    * inner range and z as wind flexibility. Use the same range across all vertices of a primitive. */
