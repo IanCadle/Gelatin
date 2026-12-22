@@ -512,6 +512,8 @@ export interface MaterialInput {
   fieldGraph?: object;
   /** Opt-in procedural pattern band-limiting set by `defineMaterial(..., { bandLimit: true })` (off by default in 1.x). */
   bandLimit?: boolean;
+  /** Opt-in close-up relief shading (`'none'` default in 1.x; `'pom'` enables Parallax Occlusion Mapping + sun self-shadowing on `defineMaterial` surfaces with `height`). */
+  relief?: 'none' | 'pom';
   sourceTag?: SourceTag;
   extensions?: Record<string, unknown>;
   extras?: unknown;
@@ -621,6 +623,7 @@ export interface ResolvedMaterial {
   ssssStrength?: number;
   wind: number;
   windFreq: number;
+  relief?: 'none' | 'pom';
   uniforms: Record<string, unknown> | null;
   fieldGraph: object | null;
 }

@@ -12,11 +12,11 @@ export const TEXTURE_SLOTS = /* @__PURE__ */ 'baseColorTexture normalTexture met
 /** Every setting a material accepts. One name per setting. */
 export const MATERIAL_KEYS = /* @__PURE__ */ new Set([
   ...TEXTURE_SLOTS,
-  ...'id name layer alphaMode alphaCutoff opacity doubleSided unlit shadowCatcher color roughness metallic clearcoat clearcoatRoughness clearcoatIor clearcoatMode geometricAA deriveRoughness surfaceMicro terrainClip scatterCollapse vertexIrradiance emissive emissiveIntensity lightmapIntensity lightmapTexCoord lightmapReplacesAmbient lightmapUvOffset lightmapUvScale lightmapUvRotation ior transmission thickness dispersion absorption sheenColor sheenRoughness iridescence iridescenceIor iridescenceThicknessRange specularFactor specularColor texture uvScale uvOffset uvRotation wrapS wrapT triplanar normalStrength aoStrength edgeWear edgeWearColor edgeWearRoughDelta cavityDarken anisotropy anisoMode anisoAngle sss ssss ssssRadius ssssStrength wind windFreq depthTest depthWrite colorWrite blending blend polygonOffset polygonOffsetFactor polygonOffsetUnits wireframe wireframeWidth wireframeLineWidth wireframeColor clipPlanes clipIntersection stencil pointSize sizeAttenuation pointShape lineWidth lineWorldUnits lineDash lineDashSize lineGapSize billboard spriteCenter spriteRotation uniforms fieldGraph sourceTag extensions extras'.split(' '),
+  ...'id name layer alphaMode alphaCutoff opacity doubleSided unlit shadowCatcher color roughness metallic clearcoat clearcoatRoughness clearcoatIor clearcoatMode geometricAA deriveRoughness surfaceMicro terrainClip scatterCollapse vertexIrradiance emissive emissiveIntensity lightmapIntensity lightmapTexCoord lightmapReplacesAmbient lightmapUvOffset lightmapUvScale lightmapUvRotation ior transmission thickness dispersion absorption sheenColor sheenRoughness iridescence iridescenceIor iridescenceThicknessRange specularFactor specularColor texture uvScale uvOffset uvRotation wrapS wrapT triplanar normalStrength aoStrength edgeWear edgeWearColor edgeWearRoughDelta cavityDarken anisotropy anisoMode anisoAngle sss ssss ssssRadius ssssStrength wind windFreq depthTest depthWrite colorWrite blending blend polygonOffset polygonOffsetFactor polygonOffsetUnits wireframe wireframeWidth wireframeLineWidth wireframeColor clipPlanes clipIntersection stencil pointSize sizeAttenuation pointShape lineWidth lineWorldUnits lineDash lineDashSize lineGapSize billboard spriteCenter spriteRotation relief uniforms fieldGraph sourceTag extensions extras'.split(' '),
 ]);
 
 // Only defineMaterial() writes these, next to the fieldGraph they describe.
-const FIELD_KEYS = ['kind', 'height', 'hash', 'isDynamic', 'estimatedCost', 'normalSpace', 'bandLimit'];
+const FIELD_KEYS = ['kind', 'height', 'hash', 'isDynamic', 'estimatedCost', 'normalSpace', 'bandLimit', 'relief'];
 /** The keys `m` may have: those of a material, and for a defineMaterial() result its own as well. */
 export const materialKeysFor = (m) => (m?.fieldGraph != null ? new Set([...MATERIAL_KEYS, ...FIELD_KEYS]) : MATERIAL_KEYS);
 
@@ -207,6 +207,7 @@ export function normalizeMaterial(desc = {}, report = null) {
     pointShape: pick('pointShape', POINT_SHAPES, 'disc'),
     lineDash: Array.isArray(ld) && fin(ld[0]) && fin(ld[1]) ? [Math.max(1e-4, ld[0]), Math.max(0, ld[1])] : (ld === true || m.lineDashSize != null ? [num('lineDashSize', 0.2, 1e-4, I), num('lineGapSize', 0.1, 0, I)] : null),
     billboard: m.billboard === 'cylindrical' ? 'cylindrical' : !!m.billboard,
+    relief: pick('relief', ['none', 'pom'], m.fieldGraph?.relief === 'pom' ? 'pom' : 'none'),
     uniforms, fieldGraph: m.fieldGraph ?? null,
     ...(m.fieldGraph != null ? { normalSpace: pick('normalSpace', ['tangent', 'world'], m.fieldGraph?.normalSpace === 'world' ? 'world' : 'tangent') } : null),
   };

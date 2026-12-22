@@ -568,7 +568,7 @@ export class GpuScene extends LiveScene {
           || (l.iridescence ?? 0) > 1e-4 || l.anisotropyTexture || l.thicknessTexture || l.bakedVertexLight || l.vertexIrradiance || l.hashedAlpha
           || l.lightmapUv1 || l.depthTest === false || l.depthWrite != null || l.colorWrite === false || l.blending !== 'normal'
           || l.blend || l.wireframe || l.billboard || l.stencil || l.polygonOffset || l.clipPlanes?.length > 0
-          || l.geometricAA === false || l.clearcoatMode === 'additive'
+          || l.geometricAA === false || l.clearcoatMode === 'additive' || l.relief === 'pom'
           || Math.abs((l.ior ?? 1.5) - 1.5) > 1e-4) return false;
     }
     return true;

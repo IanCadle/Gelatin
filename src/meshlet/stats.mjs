@@ -84,36 +84,40 @@ export function compileMeshletFieldEval(fieldOrGraph, opts = {}, vars = {}) {
   const hCcIor = Boolean(graph?.hasClearcoatIor || opts?.hasClearcoatIor || hasOut('clearcoatIor'));
   const hCcNrm = Boolean(graph?.hasClearcoatNormal || opts?.hasClearcoatNormal || hasOut('clearcoatNormal'));
   const worldNrm = (opts?.normalSpace ?? graph?.normalSpace) === 'world';
+  const usePom = Boolean(/\bfn\s+g4_eval_material_height\b/.test(s) && /\bG4_POM_MIN\b/.test(s));
   const gradFn = opts?.heightGradFn || graph?.heightGradFn || (s.match(/\bfn\s+([A-Za-z0-9_]+_height_grad)\s*\(/)?.[1] ?? null);
   const hasAnalyticGrad = Boolean(gradFn && new RegExp(`\\bfn\\s+${gradFn}\\b`).test(s));
 
   const { pos = 'i.worldPos', ng = 'Ng', uv = 'i.uv', attr = 'i.attr', mat = 'm', materialId = 'i.mdata.x' } = vars;
   const wPos = `${pos}+u_frame.rteOrigin.xyz`, wCam = 'u_frame.camPosTime.xyz+u_frame.rteOrigin.xyz';
-  const fiMap = {
-    pos: wPos, normal: ng, uv, time: 'u_frame.camPosTime.w',
-    materialId,
-    curvature: `${attr}.x`, cavity: `${attr}.y`, thickness: `${attr}.w`,
-    viewDir: 'Vf', cameraPos: wCam,
-    tangent: 'vec4f(0.0)', worldTan: 'vec4f(0.0)', uv1: uv, localPos: wPos, vertexScalar: '0.0',
-    dpPos: 'sqrt(dx*dx+dy*dy)', dpUv: 'sqrt(ux*ux+uy*uy)', dpLocalPos: 'sqrt(dx*dx+dy*dy)',
-  };
-  let fiArgs;
-  if (!hIn) {
-    fiArgs = [wPos, ng, uv, 'u_frame.camPosTime.w', `${attr}.x`, `${attr}.y`, `${attr}.w`, 'Vf', wCam];
-  } else {
-    fiArgs = [];
-    for (const fm of inBody.matchAll(/([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([^,;]+)/g)) {
-      const fnm = fm[1], ftp = fm[2].trim();
-      if (fnm === 'vCol' || fnm === 'vertexColor') fiArgs.push(ftp.startsWith('vec3') ? 'vec3f(1.0)' : 'vec4f(1.0)');
-      else if (fnm in fiMap) fiArgs.push(fiMap[fnm]);
-      else fiArgs.push(ftp.startsWith('vec4') ? 'vec4f(0.0)' : ftp.startsWith('vec3') ? 'vec3f(0.0)' : ftp.startsWith('vec2') ? 'vec2f(0.0)' : ftp === 'u32' ? '0u' : ftp === 'i32' ? '0' : ftp === 'bool' ? 'false' : '0.0');
+  const buildFiExpr = (posExpr, uvExpr) => {
+    const fiMap = {
+      pos: posExpr, normal: ng, uv: uvExpr, time: 'u_frame.camPosTime.w',
+      materialId,
+      curvature: `${attr}.x`, cavity: `${attr}.y`, thickness: `${attr}.w`,
+      viewDir: 'Vf', cameraPos: wCam,
+      tangent: 'vec4f(0.0)', worldTan: 'vec4f(0.0)', uv1: uvExpr, localPos: posExpr, vertexScalar: '0.0',
+      dpPos: 'sqrt(dx*dx+dy*dy)', dpUv: 'sqrt(ux*ux+uy*uy)', dpLocalPos: 'sqrt(dx*dx+dy*dy)',
+      duvDx: 'ux', duvDy: 'uy', dposDx: 'dx', dposDy: 'dy', dlocalDx: 'dx', dlocalDy: 'dy',
+    };
+    let args;
+    if (!hIn) {
+      args = [posExpr, ng, uvExpr, 'u_frame.camPosTime.w', `${attr}.x`, `${attr}.y`, `${attr}.w`, 'Vf', wCam];
+    } else {
+      args = [];
+      for (const fm of inBody.matchAll(/([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([^,;]+)/g)) {
+        const fnm = fm[1], ftp = fm[2].trim();
+        if (fnm === 'vCol' || fnm === 'vertexColor') args.push(ftp.startsWith('vec3') ? 'vec3f(1.0)' : 'vec4f(1.0)');
+        else if (fnm in fiMap) args.push(fiMap[fnm]);
+        else args.push(ftp.startsWith('vec4') ? 'vec4f(0.0)' : ftp.startsWith('vec3') ? 'vec3f(0.0)' : ftp.startsWith('vec2') ? 'vec2f(0.0)' : ftp === 'u32' ? '0u' : ftp === 'i32' ? '0' : ftp === 'bool' ? 'false' : '0.0');
+      }
     }
-  }
-  const uniSetup = hU
-    ? (/\bfn\s+g4_default_uniforms\b/.test(s)
-      ? 'var g4u:G4FieldUniforms=g4_default_uniforms();let fo=g4_eval_material(fi,g4u);'
-      : 'var g4u:G4FieldUniforms;let fo=g4_eval_material(fi,g4u);')
-    : 'let fo=g4_eval_material(fi);';
+    return `G4FieldInput(${args.join(',')})`;
+  };
+  const uniDecl = hU
+    ? (/\bfn\s+g4_default_uniforms\b/.test(s) ? 'var g4u:G4FieldUniforms=g4_default_uniforms();' : 'var g4u:G4FieldUniforms;')
+    : '';
+  const hCall = (fiExpr) => (hU ? `g4_eval_material_height(${fiExpr},g4u)` : `g4_eval_material_height(${fiExpr})`);
   let gradCall = hasAnalyticGrad ? `${gradFn}(fi)` : '';
   if (hasAnalyticGrad && hU && new RegExp(`\\bfn\\s+${gradFn}\\s*\\([^)]*,`).test(s)) gradCall = `${gradFn}(fi,g4u)`;
 
@@ -123,7 +127,9 @@ export function compileMeshletFieldEval(fieldOrGraph, opts = {}, vars = {}) {
     : '';
   const bumpCode = hasAnalyticGrad
     ? `let hg=${gradCall};let sg=hg-${ng}*dot(hg,${ng});N=safeNormalize(N-sg*(${mat}.texMapping.w*0.35),${ng});`
-    : (hH ? `let dhx=dpdx(fo.height);let dhy=dpdy(fo.height);let r1=cross(dy,${ng});let r2=cross(${ng},dx);let dt=dot(dx,r1);N=safeNormalize(N-select(vec3f(0.0),(dhx*r1+dhy*r2)/dt,abs(dt)>1e-30)*(${mat}.texMapping.w*0.35),${ng});` : '');
+    : (usePom
+      ? `let pT0=safeNormalize(cross(select(vec3f(0.0,1.0,0.0),vec3f(1.0,0.0,0.0),abs(${ng}.y)>0.95),${ng}),vec3f(1.0,0.0,0.0));let pB0=cross(${ng},pT0);let pEps=clamp(max(length(dx),length(dy))*0.5,1e-4,0.05);let pETx=dot(pT0*pEps,pR1)*pInv;let pETy=dot(pT0*pEps,pR2)*pInv;let pEBx=dot(pB0*pEps,pR1)*pInv;let pEBy=dot(pB0*pEps,pR2)*pInv;let pHT=${hCall(buildFiExpr('pHitP+pT0*pEps', 'pHitU+ux*pETx+uy*pETy'))};let pHB=${hCall(buildFiExpr('pHitP+pB0*pEps', 'pHitU+ux*pEBx+uy*pEBy'))};let pSg=pT0*((pHT-fo.height)/pEps)+pB0*((pHB-fo.height)/pEps);N=safeNormalize(N-pSg*(${mat}.texMapping.w*0.35),${ng});`
+      : (hH ? `let dhx=dpdx(fo.height);let dhy=dpdy(fo.height);let r1=cross(dy,${ng});let r2=cross(${ng},dx);let dt=dot(dx,r1);N=safeNormalize(N-select(vec3f(0.0),(dhx*r1+dhy*r2)/dt,abs(dt)>1e-30)*(${mat}.texMapping.w*0.35),${ng});` : ''));
   const noCode = hNo ? `N=safeNormalize(N+fo.normalOffset,${ng});` : '';
 
   const matMods = [];
@@ -146,9 +152,13 @@ export function compileMeshletFieldEval(fieldOrGraph, opts = {}, vars = {}) {
       : `let fCN0=safeNormalize(fo.clearcoatNormal,vec3f(0.0,0.0,1.0));g4_cc=vec4f(safeNormalize(fTbn*vec3f(fCN0.xy*${mat}.texMapping.w,max(fCN0.z,0.05)),${ng}),g4_cc.w);`)
     : '';
 
+  const evalBlock = usePom
+    ? `${uniDecl}let p0W=${wPos};var pHitP=p0W;var pHitU=${uv};g4_pomSh=1.0;let pR1=cross(dy,${ng});let pR2=cross(${ng},dx);let pDt=dot(dx,pR1);let pInv=select(0.0,1.0/pDt,abs(pDt)>1e-24);let pNoV=dot(${ng},Vf);let pSpan=max(G4_POM_MAX-G4_POM_MIN,0.0);let pDepth=pSpan*max(${mat}.texMapping.w*0.35,0.0)*smoothstep(0.05,0.25,pNoV);if(pDepth>1e-5&&pSpan>1e-6){let pVTan=Vf-${ng}*pNoV;let pFullP=(-pVTan/max(pNoV,0.25))*pDepth;let pFSx=dot(pFullP,pR1)*pInv;let pFSy=dot(pFullP,pR2)*pInv;let pFullU=ux*pFSx+uy*pFSy;let pInvS=1.0/pSpan;let pH0=clamp((${hCall(buildFiExpr('p0W', uv))}-G4_POM_MIN)*pInvS,0.0,1.0);var pT=0.0;if(pH0<1.0){let pN=u32(round(mix(24.0,8.0,clamp(pNoV,0.0,1.0))));let pDtS=1.0/f32(pN);var pLo=0.0;var pHi=1.0;var pHLo=pH0;var pHHi=pH0;var pFound=false;for(var ps=1u;ps<=pN;ps+=1u){let pt=f32(ps)*pDtS;let ph=clamp((${hCall(buildFiExpr('p0W+pFullP*pt', `${uv}+pFullU*pt`))}-G4_POM_MIN)*pInvS,0.0,1.0);if(ph>=1.0-pt){pHi=pt;pHHi=ph;pFound=true;break;}pLo=pt;pHLo=ph;}if(pFound){for(var pr=0u;pr<4u;pr+=1u){let pm=0.5*(pLo+pHi);let phm=clamp((${hCall(buildFiExpr('p0W+pFullP*pm', `${uv}+pFullU*pm`))}-G4_POM_MIN)*pInvS,0.0,1.0);if(phm>=1.0-pm){pHi=pm;pHHi=phm;}else{pLo=pm;pHLo=phm;}}let dLo=(1.0-pLo)-pHLo;let dHi=pHHi-(1.0-pHi);pT=mix(pLo,pHi,clamp(dLo/max(dLo+dHi,1e-6),0.0,1.0));}else{pT=1.0;}}pHitP=p0W+pFullP*pT;pHitU=${uv}+pFullU*pT;let pHitH=1.0-pT;let pSun=safeNormalize(u_frame.sunDirPower.xyz,vec3f(0.4,0.5,0.7));let pNoL=dot(${ng},pSun);if(u_frame.sunDirPower.w>1e-4&&pNoL>0.01&&pHitH<0.999){let pLTan=pSun-${ng}*pNoL;let pShP=(pLTan/max(pNoL,0.15))*((1.0-pHitH)*pDepth);let pSSx=dot(pShP,pR1)*pInv;let pSSy=dot(pShP,pR2)*pInv;let pShU=ux*pSSx+uy*pSSy;var pOcc=0.0;for(var pk=1u;pk<=8u;pk+=1u){let pu=(f32(pk)-0.5)*0.125;let pRayH=pHitH+pu*(1.0-pHitH);let pShH=clamp((${hCall(buildFiExpr('pHitP+pShP*pu', 'pHitU+pShU*pu'))}-G4_POM_MIN)*pInvS,0.0,1.0);pOcc=max(pOcc,(pShH-pRayH-0.015)*(1.0-pu*0.5)*4.5);}g4_pomSh=clamp(1.0-pOcc,0.0,1.0);}}let fi=${buildFiExpr('pHitP', 'pHitU')};let fo=${hU ? 'g4_eval_material(fi,g4u)' : 'g4_eval_material(fi)'};`
+    : `let fi=${buildFiExpr(wPos, uv)};${uniDecl}let fo=${hU ? 'g4_eval_material(fi,g4u)' : 'g4_eval_material(fi)'};`;
+
   const body = `let xF=u32(round(max(${mat}.windFlags.z,0.0)));let dnx=dpdx(${ng});let dny=dpdy(${ng});let gAa=select(min(0.25*max(dot(dnx,dnx),dot(dny,dny)),0.18),0.0,(xF&16u)!=0u);`
     + `let Vf=safeNormalize(u_frame.camPosTime.xyz-${pos},vec3f(0.0,0.0,1.0));`
-    + `let fi=G4FieldInput(${fiArgs.join(',')});${uniSetup}`
+    + evalBlock
     + (hOp ? `if(${mat}.optics.w>0.001&&clamp(fo.opacity,0.0,1.0)<${mat}.optics.w){discard;}` : '')
     + `var N=${ng};${tbnDecl}${nrmCode}${bumpCode}${noCode}`
     + `let ao=clamp(mix(1.0,clamp(${attr}.y,0.05,1.0),clamp(${mat}.wearCavity.y*0.45,0.0,1.0))${hAo ? '*clamp(fo.ao,0.05,1.0)' : ''},0.08,1.0);`
@@ -159,6 +169,11 @@ export function compileMeshletFieldEval(fieldOrGraph, opts = {}, vars = {}) {
   const patchPre = (basePre) => {
     let out = basePre;
     if (hSss) out = out.replace(/G4_SSS&&/g, 'true&&');
+    if (usePom) {
+      out = `${out}\nvar<private> g4_pomSh:f32=1.0;`
+        .replace('sh*=mix(1.0,smoothstep(0.12,0.68,ao),0.35*(1.0-max(dot(N,sd),0.0)));',
+          'sh*=g4_pomSh*mix(1.0,smoothstep(0.12,0.68,ao),0.35*(1.0-max(dot(N,sd),0.0)));');
+    }
     if (hShC || hShR) {
       out = `${out}\nvar<private> g4_fShC:vec3f;var<private> g4_fShR:f32;var<private> g4_fShOn:bool;`
         .replace('let ie=matExt[eB+13u];irK=ie.x;if(irK>0.001){irF=evalIrid(1.0,ie.y,nv,ie.w,F0);}}',

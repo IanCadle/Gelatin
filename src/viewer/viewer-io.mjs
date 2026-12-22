@@ -739,26 +739,33 @@ export const glFieldFs = (source, fields, extSpecs = null, opts = null) => {
   const outBody = /\bstruct\s+G4MaterialOut\s*\{([^}]*)\}/.exec(s)?.[1] ?? '';
   const hasIn = (k) => new RegExp(`\\b${k}\\b`).test(inBody);
   const hasOut = (k) => new RegExp(`\\b${k}\\b`).test(outBody);
-  const needDpPos = hasIn('dpPos'), needDpUv = hasIn('dpUv'), needDpLocal = hasIn('dpLocalPos');
-  const fiMap = {
-    pos: '(wp+RTE.xyz)', normal: 'G', uv: 'uv0', time: 'TIME',
-    curvature: 'at.x', cavity: 'at.y', thickness: 'at.w',
-    viewDir: 'vDir(wp)', cameraPos: '(E[0].xyz+RTE.xyz)',
-    tangent: 'wtF', worldTan: 'wtF', uv1: 'uv1', localPos: 'lpos', vertexScalar: '0.',
-    dpPos: 'sqrt(g4_dx*g4_dx+g4_dy*g4_dy)', dpUv: 'sqrt(g4_ux*g4_ux+g4_uy*g4_uy)', dpLocalPos: 'sqrt(g4_lx*g4_lx+g4_ly*g4_ly)',
-  };
-  let fiArgs;
-  if (inBody) {
-    fiArgs = [];
-    for (const fm of inBody.matchAll(/\b(float|int|uint|bool|vec[234])\s+([A-Za-z_][A-Za-z0-9_]*)\s*;/g)) {
-      const ftp = fm[1], fnm = fm[2];
-      if (fnm === 'vCol' || fnm === 'vertexColor') fiArgs.push(ftp === 'vec3' ? 'vc.rgb' : 'vc');
-      else if (fnm in fiMap) fiArgs.push(fiMap[fnm]);
-      else fiArgs.push(ftp === 'vec4' ? 'vec4(0.)' : ftp === 'vec3' ? 'vec3(0.)' : ftp === 'vec2' ? 'vec2(0.)' : ftp === 'uint' ? '0u' : ftp === 'int' ? '0' : ftp === 'bool' ? 'false' : '0.');
+  const usePom = Boolean(/\bfloat\s+g4_eval_material_height\b/.test(s) && /\bG4_POM_MIN\b/.test(s));
+  const needDpPos = usePom || hasIn('dpPos') || hasIn('dposDx') || hasIn('dposDy');
+  const needDpUv = usePom || hasIn('dpUv') || hasIn('duvDx') || hasIn('duvDy');
+  const needDpLocal = hasIn('dpLocalPos') || hasIn('dlocalDx') || hasIn('dlocalDy') || (usePom && hasIn('localPos'));
+  const buildFi = (posE, uvE, lpE) => {
+    const fmMap = {
+      pos: posE, normal: 'G', uv: uvE, time: 'TIME',
+      curvature: 'at.x', cavity: 'at.y', thickness: 'at.w',
+      viewDir: 'vDir(wp)', cameraPos: '(E[0].xyz+RTE.xyz)',
+      tangent: 'wtF', worldTan: 'wtF', uv1: 'uv1', localPos: lpE, vertexScalar: '0.',
+      dpPos: 'sqrt(g4_dx*g4_dx+g4_dy*g4_dy)', dpUv: 'sqrt(g4_ux*g4_ux+g4_uy*g4_uy)', dpLocalPos: 'sqrt(g4_lx*g4_lx+g4_ly*g4_ly)',
+      duvDx: 'g4_ux', duvDy: 'g4_uy', dposDx: 'g4_dx', dposDy: 'g4_dy', dlocalDx: 'g4_lx', dlocalDy: 'g4_ly',
+    };
+    let args;
+    if (inBody) {
+      args = [];
+      for (const fm of inBody.matchAll(/\b(float|int|uint|bool|vec[234])\s+([A-Za-z_][A-Za-z0-9_]*)\s*;/g)) {
+        const ftp = fm[1], fnm = fm[2];
+        if (fnm === 'vCol' || fnm === 'vertexColor') args.push(ftp === 'vec3' ? 'vc.rgb' : 'vc');
+        else if (fnm in fmMap) args.push(fmMap[fnm]);
+        else args.push(ftp === 'vec4' ? 'vec4(0.)' : ftp === 'vec3' ? 'vec3(0.)' : ftp === 'vec2' ? 'vec2(0.)' : ftp === 'uint' ? '0u' : ftp === 'int' ? '0' : ftp === 'bool' ? 'false' : '0.');
+      }
+    } else {
+      args = [posE, 'G', uvE, 'TIME', 'at.x', 'at.y', 'at.w', 'vDir(wp)', '(E[0].xyz+RTE.xyz)'];
     }
-  } else {
-    fiArgs = ['(wp+RTE.xyz)', 'G', 'uv0', 'TIME', 'at.x', 'at.y', 'at.w', 'vDir(wp)', '(E[0].xyz+RTE.xyz)'];
-  }
+    return `G4FieldInput(${args.join(',')})`;
+  };
   const hAo = hasOut('ao'), hNo = hasOut('normalOffset'), hN = hasOut('normal'), hH = !outBody || hasOut('height');
   const hEm = !outBody || hasOut('emissive'), hCo = !outBody || hasOut('clearcoat');
   const hCr = hasOut('clearcoatRoughness'), hCcIor = hasOut('clearcoatIor'), hCcN = hasOut('clearcoatNormal'), hTh = hasOut('thickness');
@@ -767,15 +774,18 @@ export const glFieldFs = (source, fields, extSpecs = null, opts = null) => {
     .filter((t) => t?.name && !new RegExp(`\\buniform\\s+\\w*sampler\\w*\\s+${t.name}\\b`).test(s))
     .map((t) => `uniform ${t.dimension === 'cube' ? 'samplerCube' : t.dimension === '3d' ? 'sampler3D' : t.dimension === '2d-array' ? 'sampler2DArray' : 'sampler2D'} ${t.name};`)
     .join('\n');
+  const dwpX = usePom ? 'g4_dx' : 'dFdx(wp)', dwpY = usePom ? 'g4_dy' : 'dFdy(wp)', duvX = usePom ? 'g4_ux' : 'dFdx(uv0)', duvY = usePom ? 'g4_uy' : 'dFdy(uv0)';
   const normPerturb = !hN ? '' : worldN
     ? 'vec3 fn0=o.normal;float fnl2=dot(fn0,fn0);N=fnl2>1e-8?fn0*inversesqrt(fnl2):G;'
-    : 'vec3 fn0=o.normal;float fnl2=dot(fn0,fn0);if(fnl2>1e-6){fn0*=inversesqrt(fnl2);mat3 ftbn=hasVT?mat3(vT,vB,N):frame(N,dFdx(wp),dFdy(wp),dFdx(uv0),dFdy(uv0));if(!hasVT&&dot(ftbn[0],ftbn[0])<1e-6){vec3 ft=normalize(cross(abs(N.y)>.95?vec3(1.,0.,0.):vec3(0.,1.,0.),N));ftbn=mat3(ft,cross(N,ft),N);}vec3 nw=ftbn*vec3(fn0.xy*M[5].y,max(fn0.z,.05));float nl2=dot(nw,nw);if(nl2>1e-12)N=nw*inversesqrt(nl2);}';
-  const heightBump = hH
-    ? '{vec3 dx=dFdx(wp),dy=dFdy(wp),r=cross(dy,G),q=cross(G,dx);float d=dot(dx,r);if(abs(d)>1e-30)N=normalize(N-(dFdx(o.height)*r+dFdy(o.height)*q)/d*(M[5].y*.35));}'
-    : '';
+    : `vec3 fn0=o.normal;float fnl2=dot(fn0,fn0);if(fnl2>1e-6){fn0*=inversesqrt(fnl2);mat3 ftbn=hasVT?mat3(vT,vB,N):frame(N,${dwpX},${dwpY},${duvX},${duvY});if(!hasVT&&dot(ftbn[0],ftbn[0])<1e-6){vec3 ft=normalize(cross(abs(N.y)>.95?vec3(1.,0.,0.):vec3(0.,1.,0.),N));ftbn=mat3(ft,cross(N,ft),N);}vec3 nw=ftbn*vec3(fn0.xy*M[5].y,max(fn0.z,.05));float nl2=dot(nw,nw);if(nl2>1e-12)N=nw*inversesqrt(nl2);}`;
+  const glUniDecl = fields.length ? `G4FieldUniforms g4u=G4FieldUniforms(${fields.map((f, i) => `U[${i}]${{ f32: '.x', bool: '.x>.5', vec2: '.xy', vec3: '.xyz' }[f.type] ?? ''}`).join()});` : '';
+  const glHCall = (fiE) => `g4_eval_material_height(${fiE}${fields.length ? ',g4u' : ''})`;
+  const heightBump = usePom
+    ? `{vec3 pT0=hasVT?vT:normalize(cross(abs(G.y)>.95?vec3(1.,0.,0.):vec3(0.,1.,0.),G));vec3 pB0=hasVT?vB:cross(G,pT0);float pEps=clamp(max(length(g4_dx),length(g4_dy))*.5,1e-4,.05);float pETx=dot(pT0*pEps,pR1)*pInv,pETy=dot(pT0*pEps,pR2)*pInv,pEBx=dot(pB0*pEps,pR1)*pInv,pEBy=dot(pB0*pEps,pR2)*pInv;float pHT=${glHCall(buildFi('pHitP+pT0*pEps', 'pHitU+g4_ux*pETx+g4_uy*pETy', needDpLocal ? 'pHitL+g4_lx*pETx+g4_ly*pETy' : 'lpos'))};float pHB=${glHCall(buildFi('pHitP+pB0*pEps', 'pHitU+g4_ux*pEBx+g4_uy*pEBy', needDpLocal ? 'pHitL+g4_lx*pEBx+g4_ly*pEBy' : 'lpos'))};N=normalize(N-(pT0*((pHT-o.height)/pEps)+pB0*((pHB-o.height)/pEps))*(M[5].y*.35));}`
+    : (hH ? '{vec3 dx=dFdx(wp),dy=dFdy(wp),r=cross(dy,G),q=cross(G,dx);float d=dot(dx,r);if(abs(d)>1e-30)N=normalize(N-(dFdx(o.height)*r+dFdy(o.height)*q)/d*(M[5].y*.35));}' : '');
   const ccNormCode = !hCcN ? '' : worldN
     ? 'vec3 fc0=o.clearcoatNormal;float fcl2=dot(fc0,fc0);g4_fCcN=fcl2>1e-8?fc0*inversesqrt(fcl2):G;g4_fCcNOn=true;'
-    : 'vec3 fc0=o.clearcoatNormal;float fcl2=dot(fc0,fc0);if(fcl2>1e-6){fc0*=inversesqrt(fcl2);mat3 ctbn=hasVT?mat3(vT,vB,G):frame(G,dFdx(wp),dFdy(wp),dFdx(uv0),dFdy(uv0));if(!hasVT&&dot(ctbn[0],ctbn[0])<1e-6){vec3 ft=normalize(cross(abs(G.y)>.95?vec3(1.,0.,0.):vec3(0.,1.,0.),G));ctbn=mat3(ft,cross(G,ft),G);}vec3 cnw=ctbn*vec3(fc0.xy*M[5].y,max(fc0.z,.05));float cnl2=dot(cnw,cnw);if(cnl2>1e-12){g4_fCcN=cnw*inversesqrt(cnl2);g4_fCcNOn=true;}}';
+    : `vec3 fc0=o.clearcoatNormal;float fcl2=dot(fc0,fc0);if(fcl2>1e-6){fc0*=inversesqrt(fcl2);mat3 ctbn=hasVT?mat3(vT,vB,G):frame(G,${dwpX},${dwpY},${duvX},${duvY});if(!hasVT&&dot(ctbn[0],ctbn[0])<1e-6){vec3 ft=normalize(cross(abs(G.y)>.95?vec3(1.,0.,0.):vec3(0.,1.,0.),G));ctbn=mat3(ft,cross(G,ft),G);}vec3 cnw=ctbn*vec3(fc0.xy*M[5].y,max(fc0.z,.05));float cnl2=dot(cnw,cnw);if(cnl2>1e-12){g4_fCcN=cnw*inversesqrt(cnl2);g4_fCcNOn=true;}}`;
   const extOverrides = [
     hCr ? 'g4_fCr=clamp(o.clearcoatRoughness,.02,.95);' : '',
     hCcIor ? 'g4_fCcIor=clamp(o.clearcoatIor,1.,3.);' : '',
@@ -785,12 +795,15 @@ export const glFieldFs = (source, fields, extSpecs = null, opts = null) => {
     (hShC || hShR) ? `g4_fShOn=true;g4_fShC=${hShC ? 'max(o.sheenColor,vec3(0.))' : 'vec3(0.)'};g4_fShR=${hShR ? 'clamp(o.sheenRoughness,.07,1.)' : '.5'};` : '',
     ccNormCode,
   ].join('');
+  const evalCode = usePom
+    ? `${glUniDecl}vec3 p0W=wp+RTE.xyz,pHitP=p0W${needDpLocal ? ',pHitL=lpos' : ''};vec2 pHitU=uv0;g4_pomSh=1.;vec3 pR1=cross(g4_dy,G),pR2=cross(G,g4_dx);float pDt=dot(g4_dx,pR1),pInv=abs(pDt)>1e-24?1./pDt:0.;vec3 pVf=vDir(wp);float pNoV=dot(G,pVf),pSpan=max(G4_POM_MAX-G4_POM_MIN,0.),pDepth=pSpan*max(M[5].y*.35,0.)*smoothstep(.05,.25,pNoV);if(pDepth>1e-5&&pSpan>1e-6){vec3 pFullP=(-(pVf-G*pNoV)/max(pNoV,.25))*pDepth;float pFSx=dot(pFullP,pR1)*pInv,pFSy=dot(pFullP,pR2)*pInv;vec2 pFullU=g4_ux*pFSx+g4_uy*pFSy;${needDpLocal ? 'vec3 pFullL=g4_lx*pFSx+g4_ly*pFSy;' : ''}float pInvS=1./pSpan,pH0=clamp((${glHCall(buildFi('p0W', 'uv0', needDpLocal ? 'lpos' : 'lpos'))}-G4_POM_MIN)*pInvS,0.,1.),pT=0.;if(pH0<1.){int pN=int(floor(mix(24.,8.,clamp(pNoV,0.,1.))+.5));float pDtS=1./float(pN),pLo=0.,pHi=1.,pHLo=pH0,pHHi=pH0;bool pFound=false;for(int ps=1;ps<=24;ps++){if(ps>pN)break;float pt=float(ps)*pDtS,ph=clamp((${glHCall(buildFi('p0W+pFullP*pt', 'uv0+pFullU*pt', needDpLocal ? 'lpos+pFullL*pt' : 'lpos'))}-G4_POM_MIN)*pInvS,0.,1.);if(ph>=1.-pt){pHi=pt;pHHi=ph;pFound=true;break;}pLo=pt;pHLo=ph;}if(pFound){for(int pr=0;pr<4;pr++){float pm=.5*(pLo+pHi),phm=clamp((${glHCall(buildFi('p0W+pFullP*pm', 'uv0+pFullU*pm', needDpLocal ? 'lpos+pFullL*pm' : 'lpos'))}-G4_POM_MIN)*pInvS,0.,1.);if(phm>=1.-pm){pHi=pm;pHHi=phm;}else{pLo=pm;pHLo=phm;}}float dLo=(1.-pLo)-pHLo,dHi=pHHi-(1.-pHi);pT=mix(pLo,pHi,clamp(dLo/max(dLo+dHi,1e-6),0.,1.));}else pT=1.;}pHitP=p0W+pFullP*pT;pHitU=uv0+pFullU*pT;${needDpLocal ? 'pHitL=lpos+pFullL*pT;' : ''}float pHitH=1.-pT,pNoL=dot(G,SUN);if(E[1].w>1e-4&&pNoL>.01&&pHitH<.999){vec3 pShP=((SUN-G*pNoL)/max(pNoL,.15))*((1.-pHitH)*pDepth);float pSSx=dot(pShP,pR1)*pInv,pSSy=dot(pShP,pR2)*pInv;vec2 pShU=g4_ux*pSSx+g4_uy*pSSy;${needDpLocal ? 'vec3 pShL=g4_lx*pSSx+g4_ly*pSSy;' : ''}float pOcc=0.;for(int pk=1;pk<=8;pk++){float pu=(float(pk)-.5)*.125,pRayH=pHitH+pu*(1.-pHitH),pShH=clamp((${glHCall(buildFi('pHitP+pShP*pu', 'pHitU+pShU*pu', needDpLocal ? 'pHitL+pShL*pu' : 'lpos'))}-G4_POM_MIN)*pInvS,0.,1.);pOcc=max(pOcc,(pShH-pRayH-.015)*(1.-pu*.5)*4.5);}g4_pomSh=clamp(1.-pOcc,0.,1.);}}G4MaterialOut o=g4_eval_material(${buildFi('pHitP', 'pHitU', needDpLocal ? 'pHitL' : 'lpos')}${fields.length ? ',g4u' : ''});`
+    : `${glUniDecl}G4MaterialOut o=g4_eval_material(${buildFi('(wp+RTE.xyz)', 'uv0', 'lpos')}${fields.length ? ',g4u' : ''});`;
   return `uniform vec4 U[${Math.max(1, fields.length)}];${extDecls ? `\n${extDecls}` : ''}
 ${s}
 void main(){${needDpPos ? 'vec3 g4_dx=dFdx(wp),g4_dy=dFdy(wp);' : ''}${needDpUv ? 'vec2 g4_ux=dFdx(uv0),g4_uy=dFdy(uv0);' : ''}${needDpLocal ? 'vec3 g4_lx=dFdx(lpos),g4_ly=dFdy(lpos);' : ''}vec3 n0=normalize(wn);float fs=!gl_FrontFacing&&M[5].w>.5?-1.:1.;vec3 G=n0*fs;
 bool hasVT=dot(wt.xyz,wt.xyz)>.25;vec3 vT=vec3(1.,0.,0.),vB=vec3(0.,0.,1.);vec4 wtF=vec4(0.);
 if(hasVT){vec3 t0=wt.xyz-n0*dot(wt.xyz,n0);float tl=dot(t0,t0);if(tl>1e-8){vT=t0*inversesqrt(tl)*fs;float hs=wt.w<0.?-1.:1.;vB=cross(n0,vT)*hs;wtF=vec4(vT,hs);}else hasVT=false;}
-G4MaterialOut o=g4_eval_material(G4FieldInput(${fiArgs.join(',')})${fields.length ? `,G4FieldUniforms(${fields.map((f, i) => `U[${i}]${{ f32: '.x', bool: '.x>.5', vec2: '.xy', vec3: '.xyz' }[f.type] ?? ''}`).join()})` : ''});
+${evalCode}
 vec3 N=G;${normPerturb}${heightBump}${hNo ? 'N=normalize(N+o.normalOffset);' : ''}
 vec3 al=max(o.color,vec3(0.))*vc.rgb;float rg=clamp(o.roughness,.03,.98),ao=clamp(mix(1.,hasVertexIrradiance()?1.:clamp(at.y,.05,1.),clamp(M[3].y*.45,0.,1.))${hAo ? '*clamp(o.ao,.05,1.)' : ''},.08,1.);${extOverrides}
 fc=A!=0&&A!=8&&A!=9?vec4(aov(al,N,rg,at.x,ao),1.):show(surface(G,N,al,rg,clamp(o.metallic,0.,1.),${hCo ? 'clamp(o.clearcoat,0.,1.)' : 'M[1].y'},ao,${hEm ? 'max(o.emissive,vec3(0.))*M[2].w' : 'M[2].rgb*M[2].w'},vT,vB,hasVT),A==0?clamp(M[6].z*vc.a${hOp ? '*clamp(o.opacity,0.,1.)' : ''},0.,1.):1.);}`;

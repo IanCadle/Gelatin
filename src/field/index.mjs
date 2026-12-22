@@ -397,12 +397,19 @@ export function compileField(builderFn, opts = {}) {
   }));
   const uniformLayout = layoutFieldUniformsStd140(uniforms);
 
+  const heightCpu = wgslRes.hasPom && graph.isMaterial && graph.channels.height
+    ? emitJS(graph.channels.height, { ...opts, _graph: undefined, fnName: 'g4_eval_height' }).fn
+    : null;
+
   return {
     ast,
     type: graph.isMaterial ? 'material' : ast.type,
     wgsl: wgslRes.code,
     glsl: glslRes.code,
     cpu: jsRes.fn,
+    heightCpu,
+    hasPom: wgslRes.hasPom,
+    heightRange: wgslRes.heightRange,
     uniforms,
     uniformLayout,
     hasAnalyticalHeightGrad: wgslRes.hasAnalyticalHeightGrad,
@@ -742,7 +749,7 @@ const PAINT_KEYS = ['texture', 'baseColorTexture', 'normalTexture', 'metallicRou
 const REMOVED_SETTINGS = /* @__PURE__ */ (() => ({ ...REMOVED_MATERIAL_KEYS, ...Object.fromEntries(PAINT_KEYS.map((k) => [k, PAINTED])) }))();
 // Everything else a material accepts is passed on as given.
 const SETTING_KEYS = /* @__PURE__ */ (() => [...MATERIAL_KEYS].filter((k) => !Object.hasOwn(MATERIAL_CHANNELS, k) && !PAINT_KEYS.includes(k) && k !== 'sourceTag'))();
-const OPTION_KEYS = /* @__PURE__ */ (() => new Set([...SETTING_KEYS, 'sourceTag', 'file', 'line', 'fnName', 'hoistThreshold', 'textures', 'normalSpace', 'bandLimit']))();
+const OPTION_KEYS = /* @__PURE__ */ (() => new Set([...SETTING_KEYS, 'sourceTag', 'file', 'line', 'fnName', 'hoistThreshold', 'textures', 'normalSpace', 'bandLimit', 'relief']))();
 
 function normalizeDefineTextures(rawTex) {
   if (!rawTex || typeof rawTex !== 'object') return null;
@@ -780,14 +787,18 @@ function buildControlFlowMaterialCode(compiledVtx, surfaceKeys, target = 'wgsl')
   const hasLocal = compiledVtx.usedInputs.includes('localPos');
   const hasVScalar = compiledVtx.usedInputs.includes('vertexScalar');
   const surfExtra = compiledVtx.surfExtraInputs ?? [];
-  const hasDpPos = surfExtra.includes('dpPos');
-  const hasDpUv = surfExtra.includes('dpUv');
-  const hasDpLocal = surfExtra.includes('dpLocalPos');
+  const EXTRA_IN_TYPES = {
+    dpPos: ['vec3<f32>', 'vec3'], dpUv: ['vec2<f32>', 'vec2'], dpLocalPos: ['vec3<f32>', 'vec3'],
+    duvDx: ['vec2<f32>', 'vec2'], duvDy: ['vec2<f32>', 'vec2'],
+    dposDx: ['vec3<f32>', 'vec3'], dposDy: ['vec3<f32>', 'vec3'],
+    dlocalDx: ['vec3<f32>', 'vec3'], dlocalDy: ['vec3<f32>', 'vec3'],
+  };
   const has = (k) => surfaceKeys.has(k);
   const optKeys = [...Object.keys(OPTIONAL_MATERIAL_CHANNELS).filter((k) => has(k)), ...(has('opacity') ? ['opacity'] : [])];
 
   if (isWgsl) {
-    const extraIn = `${hasVCol ? '  vCol: vec4<f32>,\n' : ''}${hasTan ? '  tangent: vec4<f32>,\n' : ''}${hasUv1 ? '  uv1: vec2<f32>,\n' : ''}${hasLocal ? '  localPos: vec3<f32>,\n' : ''}${hasVScalar ? '  vertexScalar: f32,\n' : ''}${hasDpPos ? '  dpPos: vec3<f32>,\n' : ''}${hasDpUv ? '  dpUv: vec2<f32>,\n' : ''}${hasDpLocal ? '  dpLocalPos: vec3<f32>,\n' : ''}`;
+    let extraIn = `${hasVCol ? '  vCol: vec4<f32>,\n' : ''}${hasTan ? '  tangent: vec4<f32>,\n' : ''}${hasUv1 ? '  uv1: vec2<f32>,\n' : ''}${hasLocal ? '  localPos: vec3<f32>,\n' : ''}${hasVScalar ? '  vertexScalar: f32,\n' : ''}`;
+    for (const k of surfExtra) if (k in EXTRA_IN_TYPES) extraIn += `  ${k}: ${EXTRA_IN_TYPES[k][0]},\n`;
     const inputStruct = extraIn ? FIELD_INPUT_STRUCT_WGSL.replace('};', `${extraIn}};`) : FIELD_INPUT_STRUCT_WGSL;
     const optFields = optKeys.map((k) => `  ${k}: ${WGSL_TYPE[OPTIONAL_MATERIAL_CHANNELS[k]?.type ?? 'f32']},`).join('\n');
     const parts = [
@@ -795,6 +806,9 @@ function buildControlFlowMaterialCode(compiledVtx, surfaceKeys, target = 'wgsl')
       inputStruct,
       `struct G4MaterialOut {\n  color: vec3<f32>,\n  roughness: f32,\n  metallic: f32,\n  height: f32,\n  clearcoat: f32,\n  emissive: vec3<f32>,\n${optFields ? `${optFields}\n` : ''}};`,
     ];
+    if (compiledVtx.hasPom && compiledVtx.heightRange) {
+      parts.push(`const G4_POM_MIN: f32 = ${fmtFloat(compiledVtx.heightRange[0])};\nconst G4_POM_MAX: f32 = ${fmtFloat(compiledVtx.heightRange[1])};`);
+    }
     if (hasU) parts.push('fn g4_default_uniforms() -> G4FieldUniforms {\n  return g4_default_vertex_uniforms();\n}');
     const params = hasU ? 'inp: G4FieldInput, u: G4FieldUniforms' : 'inp: G4FieldInput';
     if (compiledVtx.hasSurfaceStage) {
@@ -814,6 +828,13 @@ function buildControlFlowMaterialCode(compiledVtx, surfaceKeys, target = 'wgsl')
         `    ${has('emissive') ? 's.emissive' : 'vec3<f32>(0.0, 0.0, 0.0)'}${optArgs}\n` +
         `  );\n}`
       );
+      if (compiledVtx.hasPom && has('height')) {
+        parts.push(
+          `fn g4_eval_material_height(${params}) -> f32 {\n` +
+          `  let vin = G4FieldVertexIn(inp.pos, inp.normal, ${hasTan ? 'inp.tangent' : 'vec4<f32>(1.0, 0.0, 0.0, 1.0)'}, inp.uv, inp.time, inp.time, 0.0, ${hasVCol ? 'inp.vCol' : 'vec4<f32>(1.0)'});\n` +
+          `  return ${call}.height;\n}`
+        );
+      }
     } else {
       parts.push(
         `fn g4_eval_material(${params}) -> G4MaterialOut {\n` +
@@ -824,7 +845,8 @@ function buildControlFlowMaterialCode(compiledVtx, surfaceKeys, target = 'wgsl')
   }
 
   const baseGlsl = compiledVtx.glsl.replace(/^#version\s+300\s+es\s*\n(?:precision\s+\w+\s+\w+;\s*\n)*/m, '').trim();
-  const extraIn = `${hasVCol ? '  vec4 vCol;\n' : ''}${hasTan ? '  vec4 tangent;\n' : ''}${hasUv1 ? '  vec2 uv1;\n' : ''}${hasLocal ? '  vec3 localPos;\n' : ''}${hasVScalar ? '  float vertexScalar;\n' : ''}${hasDpPos ? '  vec3 dpPos;\n' : ''}${hasDpUv ? '  vec2 dpUv;\n' : ''}${hasDpLocal ? '  vec3 dpLocalPos;\n' : ''}`;
+  let extraIn = `${hasVCol ? '  vec4 vCol;\n' : ''}${hasTan ? '  vec4 tangent;\n' : ''}${hasUv1 ? '  vec2 uv1;\n' : ''}${hasLocal ? '  vec3 localPos;\n' : ''}${hasVScalar ? '  float vertexScalar;\n' : ''}`;
+  for (const k of surfExtra) if (k in EXTRA_IN_TYPES) extraIn += `  ${EXTRA_IN_TYPES[k][1]} ${k};\n`;
   const inputStruct = `struct G4FieldInput {\n  vec3 pos;\n  vec3 normal;\n  vec2 uv;\n  float time;\n  float curvature;\n  float cavity;\n  float thickness;\n  vec3 viewDir;\n  vec3 cameraPos;\n${extraIn}};`;
   const optFields = optKeys.map((k) => `  ${GLSL_CH_TYPE[OPTIONAL_MATERIAL_CHANNELS[k]?.type ?? 'f32']} ${k};`).join('\n');
   const parts = [
@@ -832,6 +854,9 @@ function buildControlFlowMaterialCode(compiledVtx, surfaceKeys, target = 'wgsl')
     inputStruct,
     `struct G4MaterialOut {\n  vec3 color;\n  float roughness;\n  float metallic;\n  float height;\n  float clearcoat;\n  vec3 emissive;\n${optFields ? `${optFields}\n` : ''}};`,
   ];
+  if (compiledVtx.hasPom && compiledVtx.heightRange) {
+    parts.push(`const float G4_POM_MIN = ${fmtFloat(compiledVtx.heightRange[0])};\nconst float G4_POM_MAX = ${fmtFloat(compiledVtx.heightRange[1])};`);
+  }
   if (hasU) parts.push('G4FieldUniforms g4_default_uniforms() {\n  return g4_default_vertex_uniforms();\n}');
   const params = hasU ? 'G4FieldInput inp, G4FieldUniforms u' : 'G4FieldInput inp';
   if (compiledVtx.hasSurfaceStage) {
@@ -851,6 +876,13 @@ function buildControlFlowMaterialCode(compiledVtx, surfaceKeys, target = 'wgsl')
       `    ${has('emissive') ? 's.emissive' : 'vec3(0.0, 0.0, 0.0)'}${optArgs}\n` +
       `  );\n}`
     );
+    if (compiledVtx.hasPom && has('height')) {
+      parts.push(
+        `float g4_eval_material_height(${params}) {\n` +
+        `  G4FieldVertexIn vin = G4FieldVertexIn(inp.pos, inp.normal, ${hasTan ? 'inp.tangent' : 'vec4(1.0, 0.0, 0.0, 1.0)'}, inp.uv, inp.time, inp.time, 0.0, ${hasVCol ? 'inp.vCol' : 'vec4(1.0)'});\n` +
+        `  return ${call}.height;\n}`
+      );
+    }
   } else {
     parts.push(
       `G4MaterialOut g4_eval_material(${params}) {\n` +
@@ -882,6 +914,14 @@ export function defineMaterial(builderOrName, maybeBuilderOrOpts = {}, maybeOpts
       if (Array.isArray(e)) return e.some(hasVInput);
       return e instanceof Expr && (e.op === 'vinput' || e.args.some(hasVInput));
     };
+    const seenD = new WeakSet();
+    const hasDerivNode = (e) => {
+      if (!e || typeof e !== 'object' || seenD.has(e)) return false;
+      seenD.add(e);
+      if (Array.isArray(e)) return e.some(hasDerivNode);
+      return e instanceof Expr && (e.op === 'fwidth' || e.op === 'dpdx' || e.op === 'dpdy' || e.args.some(hasDerivNode));
+    };
+    const wantPomRoute = (opts.relief ?? raw?.relief) === 'pom';
     const hasVertexOrControl = Boolean(
       built.scope.rootBlock.statements.length > 0 ||
       built.scope.texSampleCounter > 0 ||
@@ -890,7 +930,8 @@ export function defineMaterial(builderOrName, maybeBuilderOrOpts = {}, maybeOpts
         raw.vertexNormal != null ||
         raw.maxDisplacement != null ||
         raw.displacementSpace != null ||
-        Object.values(raw).some(hasVInput)
+        Object.values(raw).some(hasVInput) ||
+        (wantPomRoute && Object.values(raw).some(hasDerivNode))
       ))
     );
     if (hasVertexOrControl) vtxPreBuilt = { ...built, rawOut: raw };
@@ -912,6 +953,7 @@ export function defineMaterial(builderOrName, maybeBuilderOrOpts = {}, maybeOpts
     ...VERTEX_RESULT_KEYS,
     'normalSpace',
     'bandLimit',
+    'relief',
   ]);
   const removedResultKeys = { ...REMOVED_SETTINGS };
   delete removedResultKeys.ao;
@@ -923,7 +965,12 @@ export function defineMaterial(builderOrName, maybeBuilderOrOpts = {}, maybeOpts
     throw new RangeError(`defineMaterial: normalSpace must be 'tangent' or 'world', got ${JSON.stringify(normalSpaceRaw)}`);
   }
   const normalSpace = normalSpaceRaw;
-  const bandLimit = Boolean(opts.bandLimit ?? raw.bandLimit ?? false);
+  const reliefRaw = opts.relief ?? raw.relief ?? 'none';
+  const relief = reliefRaw === false || reliefRaw == null ? 'none' : reliefRaw;
+  if (relief !== 'none' && relief !== 'pom') {
+    throw new RangeError(`defineMaterial: relief must be 'none' or 'pom', got ${JSON.stringify(reliefRaw)}`);
+  }
+  const bandLimit = Boolean(opts.bandLimit ?? raw.bandLimit ?? (relief === 'pom'));
   const rawNs = opts.normalStrength ?? raw.normalStrength;
   const bumpScale = typeof rawNs === 'number' && Number.isFinite(rawNs) ? Math.max(0, rawNs) * 0.35 : 0.35;
 
@@ -951,7 +998,7 @@ export function defineMaterial(builderOrName, maybeBuilderOrOpts = {}, maybeOpts
   });
   let sample, usedUniforms, isDynamic, estimatedCost, hash, fg;
   if (vtxPreBuilt) {
-    const cv = compileVertexField(builderFn, { ...opts, normalSpace, bandLimit, bumpScale, _preBuilt: vtxPreBuilt });
+    const cv = compileVertexField(builderFn, { ...opts, normalSpace, bandLimit, relief, bumpScale, _preBuilt: vtxPreBuilt });
     const withCpuTex = (fn) => (cpuTexSamplers
       ? (inp) => fn({ ...inp, sampleTexture: inp?.sampleTexture ?? cpuTexSamplers.sampleTexture, loadTexture: inp?.loadTexture ?? cpuTexSamplers.loadTexture })
       : fn);
@@ -969,13 +1016,14 @@ export function defineMaterial(builderOrName, maybeBuilderOrOpts = {}, maybeOpts
     usedUniforms = cv.usedUniforms;
     const wgslMat = buildControlFlowMaterialCode(cv, sKeys, 'wgsl');
     const glslMat = buildControlFlowMaterialCode(cv, sKeys, 'glsl');
-    hash = hashWgslStr(wgslMat + cv.wgslVertex + extTexSig + normalSpace + (bandLimit ? `|bl:${bumpScale}` : ''));
+    hash = hashWgslStr(wgslMat + cv.wgslVertex + extTexSig + normalSpace + (bandLimit ? `|bl:${bumpScale}` : '') + (relief === 'pom' ? '|pom' : ''));
     isDynamic = cv.usesTime || usedUniforms.length > 0;
     estimatedCost = 1;
     fg = {
       ast: null, wgsl: wgslMat, wgslVertex: cv.wgslVertex, wgslVertexModule: cv.wgsl, glsl: glslMat, cpu: evalSurf,
+      heightCpu: cv.hasPom ? (inp) => evalSurf(inp).height ?? 0 : null,
       uniforms: usedUniforms, uniformLayout: layoutFieldUniformsStd140(usedUniforms), hasAnalyticalHeightGrad: false, heightGradFn: null,
-      bandLimit,
+      bandLimit, relief, hasPom: cv.hasPom, heightRange: cv.heightRange,
       ...chFlags((ch) => sKeys.has(ch)),
       hasVertexStage: cv.hasVertexStage, hasSurfaceStage: cv.hasSurfaceStage, hasControlFlow: cv.hasControlFlow,
       displacementSpace: cv.displacementSpace, maxDisplacement: cv.maxDisplacement, maxDisplacementSource: cv.maxDisplacementSource,
@@ -984,7 +1032,7 @@ export function defineMaterial(builderOrName, maybeBuilderOrOpts = {}, maybeOpts
       hoistCandidates: [], sourceTags: [], optimizationReport: null, usedInputs: cv.usedInputs, usedHelpers: [],
     };
   } else {
-    const optsNorm = { ...opts, normalSpace, bandLimit, bumpScale };
+    const optsNorm = { ...opts, normalSpace, bandLimit, relief, bumpScale };
     const channels = normalizeMaterialChannels(raw, optsNorm);
     const graph = analyzeFieldGraph(channels, optsNorm);
     const compiled = compileField(channels, { ...optsNorm, _graph: graph, fnName: opts.fnName ?? 'g4_eval_material' });
@@ -993,14 +1041,14 @@ export function defineMaterial(builderOrName, maybeBuilderOrOpts = {}, maybeOpts
     usedUniforms = compiled.uniforms;
     isDynamic = compiled.isDynamic;
     estimatedCost = compiled.estimatedCost;
-    hash = (extTexSig || normalSpace !== 'tangent' || bandLimit)
-      ? hashWgslStr(compiled.hash + extTexSig + (normalSpace === 'world' ? '|world' : '') + (bandLimit ? `|bl:${bumpScale}` : ''))
+    hash = (extTexSig || normalSpace !== 'tangent' || bandLimit || relief === 'pom')
+      ? hashWgslStr(compiled.hash + extTexSig + (normalSpace === 'world' ? '|world' : '') + (bandLimit ? `|bl:${bumpScale}` : '') + (relief === 'pom' ? '|pom' : ''))
       : compiled.hash;
     fg = {
-      ast: channels, wgsl: compiled.wgsl, glsl: compiled.glsl, cpu: compiled.cpu,
+      ast: channels, wgsl: compiled.wgsl, glsl: compiled.glsl, cpu: compiled.cpu, heightCpu: compiled.heightCpu,
       uniforms: usedUniforms, uniformLayout: compiled.uniformLayout,
       hasAnalyticalHeightGrad: compiled.hasAnalyticalHeightGrad, heightGradFn: compiled.heightGradFn,
-      bandLimit,
+      bandLimit, relief, hasPom: compiled.hasPom, heightRange: compiled.heightRange,
       ...chFlags((ch) => Object.hasOwn(channels, ch)),
       hoistCandidates: compiled.hoistCandidates, sourceTags: compiled.sourceTags, optimizationReport: compiled.optimizationReport,
       usedInputs: compiled.usedInputs, usedHelpers: compiled.usedHelpers,
@@ -1021,7 +1069,7 @@ export function defineMaterial(builderOrName, maybeBuilderOrOpts = {}, maybeOpts
   }
 
   return {
-    kind: 'MaterialDesc', ...settings, id, name, normalSpace, ...(bandLimit ? { bandLimit: true } : null),
+    kind: 'MaterialDesc', ...settings, id, name, normalSpace, ...(bandLimit ? { bandLimit: true } : null), ...(relief === 'pom' ? { relief: 'pom' } : null),
     // One sample of the graph, for whatever needs a plain colour (linting, picking a draw order, baking).
     color: sample.color.map(unit), roughness: unit(sample.roughness), metallic: unit(sample.metallic),
     height: sample.height, clearcoat: unit(sample.clearcoat), emissive: sample.emissive.map((v) => Math.max(0, v)),
