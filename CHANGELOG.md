@@ -3,9 +3,8 @@
 ## Unreleased
 
 =======
-- **WebGPU `@group(2)` / `@group(3)` Pipeline Layout Binding (`bindPipelineGroups23`):** Recorded exact bind-group layouts on every compiled pipeline, cached the last live `@group(3)` bind group per layout (`lightExt`, `domVis`, `lxDomVis`), unified `@group(2)`/`@group(3)` binding across mesh, scatter, SSSS, and PreSkin draw paths, preserved `@group(2)` for pipelines that own it (fixing water + patterned-lamp draws), and skipped draws cleanly when a required `@group(3)` bind group is unavailable during slow shader transitions.
->>>>>>> f72e1ec (fix(gpu): bind exact pipeline @group(2)/@group(3) layouts via shared helper)
->>>>>>> 17be3d4 (fix(gpu): bind exact pipeline @group(2)/@group(3) layouts via shared helper)
+>>>>>>> 3d4f5c2 (fix(gpu): preserve live effects and rebuild swapchain pipelines across settings switches)
+>>>>>>> 74b2f81 (fix(gpu): preserve live effects and rebuild swapchain pipelines across settings switches)
 
 ## v1.7.4 — Full Safari 26 / iOS 26 WebGPU Compatibility & Engine Hardening
 

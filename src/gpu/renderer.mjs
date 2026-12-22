@@ -258,7 +258,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     if (this._preLightingHook) this._ensureOptionalTargets(true);
   }
 
-  setToneMapping(mode = 'agx') { return opsMod ? opsMod.setToneMappingOp(this, mode, TONE_MODES) : (mode in TONE_MODES ? (this._toneName = mode, this._toneMode = TONE_MODES[mode], true) : false); }
+  setToneMapping(mode = 'agx') { return opsMod ? opsMod.setToneMappingOp(this, mode, TONE_MODES, KINDS) : (mode in TONE_MODES ? (this._toneName = mode, this._toneMode = TONE_MODES[mode], true) : false); }
 
   _activeVisProviders() {
     return this._visProviders.size ? [...this._visProviders.values()].filter((p) => (p.isActive ? p.isActive() : p.enabled ? p.enabled() : true)) : EMPTY_ARR;
@@ -278,11 +278,15 @@ export class WebGpuCinemaRenderer extends SceneEdits {
   _deferredExt(name, arg) { return this._op('runDeferredExt', name, arg, warnOnce); }
   _worldOp(fn, val, ...args) {
     if (this.disposed || ((!val || val === 'off') && !this._worldPasses && !this._worldPassesProm)) return Promise.resolve(null);
-    this._worldPassesProm ??= import('./world-passes.mjs').then(
-      (m) => (this.disposed ? null : (this._worldPasses = this._registerCache(new m.HugeWorldPasses(this)))),
-      (e) => { this._worldPassesProm = null; this._reportWarning('world-passes-load-failed', e?.message ?? String(e), e); throw e; },
-    );
-    return this._worldPassesProm.then((w) => w?.[fn]?.(val, ...args) ?? null);
+    let p = this._worldPassesProm;
+    if (!p) {
+      p = import('./world-passes.mjs').then(
+        (m) => (this.disposed || this._worldPassesProm !== p ? null : (this._worldPasses = this._registerCache(new m.HugeWorldPasses(this)))),
+        (e) => { if (this._worldPassesProm === p) this._worldPassesProm = null; this._reportWarning('world-passes-load-failed', e?.message ?? String(e), e); throw e; },
+      );
+      this._worldPassesProm = p;
+    }
+    return p.then((w) => (this._worldPassesProm === p ? (w?.[fn]?.(val, ...args) ?? null) : null));
   }
   _syncDdgiState() {
     if (this._world && this._pipes) {
@@ -467,7 +471,8 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     if (this._stencilActive === on) return false;
     this._stencilActive = on; this._depthFormat = on ? 'depth24plus-stencil8' : 'depth32float';
     if (!this.device || this.deviceLost || this.disposed) return true;
-    this._hdr('rebuildForStencil', KINDS);
+    if (opsMod) opsMod.rebuildForStencilOp(this, KINDS);
+    else this._hdr('rebuildForStencil', KINDS);
     return true;
   }
 
@@ -478,7 +483,8 @@ export class WebGpuCinemaRenderer extends SceneEdits {
       if (this._world) this._world.motionActive = this._motionRequests > 0 || enabled;
       if (enabled && this._settings.msaa > 1) this._rebuildForMsaa(1);
     }
-    return !enabled || !this._pipes ? Promise.resolve() : this._hdr('runSetPost', name);
+    const post = !enabled || !this._pipes ? Promise.resolve() : this._hdr('runSetPost', name);
+    return this._rebuildReady ? this._rebuildReady.then(() => post) : post;
   }
   _has(name) { return this._settings[name] && this._settings.aov === 0 && this._pipes.use(name) !== null; }
   setTAA(enabled) { return this._setPost('taa', enabled); }
