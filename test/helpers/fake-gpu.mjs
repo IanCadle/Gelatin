@@ -26,7 +26,7 @@ export function makeDevice(o = {}) {
   // A lost device accepts everything, reports nothing and holds nothing. What it made fits no other device.
   const live = new Set(), err = (m) => { if (!dead) log.errors.push(m); };
   const foreign = (what, r) => { if (r?.live && r.live !== live) err(`${what}: ${r.kind} #${r.id} belongs to another device`); };
-  const limits = { maxTextureDimension2D: 8192, maxTextureArrayLayers: 2048, maxStorageBufferBindingSize: 1 << 30, maxBufferSize: 1 << 30, maxUniformBufferBindingSize: 65536, ...o.limits };
+  const limits = { maxTextureDimension2D: 8192, maxTextureArrayLayers: 2048, maxStorageBufferBindingSize: 1 << 30, maxBufferSize: 1 << 30, maxUniformBufferBindingSize: 65536, maxSampledTexturesPerShaderStage: 16, maxStorageBuffersPerShaderStage: 8, maxUniformBuffersPerShaderStage: 12, ...o.limits };
 
   const buf = (d) => {
     if (!(d.size <= limits.maxBufferSize)) err(`createBuffer size ${d.size} is over the limit`);
@@ -43,20 +43,111 @@ export function makeDevice(o = {}) {
     if (w > limits.maxTextureDimension2D || h > limits.maxTextureDimension2D) err(`createTexture ${w}x${h} is over the limit`);
     if (layers > limits.maxTextureArrayLayers) err(`createTexture with ${layers} layers is over the limit`);
     // content: "layer/mip" -> which source images this picture was made from
-    const t = { kind: 'texture', live, usage: d.usage, id: ++uid, d, format: d.format, width: w, height: h, layers, bytes: w * h * layers * 4 * (d.sampleCount ?? 1), content: new Map(), destroyed: false,
+    const t = { kind: 'texture', live, usage: d.usage, id: ++uid, d, format: d.format, width: w, height: h, layers, sampleCount: d.sampleCount ?? 1, bytes: w * h * layers * 4 * (d.sampleCount ?? 1), content: new Map(), destroyed: false,
       destroy() { this.destroyed = true; live.delete(this); },
       createView(v) {
         if ((v?.baseArrayLayer ?? 0) + (v?.arrayLayerCount ?? 1) > layers) err(`view of layer ${v.baseArrayLayer}+${v.arrayLayerCount} in texture #${t.id} with ${layers} layers`);
-        return { kind: 'view', tex: t, v };
+        return { kind: 'view', tex: t, v, format: v?.format ?? t.format };
       } };
     if (!dead) live.add(t); return t;
   };
   const at = (v) => `${v.v?.baseArrayLayer ?? 0}/${v.v?.baseMipLevel ?? 0}`;
   const resOf = (e) => e.resource?.buffer ?? e.resource?.tex ?? null;
+  const viewFormat = (v) => v?.v?.format ?? v?.format ?? v?.tex?.format ?? null;
+  const viewSamples = (v) => v?.tex?.sampleCount ?? v?.tex?.d?.sampleCount ?? v?.sampleCount ?? null;
+  const hasStencilAspect = (f) => f === 'depth24plus-stencil8' || f === 'depth32float-stencil8' || f === 'stencil8';
+  const STAGES = [['vertex', GPUShaderStage.VERTEX], ['fragment', GPUShaderStage.FRAGMENT], ['compute', GPUShaderStage.COMPUTE]];
+  const pipelineLayout = (d) => {
+    const bgls = d?.bindGroupLayouts ?? [];
+    for (const [stage, bit] of STAGES) {
+      let sampled = 0, storage = 0, uniform = 0;
+      for (const bgl of bgls) {
+        for (const e of bgl?.entries ?? []) {
+          if (!((e.visibility ?? 0) & bit)) continue;
+          if (e.texture) sampled++;
+          if (e.buffer) {
+            const t = e.buffer.type ?? 'uniform';
+            if (t === 'uniform') uniform++;
+            else if (t === 'storage' || t === 'read-only-storage') storage++;
+          }
+        }
+      }
+      if (sampled > limits.maxSampledTexturesPerShaderStage) err(`createPipelineLayout: ${stage} stage uses ${sampled} sampled textures (limit ${limits.maxSampledTexturesPerShaderStage})`);
+      if (storage > limits.maxStorageBuffersPerShaderStage) err(`createPipelineLayout: ${stage} stage uses ${storage} storage buffers (limit ${limits.maxStorageBuffersPerShaderStage})`);
+      if (uniform > limits.maxUniformBuffersPerShaderStage) err(`createPipelineLayout: ${stage} stage uses ${uniform} uniform buffers (limit ${limits.maxUniformBuffersPerShaderStage})`);
+    }
+    return { kind: 'pl', ...d };
+  };
+  const checkCanvasView = (v, role) => {
+    const ctx = v?.tex?._canvasCtx;
+    if (!ctx) return;
+    const fmt = viewFormat(v), texFmt = v.tex.format, cfgFmt = ctx.format;
+    if (texFmt !== cfgFmt) err(`beginRenderPass: canvas ${role} texture format ${texFmt} differs from configured format ${cfgFmt}`);
+    else if (fmt && fmt !== cfgFmt && !ctx.viewFormats?.has(fmt)) err(`beginRenderPass: canvas ${role} view format ${fmt} differs from configured format ${cfgFmt}`);
+  };
+  const validateRenderPass = (d) => {
+    const colors = d?.colorAttachments ?? [], colorFormats = [];
+    let sampleCount = null;
+    const checkSample = (v, role) => {
+      const sc = viewSamples(v);
+      if (sc == null) return;
+      if (sampleCount === null) sampleCount = sc;
+      else if (sc !== sampleCount) err(`beginRenderPass: ${role} sampleCount ${sc} differs from pass sampleCount ${sampleCount}`);
+    };
+    for (let i = 0; i < colors.length; i++) {
+      const a = colors[i];
+      if (!a) { colorFormats.push(null); continue; }
+      checkCanvasView(a.view, `colorAttachments[${i}]`);
+      const fmt = viewFormat(a.view);
+      colorFormats.push(fmt);
+      checkSample(a.view, `colorAttachments[${i}]`);
+      if (a.resolveTarget) {
+        checkCanvasView(a.resolveTarget, `colorAttachments[${i}].resolveTarget`);
+        const rFmt = viewFormat(a.resolveTarget);
+        if (fmt && rFmt && rFmt !== fmt) err(`beginRenderPass: colorAttachments[${i}] resolveTarget format ${rFmt} differs from view format ${fmt}`);
+      }
+    }
+    const ds = d?.depthStencilAttachment ?? null;
+    let depthStencilFormat = null;
+    if (ds) {
+      depthStencilFormat = viewFormat(ds.view);
+      checkSample(ds.view, 'depthStencilAttachment');
+      if (hasStencilAspect(depthStencilFormat)) {
+        if (ds.stencilReadOnly) {
+          if (ds.stencilLoadOp !== undefined || ds.stencilStoreOp !== undefined) err(`beginRenderPass: ${depthStencilFormat} depthStencilAttachment has stencilReadOnly: true with stencilLoadOp/stencilStoreOp`);
+        } else {
+          if (!ds.stencilLoadOp) err(`beginRenderPass: ${depthStencilFormat} depthStencilAttachment missing stencilLoadOp`);
+          if (!ds.stencilStoreOp) err(`beginRenderPass: ${depthStencilFormat} depthStencilAttachment missing stencilStoreOp`);
+        }
+      }
+    }
+    return { colorFormats, depthStencilFormat, sampleCount: sampleCount ?? 1, hasDepth: Boolean(ds) };
+  };
 
   // One encoder's work. `ops` run in order at submit, as on a real queue; `used` is what must still be alive then.
-  const pass = (cmd, desc, compute) => {
+  const pass = (cmd, desc, compute, rpLayout = null) => {
     const st = { pipeline: null, groups: [], vertexBuffers: [], indexBuffer: null };
+    const checkRenderPipeline = (p) => {
+      if (compute || !p?.d || !rpLayout) return;
+      const d = p.d, label = desc?.label ? `pass "${desc.label}"` : 'render pass';
+      const pipeDepth = d.depthStencil?.format ?? null;
+      const passDepth = rpLayout.hasDepth ? rpLayout.depthStencilFormat : null;
+      if (rpLayout.hasDepth && passDepth !== null) {
+        if (pipeDepth !== passDepth) err(`setPipeline (${label}): pipeline depthStencil.format ${pipeDepth ?? 'none'} differs from pass depth format ${passDepth}`);
+      } else if (!rpLayout.hasDepth && pipeDepth !== null) {
+        err(`setPipeline (${label}): pipeline expects depthStencil.format ${pipeDepth} but pass has no depthStencilAttachment`);
+      }
+      const pipeTargets = (d.fragment?.targets ?? []).map((t) => (t ? t.format : null));
+      const passColors = rpLayout.colorFormats;
+      const n = Math.max(passColors.length, pipeTargets.length);
+      for (let i = 0; i < n; i++) {
+        const pf = passColors[i] ?? null, tf = pipeTargets[i] ?? null;
+        if (pf === null && desc?.colorAttachments?.[i]) continue;
+        if (pf !== tf) err(`setPipeline (${label}): color target ${i} format ${tf ?? 'none'} differs from pass color attachment format ${pf ?? 'none'}`);
+      }
+      const pipeSamples = d.multisample?.count ?? 1;
+      if (pipeSamples !== rpLayout.sampleCount) err(`setPipeline (${label}): pipeline multisample.count ${pipeSamples} differs from pass sampleCount ${rpLayout.sampleCount}`);
+    };
     const check = (k) => {
       const want = st.pipeline?.d?.layout?.bindGroupLayouts;
       if (!st.pipeline) err(`${k} without a pipeline`);
@@ -75,7 +166,7 @@ export function makeDevice(o = {}) {
       if (a[0]?.kind === 'buffer') cmd.used.add(a[0]);
     };
     const own = {
-      setPipeline: (p) => { st.pipeline = p; },
+      setPipeline: (p) => { st.pipeline = p; checkRenderPipeline(p); },
       setBindGroup: (i, g) => { st.groups[i] = g; for (const e of g?.entries ?? []) { const r = resOf(e); if (r) cmd.used.add(r); } },
       setVertexBuffer: (i, b, offset = 0) => { st.vertexBuffers[i] = b && { buffer: b, offset }; if (b) cmd.used.add(b); },
       setIndexBuffer: (b, format, offset = 0) => { st.indexBuffer = { buffer: b, format, offset }; cmd.used.add(b); },
@@ -99,7 +190,7 @@ export function makeDevice(o = {}) {
   const encoder = () => {
     const cmd = { used: new Set(), ops: [] };
     return {
-      beginRenderPass: (d) => { for (const a of [...(d.colorAttachments ?? []), d.depthStencilAttachment]) used(cmd, a?.view?.tex, a?.resolveTarget?.tex); return pass(cmd, d, false); },
+      beginRenderPass: (d) => { for (const a of [...(d.colorAttachments ?? []), d.depthStencilAttachment]) used(cmd, a?.view?.tex, a?.resolveTarget?.tex); return pass(cmd, d, false, validateRenderPass(d)); },
       beginComputePass: (d) => pass(cmd, d, true),
       copyBufferToBuffer(a, ao, b, bo, n) {
         if (ao?.kind === 'buffer') { [b, n, ao, bo] = [ao, bo, 0, 0]; }
@@ -160,7 +251,7 @@ export function makeDevice(o = {}) {
   return { lost, lose, live, queue, limits, features: new Set(o.features ?? []),
     createBuffer: buf, createTexture: tex, createSampler: () => ({ kind: 'sampler' }),
     createQuerySet: (d) => ({ kind: 'querySet', ...d, destroy() {} }),
-    createBindGroupLayout: (d) => ({ kind: 'bgl', ...d }), createPipelineLayout: (d) => ({ kind: 'pl', ...d }), createBindGroup: group,
+    createBindGroupLayout: (d) => ({ kind: 'bgl', ...d }), createPipelineLayout: pipelineLayout, createBindGroup: group,
     createShaderModule: (d) => { log.shaderLayers.push(d.code); const m = o.shaderError?.(d.code); return { code: d.code, getCompilationInfo: async () => ({ messages: m ? [{ type: 'error', message: m, lineNum: 1, linePos: 1 }] : [] }) }; },
     createRenderPipeline: pipe('rp'), createComputePipeline: pipe('cp'), createRenderPipelineAsync: pipeAsync('rp'), createComputePipelineAsync: pipeAsync('cp'),
     createCommandEncoder: encoder,
@@ -182,8 +273,27 @@ export function install(o = {}) {
   Object.defineProperty(globalThis, 'navigator', { value: { gpu, userAgent: 'node' }, configurable: true });
 }
 export function canvas(w = 320, h = 180) {
-  const swap = { kind: 'texture', id: -1, format: 'bgra8unorm', createView: () => ({ kind: 'view' }) };
-  return { tagName: 'CANVAS', width: w, height: h, clientWidth: w, clientHeight: h, style: {}, addEventListener() {}, removeEventListener() {}, setAttribute() {}, getAttribute: () => null,
-    getBoundingClientRect: () => ({ left: 0, top: 0, width: w, height: h }),
-    getContext: (k) => (k === 'webgpu' ? { configure() {}, unconfigure() {}, getCurrentTexture: () => swap } : null) };
+  let ctx = null;
+  const el = { tagName: 'CANVAS', width: w, height: h, clientWidth: w, clientHeight: h, style: {}, addEventListener() {}, removeEventListener() {}, setAttribute() {}, getAttribute: () => null,
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: el.clientWidth, height: el.clientHeight }),
+    getContext(k) {
+      if (k !== 'webgpu') return null;
+      if (!ctx) {
+        let cfgFormat = 'bgra8unorm', cfgViewFormats = new Set();
+        ctx = {
+          get format() { return cfgFormat; },
+          get viewFormats() { return cfgViewFormats; },
+          configure(cfg = {}) { cfgFormat = cfg.format ?? 'bgra8unorm'; cfgViewFormats = new Set(cfg.viewFormats ?? []); },
+          unconfigure() {},
+          getCurrentTexture() {
+            const fmt = cfgFormat;
+            const t = { kind: 'texture', id: -1, format: fmt, width: el.width, height: el.height, layers: 1, sampleCount: 1, d: { format: fmt, sampleCount: 1 }, _canvasCtx: ctx,
+              createView(v) { return { kind: 'view', tex: t, v, format: v?.format ?? fmt }; } };
+            return t;
+          },
+        };
+      }
+      return ctx;
+    } };
+  return el;
 }

@@ -258,6 +258,8 @@ test('4. addRenderPass/addShadowPass support prebuilt pipeline, directBindGroupL
       layout: 'auto',
       vertex: { module: r.device.createShaderModule({ code: '@vertex fn v() -> @builtin(position) vec4f { return vec4f(0.0); }' }), entryPoint: 'v' },
       fragment: { module: r.device.createShaderModule({ code: '@fragment fn f() -> @location(0) vec4f { return vec4f(1.0); }' }), entryPoint: 'f', targets: [{ format: 'rgba16float' }] },
+      depthStencil: { format: 'depth32float', depthWriteEnabled: false, depthCompare: 'always' },
+      multisample: { count: 4 },
     });
     let seenPrebuilt = null;
     let seenIsDirect = null;
@@ -277,6 +279,7 @@ test('4. addRenderPass/addShadowPass support prebuilt pipeline, directBindGroupL
     const prebuiltShadow = r.device.createRenderPipeline({
       layout: 'auto',
       vertex: { module: r.device.createShaderModule({ code: '@vertex fn vs_shadow() -> @builtin(position) vec4f { return vec4f(0.0); }' }), entryPoint: 'vs_shadow' },
+      depthStencil: { format: 'depth16unorm', depthWriteEnabled: true, depthCompare: 'less' },
     });
     let shadowDraws = 0;
     const hSh = r.addShadowPass({
