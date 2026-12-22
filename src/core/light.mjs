@@ -36,6 +36,10 @@ export function normalizeLight(given, i) {
     const upLen = Math.hypot(rawUp[0], rawUp[1], rawUp[2]) || 1;
     out.shape = shape;
     out.up = [rawUp[0] / upLen, rawUp[1] / upLen, rawUp[2] / upLen];
+    if (light.right) {
+      const rLen = Math.hypot(light.right[0], light.right[1], light.right[2]) || 1;
+      out.right = [light.right[0] / rLen, light.right[1] / rLen, light.right[2] / rLen];
+    }
     out.twoSided = Boolean(light.twoSided);
     if (shape === 'rect') {
       out.width = light.width ?? 1;

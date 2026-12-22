@@ -2,12 +2,50 @@
 // Clustered GPU OBB Decals, Jimenez (2014) 5-Mip 13-Tap Karis Bloom, and 64-Bin Log-Luminance Histogram Auto-Exposure.
 // Strictly WebGPU 1.0 legal: rgba16float storage textures, <= 16 KB workgroup memory, deterministic auto-exposure default off.
 
+import { clamp, mat4, parseColorLinear, warnOnce } from '../core/index.mjs';
 import { float32ToFloat16Array } from './hdri.mjs';
 import { COMMON_WGSL, G0_F, POST_VS } from './shaders-core.mjs';
 
 const STRIDE = 256;
 
 // --- 1. Heitz (2016) LTC Area Lights ---
+
+export const MAX_SURFACE_AREA_LIGHTS = 64;
+export const SURFACE_AREA_LIGHT_STRIDE = 24; // 6 x vec4f = 96 bytes per light
+export const SURFACE_AREA_LIGHTS_UNIFORM_BYTES = 16 + MAX_SURFACE_AREA_LIGHTS * SURFACE_AREA_LIGHT_STRIDE * 4; // 6160 B <= 16 KB
+export const MAX_AREA_LIGHT_SHADOWS = 4;
+
+function evalAnalyticalLtcCoeffs(roughness, cosTheta) {
+  const r = clamp(roughness, 0.02, 1.0);
+  const ct = clamp(cosTheta, 0.001, 1.0);
+  const st = Math.sqrt(Math.max(0, 1.0 - ct * ct));
+  // GGX dominant specular reflection direction D = normalize(mix(R, N, off)) where R = (-st, 0, ct).
+  const off = r * r * (0.29 + 0.71 * r);
+  const dx = -st * (1.0 - off);
+  const dz = ct * (1.0 - off) + off;
+  const dl = Math.hypot(dx, dz) || 1.0;
+  const sinD = -dx / dl;
+  const cosD = dz / dl;
+  const a = Math.max(r * r, 0.025);
+  // M^-1 rotates dominant reflection D onto (0,0,1) and scales z by lobe width a (entries strictly in [-1, 1]).
+  const m00 = cosD;
+  const m02 = sinD;
+  const m20 = -a * sinD;
+  const m22 = a * cosD;
+
+  // Karis / Hill GGX directional albedo (norm) and Fresnel integral (fresnel) in [0, 1].
+  const c0 = r * -1.0 + 1.0;
+  const c1 = r * -0.0275 + 0.0425;
+  const c2 = r * -0.572 + 1.04;
+  const c3 = r * 0.022 - 0.04;
+  const ka = Math.min(c0 * c0, Math.pow(2, -9.28 * ct)) * c0 + c1;
+  const scaleF = Math.max(0, Math.min(1, -1.04 * ka + c2));
+  const biasF = Math.max(0, Math.min(1, 1.04 * ka + c3));
+  const norm = Math.max(0.01, Math.min(1.0, scaleF + biasF));
+  const fresnel = Math.max(0.0, Math.min(norm, biasF));
+  const sphereFactor = Math.max(0.0, Math.min(1.0, 0.5 + 0.5 * ct));
+  return [m00, m02, m20, m22, norm, fresnel, sphereFactor, 1.0];
+}
 
 /**
  * Generates compact 64x64 Heitz (2016) LTC inverse-matrix (ltc1) and GGX BRDF amplitude/Fresnel (ltc2) LUT data.
@@ -21,43 +59,18 @@ export function buildLtcLutData(size = 64) {
   for (let y = 0; y < n; y++) {
     const v = (y + 0.5) / n;
     const cosTheta = Math.max(0.001, 1.0 - v * v);
-    const sinTheta = Math.sqrt(Math.max(0, 1.0 - cosTheta * cosTheta));
     for (let x = 0; x < n; x++) {
       const r = Math.max(0.02, (x + 0.5) / n);
-      const alpha = r * r;
       const o = (y * n + x) * 4;
-
-      // Analytical GGX LTC inverse matrix M^-1 normalized by m11:
-      // At r=1 (Lambertian): m00=1, m02=0, m20=0, m22=1.
-      // As r->0: diagonal compresses inversely with alpha and grazing angles introduce skew m02/m20.
-      const invAlpha = Math.min(64.0, 1.0 / Math.max(alpha, 0.015625));
-      const m00 = 1.0 + (invAlpha - 1.0) * (0.88 + 0.12 * cosTheta);
-      const m22 = 1.0 + (1.0 - r) * (0.32 * sinTheta * sinTheta);
-      const skew = -sinTheta * (1.0 - r) * (0.45 + 0.35 * (1.0 - cosTheta));
-      const m02 = skew * Math.min(invAlpha * 0.35, 6.0);
-      const m20 = -skew * 0.42;
-
-      ltc1Float[o + 0] = m00;
-      ltc1Float[o + 1] = m02;
-      ltc1Float[o + 2] = m20;
-      ltc1Float[o + 3] = m22;
-
-      // Karis / Hill GGX directional albedo (norm) and Fresnel integral (fresnel) in [0, 1].
-      const c0 = r * -1.0 + 1.0;
-      const c1 = r * -0.0275 + 0.0425;
-      const c2 = r * -0.572 + 1.04;
-      const c3 = r * 0.022 - 0.04;
-      const a = Math.min(c0 * c0, Math.pow(2, -9.28 * cosTheta)) * c0 + c1;
-      const scaleF = Math.max(0, Math.min(1, -1.04 * a + c2));
-      const biasF = Math.max(0, Math.min(1, 1.04 * a + c3));
-      const norm = Math.max(0.01, Math.min(1.0, scaleF + biasF));
-      const fresnel = Math.max(0.0, Math.min(norm, biasF));
-      const sphereFactor = Math.max(0.0, Math.min(1.0, 0.5 + 0.5 * cosTheta));
-
-      ltc2Float[o + 0] = norm;
-      ltc2Float[o + 1] = fresnel;
-      ltc2Float[o + 2] = sphereFactor;
-      ltc2Float[o + 3] = 1.0;
+      const c = evalAnalyticalLtcCoeffs(r, cosTheta);
+      ltc1Float[o + 0] = c[0];
+      ltc1Float[o + 1] = c[1];
+      ltc1Float[o + 2] = c[2];
+      ltc1Float[o + 3] = c[3];
+      ltc2Float[o + 0] = c[4];
+      ltc2Float[o + 1] = c[5];
+      ltc2Float[o + 2] = c[6];
+      ltc2Float[o + 3] = c[7];
     }
   }
 
@@ -73,26 +86,31 @@ export function buildLtcLutData(size = 64) {
 export function createLtcLutTextures(device, size = 64) {
   const lut = buildLtcLutData(size);
   const usage = GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST;
-  const ltc1Tex = device.createTexture({ size: [lut.size, lut.size, 1], format: 'rgba16float', usage });
-  const ltc2Tex = device.createTexture({ size: [lut.size, lut.size, 1], format: 'rgba16float', usage });
-  device.queue.writeTexture({ texture: ltc1Tex }, lut.ltc1Half, { bytesPerRow: lut.size * 8, rowsPerImage: lut.size }, [lut.size, lut.size, 1]);
-  device.queue.writeTexture({ texture: ltc2Tex }, lut.ltc2Half, { bytesPerRow: lut.size * 8, rowsPerImage: lut.size }, [lut.size, lut.size, 1]);
+  // Pack both ltc1 (layer 0) and ltc2 (layer 1) into ONE 64x64x2 rgba16float 2d-array (1 texture slot, zero seam bleed).
+  const tableTex = device.createTexture({ label: 'ltc-table-array', size: [lut.size, lut.size, 2], format: 'rgba16float', usage });
+  device.queue.writeTexture({ texture: tableTex, origin: [0, 0, 0] }, lut.ltc1Half, { bytesPerRow: lut.size * 8, rowsPerImage: lut.size }, [lut.size, lut.size, 1]);
+  device.queue.writeTexture({ texture: tableTex, origin: [0, 0, 1] }, lut.ltc2Half, { bytesPerRow: lut.size * 8, rowsPerImage: lut.size }, [lut.size, lut.size, 1]);
   const sampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' });
+  const tableView = tableTex.createView({ dimension: '2d-array', baseArrayLayer: 0, arrayLayerCount: 2 });
+  const ltc1View = tableTex.createView({ dimension: '2d', baseArrayLayer: 0, arrayLayerCount: 1 });
+  const ltc2View = tableTex.createView({ dimension: '2d', baseArrayLayer: 1, arrayLayerCount: 1 });
   return {
     size: lut.size,
-    ltc1Tex,
-    ltc2Tex,
-    ltc1View: ltc1Tex.createView({ dimension: '2d' }),
-    ltc2View: ltc2Tex.createView({ dimension: '2d' }),
+    tableTex,
+    tableView,
+    ltc1Tex: tableTex,
+    ltc2Tex: tableTex,
+    ltc1View,
+    ltc2View,
     sampler,
     destroy() {
-      try { ltc1Tex.destroy(); } catch { /* gone with device */ }
-      try { ltc2Tex.destroy(); } catch { /* gone with device */ }
+      try { tableTex.destroy(); } catch { /* gone with device */ }
     },
   };
 }
 
-// Heitz (2016) LTC analytic area light WGSL library: supports rect (kind=0), disk (kind=1), and tube (kind=2).
+// Heitz (2016) LTC analytic area light WGSL library: supports rect (kind=0), disk (kind=1), and tube (kind=2)
+// with exact upper-hemisphere horizon clipping.
 export const LTC_AREA_LIGHT_WGSL = `
 struct AreaLightGpu {
   posKind: vec4f,
@@ -122,31 +140,87 @@ fn ltcEdgeVector(v1: vec3f, v2: vec3f) -> vec3f {
 }
 
 fn ltcFormFactor(fVec: vec3f) -> f32 {
-  let len = length(fVec);
-  if (len <= 1e-5) { return 0.0; }
-  let z = fVec.z / len;
-  let sigma = max((z * len + len * len) / max(len + 1.0, 1e-4), 0.0);
-  return clamp(sigma, 0.0, 1.0);
+  return clamp(abs(fVec.z), 0.0, 1.0);
+}
+
+fn ltcClipHorizon(qIn: array<vec3f, 4>, outV: ptr<function, array<vec3f, 6>>) -> u32 {
+  var q = qIn;
+  var n: u32 = 0u;
+  for (var k: u32 = 0u; k < 4u; k++) {
+    let a = q[k];
+    let b = q[(k + 1u) & 3u];
+    let aIn = a.z >= 0.0;
+    let bIn = b.z >= 0.0;
+    if (aIn) {
+      if (n < 6u) { (*outV)[n] = a; n += 1u; }
+      if (!bIn && n < 6u) {
+        let t = a.z / max(a.z - b.z, 1e-6);
+        (*outV)[n] = mix(a, b, t);
+        n += 1u;
+      }
+    } else if (bIn && n < 6u) {
+      let t = -a.z / max(b.z - a.z, 1e-6);
+      (*outV)[n] = mix(a, b, t);
+      n += 1u;
+    }
+  }
+  return n;
+}
+
+fn ltcClipPoly6(inVerts: array<vec3f, 6>, inN: u32, outV: ptr<function, array<vec3f, 7>>) -> u32 {
+  var v = inVerts;
+  var n: u32 = 0u;
+  for (var k: u32 = 0u; k < inN; k++) {
+    let a = v[k];
+    let b = v[select(k + 1u, 0u, k + 1u >= inN)];
+    let aIn = a.z >= 0.0;
+    let bIn = b.z >= 0.0;
+    if (aIn) {
+      if (n < 7u) { (*outV)[n] = a; n += 1u; }
+      if (!bIn && n < 7u) {
+        let t = a.z / max(a.z - b.z, 1e-6);
+        (*outV)[n] = mix(a, b, t);
+        n += 1u;
+      }
+    } else if (bIn && n < 7u) {
+      let t = -a.z / max(b.z - a.z, 1e-6);
+      (*outV)[n] = mix(a, b, t);
+      n += 1u;
+    }
+  }
+  return n;
 }
 
 fn ltcEvalPoly4(nrm: vec3f, viewDir: vec3f, pos: vec3f, minv: mat3x3f, p0: vec3f, p1: vec3f, p2: vec3f, p3: vec3f, twoSided: bool) -> f32 {
-  let t1 = normalize(viewDir - nrm * dot(viewDir, nrm));
+  let vProj = viewDir - nrm * dot(viewDir, nrm);
+  let vp2 = dot(vProj, vProj);
+  let fbT = cross(select(vec3f(0.0, 1.0, 0.0), vec3f(1.0, 0.0, 0.0), abs(nrm.y) > 0.9), nrm);
+  let fbL2 = dot(fbT, fbT);
+  let t1 = select(select(vec3f(1.0, 0.0, 0.0), fbT * inverseSqrt(max(fbL2, 1e-12)), fbL2 > 1e-12), vProj * inverseSqrt(max(vp2, 1e-12)), vp2 > 1e-8);
   let t2 = cross(nrm, t1);
-  let basis = minv * transpose(mat3x3f(t1, t2, nrm));
+  let tang = transpose(mat3x3f(t1, t2, nrm));
 
-  let l0 = normalize(basis * (p0 - pos));
-  let l1 = normalize(basis * (p1 - pos));
-  let l2 = normalize(basis * (p2 - pos));
-  let l3 = normalize(basis * (p3 - pos));
+  let q = array<vec3f, 4>(tang * (p0 - pos), tang * (p1 - pos), tang * (p2 - pos), tang * (p3 - pos));
+  var clipped: array<vec3f, 6>;
+  let n = ltcClipHorizon(q, &clipped);
+  if (n < 3u) { return 0.0; }
 
+  var xf: array<vec3f, 6>;
+  for (var k: u32 = 0u; k < n; k++) { xf[k] = minv * clipped[k]; }
+  var cosClip: array<vec3f, 7>;
+  let cn = ltcClipPoly6(xf, n, &cosClip);
+  if (cn < 3u) { return 0.0; }
+
+  for (var k: u32 = 0u; k < cn; k++) {
+    let l2 = dot(cosClip[k], cosClip[k]);
+    cosClip[k] = select(vec3f(0.0, 0.0, 1.0), cosClip[k] * inverseSqrt(max(l2, 1e-12)), l2 > 1e-12);
+  }
   var fVec = vec3f(0.0);
-  fVec += ltcEdgeVector(l0, l1);
-  fVec += ltcEdgeVector(l1, l2);
-  fVec += ltcEdgeVector(l2, l3);
-  fVec += ltcEdgeVector(l3, l0);
-
-  let facing = select(fVec.z, abs(fVec.z), twoSided);
-  return max(ltcFormFactor(vec3f(fVec.xy, facing)), 0.0);
+  for (var k: u32 = 0u; k < cn; k++) {
+    fVec += ltcEdgeVector(cosClip[k], cosClip[select(k + 1u, 0u, k + 1u >= cn)]);
+  }
+  let res = select(max(fVec.z, 0.0), abs(fVec.z), twoSided);
+  return clamp(res, 0.0, 1.0);
 }
 
 fn evalLtcRectLight(
@@ -166,7 +240,7 @@ fn evalLtcRectLight(
   let uv = ltcUv(roughness, nv);
   let t1 = textureSampleLevel(ltc1Tex, ltcSamp, uv, 0.0);
   let t2 = textureSampleLevel(ltc2Tex, ltcSamp, uv, 0.0);
-  let minv = mat3x3f(vec3f(t1.x, 0.0, t1.y), vec3f(0.0, 1.0, 0.0), vec3f(t1.z, 0.0, t1.w));
+  let minv = mat3x3f(vec3f(t1.x, 0.0, t1.z), vec3f(0.0, 1.0, 0.0), vec3f(t1.y, 0.0, t1.w));
   let idMat = mat3x3f(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), vec3f(0.0, 0.0, 1.0));
 
   let c = lt.posKind.xyz;
@@ -179,7 +253,7 @@ fn evalLtcRectLight(
 
   let specIrr = ltcEvalPoly4(nrm, viewDir, worldPos, minv, p0, p1, p2, p3, true);
   let diffIrr = ltcEvalPoly4(nrm, viewDir, worldPos, idMat, p0, p1, p2, p3, true);
-  let specBrdf = f0 * t2.x + (vec3f(1.0) - f0) * t2.y;
+  let specBrdf = f0 * max(t2.x - t2.y, 0.0) + vec3f(t2.y);
   let diffBrdf = albedo * (1.0 - metallic);
   return lt.colorIntensity.rgb * lt.colorIntensity.w * (specBrdf * specIrr + diffBrdf * diffIrr);
 }
@@ -1013,28 +1087,370 @@ fn unpArea(uv: vec2f, dz: f32) -> vec3f {
 }
 `;
 
+function areaCross3(a, b) {
+  return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+}
+function areaNorm3(v, fb) {
+  if (!v || v.length < 3) return fb;
+  const x = Number(v[0]), y = Number(v[1]), z = Number(v[2]);
+  if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) return fb;
+  const l = Math.hypot(x, y, z);
+  return l > 1e-8 ? [x / l, y / l, z / l] : fb;
+}
+function areaOrtho(v, axis, fb) {
+  const d = v[0] * axis[0] + v[1] * axis[1] + v[2] * axis[2];
+  const p = [v[0] - axis[0] * d, v[1] - axis[1] * d, v[2] - axis[2] * d];
+  if (Math.hypot(p[0], p[1], p[2]) > 1e-6) return areaNorm3(p, fb);
+  const d2 = fb[0] * axis[0] + fb[1] * axis[1] + fb[2] * axis[2];
+  const p2 = [fb[0] - axis[0] * d2, fb[1] - axis[1] * d2, fb[2] - axis[2] * d2];
+  return areaNorm3(p2, Math.abs(axis[0]) > 0.9 ? [0, 0, 1] : [1, 0, 0]);
+}
+
+function areaPerspective01(fovY, near, far) {
+  const f = 1 / Math.tan(fovY * 0.5), nf = 1 / (near - far), out = new Float32Array(16);
+  out[0] = out[5] = f; out[10] = far * nf; out[11] = -1; out[14] = near * far * nf;
+  return out;
+}
+
+/** Normalize any area light descriptor (from scene.addAreaLight or setAreaLights). Returns null when disabled. */
+export function normalizeAreaLightSpec(lt) {
+  if (!lt || typeof lt !== 'object' || lt.enabled === false) return null;
+  const rawShape = lt.shape ?? (lt.type && lt.type !== 'area' ? lt.type : 'rect');
+  const shape = String(rawShape).trim().toLowerCase();
+  const kind = shape === 'disk' ? 1 : shape === 'tube' ? 2 : 0;
+  const p = lt.pos ?? lt.position ?? [0, 2, 0];
+  const pos = [Number(p[0]) || 0, Number(p[1]) || 0, Number(p[2]) || 0];
+  const color = lt.color != null ? parseColorLinear(lt.color, [1, 1, 1]) : [1, 1, 1];
+  const rawI = lt.intensity === undefined ? 10.0 : Number(lt.intensity);
+  const intensity = Number.isFinite(rawI) && rawI >= 0 ? rawI : 10.0;
+  const rawDir = lt.dir ?? lt.direction ?? lt.normal;
+  const hasDir = rawDir != null, hasRight = lt.right != null, hasUp = lt.up != null;
+  let dir, right, up;
+  if (!hasDir && hasRight && hasUp) {
+    right = areaNorm3(lt.right, [1, 0, 0]);
+    up = areaOrtho(areaNorm3(lt.up, [0, 0, 1]), right, Math.abs(right[1]) > 0.9 ? [0, 0, 1] : [0, 1, 0]);
+    dir = areaNorm3(areaCross3(right, up), [0, -1, 0]);
+  } else if (!hasDir && hasRight) {
+    right = areaNorm3(lt.right, [1, 0, 0]);
+    dir = areaOrtho([0, -1, 0], right, [0, 0, -1]);
+    up = areaNorm3(areaCross3(dir, right), [0, 0, 1]);
+  } else {
+    dir = areaNorm3(rawDir, [0, -1, 0]);
+    if (hasRight) {
+      right = areaOrtho(areaNorm3(lt.right, [1, 0, 0]), dir, Math.abs(dir[1]) > 0.9 ? [1, 0, 0] : [0, 1, 0]);
+      up = areaNorm3(areaCross3(dir, right), [0, 0, 1]);
+    } else {
+      const defUp = Math.abs(dir[1]) > 0.98 ? [0, 0, 1] : [0, 1, 0];
+      up = areaOrtho(hasUp ? areaNorm3(lt.up, defUp) : defUp, dir, defUp);
+      right = areaNorm3(areaCross3(up, dir), [1, 0, 0]);
+    }
+  }
+  const hw = kind === 1
+    ? Math.max(Number(lt.radius ?? ((lt.width ?? 1) * 0.5)) || 0.5, 0.01)
+    : kind === 2
+      ? Math.max(Number(lt.halfLength ?? ((lt.length ?? lt.width ?? 2) * 0.5)) || 0.5, 0.01)
+      : Math.max(Number(lt.halfWidth ?? ((lt.width ?? 2) * 0.5)) || 0.5, 0.01);
+  const hh = kind === 2
+    ? Math.max(Number(lt.radius ?? 0.1) || 0.02, 0.01)
+    : kind === 1
+      ? hw
+      : Math.max(Number(lt.halfHeight ?? ((lt.height ?? lt.width ?? 1) * 0.5)) || 0.5, 0.01);
+  const rawRange = lt.range != null ? Number(lt.range) : 0;
+  const range = Number.isFinite(rawRange) && rawRange > 0 ? rawRange : 0;
+  return {
+    kind,
+    shape: kind === 1 ? 'disk' : kind === 2 ? 'tube' : 'rect',
+    pos,
+    color,
+    intensity,
+    dir,
+    right,
+    up,
+    hw,
+    hh,
+    range,
+    twoSided: Boolean(lt.twoSided),
+    castShadow: Boolean(lt.castShadow),
+    layerMask: lt.layerMask == null ? 1 : (lt.layerMask >>> 0),
+  };
+}
+
 export function packAreaLights(lights = [], rteOrigin = null) {
   const ox = rteOrigin?.[0] ?? 0, oy = rteOrigin?.[1] ?? 0, oz = rteOrigin?.[2] ?? 0;
-  const count = lights.length;
+  const active = [];
+  for (let i = 0; i < (lights?.length ?? 0); i++) {
+    const sp = normalizeAreaLightSpec(lights[i]);
+    if (sp) active.push(sp);
+  }
+  const count = active.length;
   const f32 = new Float32Array(Math.max(1, count) * 16);
   for (let i = 0; i < count; i++) {
-    const lt = lights[i] ?? {};
+    const sp = active[i];
     const o = i * 16;
-    const p = lt.pos ?? lt.position ?? [0, 2, 0];
-    const kind = lt.type === 'disk' ? 1 : lt.type === 'tube' ? 2 : 0;
-    f32[o + 0] = (p[0] ?? 0) - ox; f32[o + 1] = (p[1] ?? 0) - oy; f32[o + 2] = (p[2] ?? 0) - oz; f32[o + 3] = kind;
-    const c = Array.isArray(lt.color) ? lt.color : [1, 1, 1];
-    f32[o + 4] = c[0] ?? 1; f32[o + 5] = c[1] ?? 1; f32[o + 6] = c[2] ?? 1; f32[o + 7] = lt.intensity ?? 10.0;
-    const r = lt.right ?? [1, 0, 0];
-    const rl = Math.hypot(r[0], r[1], r[2]) || 1;
-    const u = lt.up ?? [0, 0, 1];
-    const ul = Math.hypot(u[0], u[1], u[2]) || 1;
-    const hw = kind === 1 ? (lt.radius ?? (lt.width ?? 1) * 0.5) : (lt.halfWidth ?? (lt.width ?? lt.length ?? 2) * 0.5);
-    const hh = kind === 2 ? (lt.radius ?? 0.1) : (lt.halfHeight ?? (lt.height ?? lt.width ?? 1) * 0.5);
-    f32[o + 8] = r[0] / rl; f32[o + 9] = r[1] / rl; f32[o + 10] = r[2] / rl; f32[o + 11] = Math.max(hw, 0.01);
-    f32[o + 12] = u[0] / ul; f32[o + 13] = u[1] / ul; f32[o + 14] = u[2] / ul; f32[o + 15] = Math.max(hh, 0.01);
+    f32[o + 0] = sp.pos[0] - ox; f32[o + 1] = sp.pos[1] - oy; f32[o + 2] = sp.pos[2] - oz; f32[o + 3] = sp.kind;
+    f32[o + 4] = sp.color[0]; f32[o + 5] = sp.color[1]; f32[o + 6] = sp.color[2]; f32[o + 7] = sp.intensity;
+    f32[o + 8] = sp.right[0]; f32[o + 9] = sp.right[1]; f32[o + 10] = sp.right[2]; f32[o + 11] = sp.hw;
+    f32[o + 12] = sp.up[0]; f32[o + 13] = sp.up[1]; f32[o + 14] = sp.up[2]; f32[o + 15] = sp.hh;
   }
   return { f32, count };
+}
+
+/**
+ * Pack up to 64 enabled area lights into a single 6160-byte uniform block (`<= 16 KB` guaranteed WebGPU 1.0 limit),
+ * optionally claiming soft-shadow slices from the shared 12 local lamp shadow slots (`shadowCtx`).
+ */
+export function packSurfaceAreaLights(lights = [], rteOrigin = null, shadowCtx = null, outBuffer = null) {
+  const buffer = outBuffer && outBuffer.byteLength >= SURFACE_AREA_LIGHTS_UNIFORM_BYTES
+    ? outBuffer
+    : new ArrayBuffer(SURFACE_AREA_LIGHTS_UNIFORM_BYTES);
+  const f32 = new Float32Array(buffer);
+  const u32 = new Uint32Array(buffer);
+  f32.fill(0);
+  const ox = Number(rteOrigin?.[0]) || 0, oy = Number(rteOrigin?.[1]) || 0, oz = Number(rteOrigin?.[2]) || 0;
+  let count = 0;
+  let shadowCount = 0;
+  let slice = shadowCtx ? (shadowCtx.startSlice | 0) : 0;
+  const maxSlices = shadowCtx ? (shadowCtx.maxSlices ?? 12) : 0;
+  const maxAreaSh = shadowCtx ? (shadowCtx.maxAreaShadows ?? MAX_AREA_LIGHT_SHADOWS) : 0;
+
+  for (let i = 0; i < (lights?.length ?? 0); i++) {
+    const sp = normalizeAreaLightSpec(lights[i]);
+    if (!sp) continue;
+    if (count >= MAX_SURFACE_AREA_LIGHTS) {
+      warnOnce(`Area lights truncated to ${MAX_SURFACE_AREA_LIGHTS}: surface uniform block holds at most ${MAX_SURFACE_AREA_LIGHTS} enabled area lights.`);
+      break;
+    }
+    const cx = sp.pos[0] - ox, cy = sp.pos[1] - oy, cz = sp.pos[2] - oz;
+    const o = 4 + count * SURFACE_AREA_LIGHT_STRIDE;
+    f32[o + 0] = cx; f32[o + 1] = cy; f32[o + 2] = cz; f32[o + 3] = sp.kind;
+    f32[o + 4] = sp.color[0]; f32[o + 5] = sp.color[1]; f32[o + 6] = sp.color[2]; f32[o + 7] = sp.intensity;
+    f32[o + 8] = sp.right[0]; f32[o + 9] = sp.right[1]; f32[o + 10] = sp.right[2]; f32[o + 11] = sp.hw;
+    f32[o + 12] = sp.up[0]; f32[o + 13] = sp.up[1]; f32[o + 14] = sp.up[2]; f32[o + 15] = sp.hh;
+    f32[o + 16] = sp.dir[0]; f32[o + 17] = sp.dir[1]; f32[o + 18] = sp.dir[2]; f32[o + 19] = sp.range;
+    let shSlice = 0;
+    const ext = Math.max(sp.hw, sp.hh);
+    const softness = clamp(ext * 0.85, 0.12, 1.8);
+    if (sp.castShadow && shadowCtx?.matrices) {
+      if (shadowCount < maxAreaSh && slice < maxSlices) {
+        const pullback = Math.max(ext * 0.85, 0.25);
+        const ex = cx - sp.dir[0] * pullback;
+        const ey = cy - sp.dir[1] * pullback;
+        const ez = cz - sp.dir[2] * pullback;
+        const near = Math.max(0.05, pullback * 0.92);
+        const area = Math.max(sp.hw * sp.hh * 4, 0.25);
+        const effRange = sp.range > 0 ? sp.range : clamp(Math.sqrt(Math.max(sp.intensity, 1) * area / 0.004), 12, 80);
+        const far = pullback + effRange;
+        const proj = areaPerspective01(2.25, near, far);
+        const view = mat4.lookAt([ex, ey, ez], [ex + sp.dir[0], ey + sp.dir[1], ez + sp.dir[2]], sp.up);
+        shadowCtx.matrices.set(mat4.multiply(proj, view), slice * 16);
+        if (shadowCtx.sliceMasks) shadowCtx.sliceMasks[slice] = sp.layerMask;
+        shSlice = slice + 1;
+        slice++;
+        shadowCount++;
+      } else {
+        warnOnce(`Area light shadow skipped: local shadow budget is full (up to ${maxAreaSh} shadow-casting area lights sharing the ${maxSlices} local lamp shadow slots).`);
+      }
+    }
+    f32[o + 20] = sp.twoSided ? 1.0 : 0.0;
+    f32[o + 21] = shSlice;
+    f32[o + 22] = softness;
+    f32[o + 23] = 1.0;
+    count++;
+  }
+  u32[0] = count;
+  u32[1] = shadowCount;
+  return { buffer, f32, u32, count, shadowCount, usedSlices: slice };
+}
+
+function cpuClipHorizon(verts) {
+  const out = [];
+  const n = verts.length;
+  for (let k = 0; k < n; k++) {
+    const a = verts[k];
+    const b = verts[(k + 1) % n];
+    const aIn = a[2] >= 0;
+    const bIn = b[2] >= 0;
+    if (aIn) {
+      out.push(a);
+      if (!bIn) {
+        const t = a[2] / Math.max(a[2] - b[2], 1e-6);
+        out.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, 0]);
+      }
+    } else if (bIn) {
+      const t = -a[2] / Math.max(b[2] - a[2], 1e-6);
+      out.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, 0]);
+    }
+  }
+  return out;
+}
+
+function cpuEdgeVec(v1, v2) {
+  const x = clamp(v1[0] * v2[0] + v1[1] * v2[1] + v1[2] * v2[2], -0.9999, 0.9999);
+  const y = Math.abs(x);
+  const a = 0.8543985 + (0.4965155 + 0.0145206 * y) * y;
+  const b = 3.4175940 + (4.1616724 + y) * y;
+  let v = a / Math.max(b, 1e-5);
+  if (x <= 0) v = 0.5 / Math.sqrt(Math.max(1.0 - x * x, 1e-6)) - v;
+  const c = areaCross3(v1, v2);
+  return [c[0] * v, c[1] * v, c[2] * v];
+}
+
+function cpuIntegratePoly(verts) {
+  if (verts.length < 3) return 0;
+  const normV = verts.map((v) => {
+    const l = Math.hypot(v[0], v[1], v[2]);
+    return l > 1e-12 ? [v[0] / l, v[1] / l, v[2] / l] : [0, 0, 1];
+  });
+  let fz = 0;
+  for (let k = 0; k < normV.length; k++) {
+    fz += cpuEdgeVec(normV[k], normV[(k + 1) % normV.length])[2];
+  }
+  return clamp(Math.abs(fz), 0, 1);
+}
+
+/** Exact CPU reference matching surface-shader Heitz LTC area-light evaluation (horizon-clipped). */
+export function evaluateAreaLightCpu(lt, surf) {
+  const sp = normalizeAreaLightSpec(lt);
+  if (!sp || sp.intensity <= 0) return [0, 0, 0];
+  const wp = surf.pos ?? [0, 0, 0];
+  const N = areaNorm3(surf.normal, [0, 1, 0]);
+  const V = areaNorm3(surf.view, [0, 0, 1]);
+  const al = surf.albedo ?? [0.8, 0.8, 0.8];
+  const rg = clamp(Number(surf.roughness ?? 0.5), 0.03, 0.98);
+  const mt = clamp(Number(surf.metallic ?? 0.0), 0.0, 1.0);
+  const rel = [wp[0] - sp.pos[0], wp[1] - sp.pos[1], wp[2] - sp.pos[2]];
+
+  if (!sp.twoSided && (rel[0] * sp.dir[0] + rel[1] * sp.dir[1] + rel[2] * sp.dir[2]) <= 1e-5) return [0, 0, 0];
+
+  // Closest-point range attenuation
+  let dist = 0;
+  if (sp.kind === 0) {
+    const u = clamp(rel[0] * sp.right[0] + rel[1] * sp.right[1] + rel[2] * sp.right[2], -sp.hw, sp.hw);
+    const v = clamp(rel[0] * sp.up[0] + rel[1] * sp.up[1] + rel[2] * sp.up[2], -sp.hh, sp.hh);
+    dist = Math.hypot(rel[0] - sp.right[0] * u - sp.up[0] * v, rel[1] - sp.right[1] * u - sp.up[1] * v, rel[2] - sp.right[2] * u - sp.up[2] * v);
+  } else if (sp.kind === 1) {
+    const pu = rel[0] * sp.right[0] + rel[1] * sp.right[1] + rel[2] * sp.right[2];
+    const pv = rel[0] * sp.up[0] + rel[1] * sp.up[1] + rel[2] * sp.up[2];
+    const pr = Math.hypot(pu, pv);
+    const sc = pr > sp.hw && pr > 1e-6 ? sp.hw / pr : 1;
+    dist = Math.hypot(rel[0] - sp.right[0] * pu * sc - sp.up[0] * pv * sc, rel[1] - sp.right[1] * pu * sc - sp.up[1] * pv * sc, rel[2] - sp.right[2] * pu * sc - sp.up[2] * pv * sc);
+  } else {
+    const u = clamp(rel[0] * sp.right[0] + rel[1] * sp.right[1] + rel[2] * sp.right[2], -sp.hw, sp.hw);
+    dist = Math.max(0, Math.hypot(rel[0] - sp.right[0] * u, rel[1] - sp.right[1] * u, rel[2] - sp.right[2] * u) - sp.hh);
+  }
+  let rangeAtten = 1;
+  if (sp.range > 0) {
+    if (dist >= sp.range) return [0, 0, 0];
+    const r2 = (dist / sp.range) * (dist / sp.range);
+    const wn = Math.max(1 - r2 * r2, 0);
+    rangeAtten = wn * wn;
+  }
+
+  let ax = sp.right, ay = sp.up, hw = sp.hw, hh = sp.hh;
+  if (sp.kind === 1) {
+    hw *= 0.8862269;
+    hh *= 0.8862269;
+  } else if (sp.kind === 2) {
+    const ortho = areaCross3(sp.right, [-rel[0], -rel[1], -rel[2]]);
+    ay = Math.hypot(ortho[0], ortho[1], ortho[2]) > 1e-5 ? areaNorm3(ortho, sp.up) : sp.up;
+  }
+  const ex = [ax[0] * hw, ax[1] * hw, ax[2] * hw];
+  const ey = [ay[0] * hh, ay[1] * hh, ay[2] * hh];
+  const corners = [
+    [sp.pos[0] - ex[0] - ey[0] - wp[0], sp.pos[1] - ex[1] - ey[1] - wp[1], sp.pos[2] - ex[2] - ey[2] - wp[2]],
+    [sp.pos[0] + ex[0] - ey[0] - wp[0], sp.pos[1] + ex[1] - ey[1] - wp[1], sp.pos[2] + ex[2] - ey[2] - wp[2]],
+    [sp.pos[0] + ex[0] + ey[0] - wp[0], sp.pos[1] + ex[1] + ey[1] - wp[1], sp.pos[2] + ex[2] + ey[2] - wp[2]],
+    [sp.pos[0] - ex[0] + ey[0] - wp[0], sp.pos[1] - ex[1] + ey[1] - wp[1], sp.pos[2] - ex[2] + ey[2] - wp[2]],
+  ];
+
+  const nvRaw = N[0] * V[0] + N[1] * V[1] + N[2] * V[2];
+  const vProj = [V[0] - N[0] * nvRaw, V[1] - N[1] * nvRaw, V[2] - N[2] * nvRaw];
+  const fb = areaCross3(Math.abs(N[1]) > 0.9 ? [1, 0, 0] : [0, 1, 0], N);
+  const T1 = Math.hypot(vProj[0], vProj[1], vProj[2]) > 1e-4 ? areaNorm3(vProj, [1, 0, 0]) : areaNorm3(fb, [1, 0, 0]);
+  const T2 = areaCross3(N, T1);
+  const q = corners.map((d) => [
+    d[0] * T1[0] + d[1] * T1[1] + d[2] * T1[2],
+    d[0] * T2[0] + d[1] * T2[1] + d[2] * T2[2],
+    d[0] * N[0] + d[1] * N[1] + d[2] * N[2],
+  ]);
+
+  const clipped = cpuClipHorizon(q);
+  if (clipped.length < 3) return [0, 0, 0];
+  const diffIrr = cpuIntegratePoly(clipped);
+
+  const c = evalAnalyticalLtcCoeffs(rg, Math.max(nvRaw, 1e-4));
+  const [m00, m02, m20, m22, norm, fresnel] = c;
+  const specPoly = cpuClipHorizon(clipped.map((p) => [m00 * p[0] + m02 * p[2], p[1], m20 * p[0] + m22 * p[2]]));
+  const specIrr = cpuIntegratePoly(specPoly);
+
+  const F0 = [0.04 * (1 - mt) + al[0] * mt, 0.04 * (1 - mt) + al[1] * mt, 0.04 * (1 - mt) + al[2] * mt];
+  const scale = sp.intensity * rangeAtten;
+  return [0, 1, 2].map((ch) => {
+    const spBrdf = F0[ch] * Math.max(norm - fresnel, 0) + fresnel;
+    const dfBrdf = Math.max(1 - spBrdf, 0) * (1 - mt) * al[ch];
+    return sp.color[ch] * scale * (spBrdf * specIrr + dfBrdf * diffIrr);
+  });
+}
+
+function buildSurfaceAreaLightWgsl(useLut) {
+  const lutBinding = useLut ? '@group(3)@binding(10)var t_ltcTable:texture_2d_array<f32>;\n' : '';
+  const lutFn = useLut
+    ? `fn alLtcCoeffs(rg:f32,nv:f32)->AlLtc{let uv=vec2f(clamp(rg,0.02,1.0),sqrt(clamp(1.0-clamp(nv,0.0,1.0),0.0,1.0)))*(63.0/64.0)+vec2f(0.5/64.0);return AlLtc(textureSampleLevel(t_ltcTable,hdriSampler,uv,0,0.0),textureSampleLevel(t_ltcTable,hdriSampler,uv,1,0.0));}`
+    : `fn alLtcCoeffs(rgIn:f32,nvIn:f32)->AlLtc{let r=clamp(rgIn,0.02,1.0);let ct=clamp(nvIn,0.001,1.0);let st=sqrt(max(1.0-ct*ct,0.0));let off=r*r*(0.29+0.71*r);let dx=-st*(1.0-off);let dz=ct*(1.0-off)+off;let invL=inverseSqrt(max(dx*dx+dz*dz,1e-12));let sD=-dx*invL;let cD=dz*invL;let a=max(r*r,0.025);let c0=1.0-r;let c1=r*-0.0275+0.0425;let c2=r*-0.572+1.04;let c3=r*0.022-0.04;let ka=min(c0*c0,exp2(-9.28*ct))*c0+c1;let sF=clamp(-1.04*ka+c2,0.0,1.0);let bF=clamp(1.04*ka+c3,0.0,1.0);let nm=clamp(sF+bF,0.01,1.0);return AlLtc(vec4f(cD,sD,-a*sD,a*cD),vec4f(nm,clamp(bF,0.0,nm),clamp(0.5+0.5*ct,0.0,1.0),1.0));}`;
+  return `struct SurfaceAreaLightGpu{posKind:vec4f,colorIntensity:vec4f,rightHalfW:vec4f,upHalfH:vec4f,dirRange:vec4f,extra:vec4f};
+struct SurfaceAreaLightsUniform{countFlags:vec4u,lights:array<SurfaceAreaLightGpu,64>};
+@group(3)@binding(9)var<uniform>u_areaLights:SurfaceAreaLightsUniform;
+${lutBinding}struct AlLtc{t1:vec4f,t2:vec4f};
+var<private> g4_alSp:vec3f=vec3f(0.0);
+${lutFn}
+fn alEdgeVec(v1:vec3f,v2:vec3f)->vec3f{let x=clamp(dot(v1,v2),-0.9999,0.9999);let y=abs(x);let a=0.8543985+(0.4965155+0.0145206*y)*y;let b=3.4175940+(4.1616724+y)*y;let v=a/max(b,1e-5);return cross(v1,v2)*select(0.5*inverseSqrt(max(1.0-x*x,1e-6))-v,v,x>0.0);}
+fn ltcClipHorizon(qIn:array<vec3f,4>,outV:ptr<function,array<vec3f,6>>)->u32{var q=qIn;var n=0u;for(var k=0u;k<4u;k++){let a=q[k];let b=q[(k+1u)&3u];let aI=a.z>=0.0;let bI=b.z>=0.0;if(aI){if(n<6u){(*outV)[n]=a;n+=1u;}if(!bI&&n<6u){(*outV)[n]=mix(a,b,a.z/max(a.z-b.z,1e-6));n+=1u;}}else if(bI&&n<6u){(*outV)[n]=mix(a,b,-a.z/max(b.z-a.z,1e-6));n+=1u;}}return n;}
+fn alClipPoly6(inV:array<vec3f,6>,inN:u32,outV:ptr<function,array<vec3f,7>>)->u32{var v=inV;var n=0u;for(var k=0u;k<inN;k++){let a=v[k];let b=v[select(k+1u,0u,k+1u>=inN)];let aI=a.z>=0.0;let bI=b.z>=0.0;if(aI){if(n<7u){(*outV)[n]=a;n+=1u;}if(!bI&&n<7u){(*outV)[n]=mix(a,b,a.z/max(a.z-b.z,1e-6));n+=1u;}}else if(bI&&n<7u){(*outV)[n]=mix(a,b,-a.z/max(b.z-a.z,1e-6));n+=1u;}}return n;}
+fn alIntegrate6(inV:array<vec3f,6>,n:u32)->f32{if(n<3u){return 0.0;}var v=inV;for(var k=0u;k<n;k++){let l2=dot(v[k],v[k]);v[k]=select(vec3f(0.0,0.0,1.0),v[k]*inverseSqrt(max(l2,1e-12)),l2>1e-12);}var fz=0.0;for(var k=0u;k<n;k++){fz+=alEdgeVec(v[k],v[select(k+1u,0u,k+1u>=n)]).z;}return clamp(abs(fz),0.0,1.0);}
+fn alIntegrate7(inV:array<vec3f,7>,n:u32)->f32{if(n<3u){return 0.0;}var v=inV;for(var k=0u;k<n;k++){let l2=dot(v[k],v[k]);v[k]=select(vec3f(0.0,0.0,1.0),v[k]*inverseSqrt(max(l2,1e-12)),l2>1e-12);}var fz=0.0;for(var k=0u;k<n;k++){fz+=alEdgeVec(v[k],v[select(k+1u,0u,k+1u>=n)]).z;}return clamp(abs(fz),0.0,1.0);}
+fn alEvalSpecClipped(clipped:array<vec3f,6>,n:u32,t1:vec4f)->f32{var cl=clipped;let minv=mat3x3f(vec3f(t1.x,0.0,t1.z),vec3f(0.0,1.0,0.0),vec3f(t1.y,0.0,t1.w));var xf:array<vec3f,6>;for(var k=0u;k<n;k++){xf[k]=minv*cl[k];}var sc:array<vec3f,7>;let sn=alClipPoly6(xf,n,&sc);return alIntegrate7(sc,sn);}
+fn evalAreaShadow(wp:vec3f,Ng:vec3f,lt:SurfaceAreaLightGpu,fc:vec2f)->f32{if(!G4_LAMP_SHADOWS||lt.extra.y<0.5){return 1.0;}let idx=min(u32(round(lt.extra.y))-1u,11u);let sc=localShadowMats[idx]*vec4f(wp+Ng*0.015,1.0);if(sc.w<=1e-4){return 1.0;}let sp=sc.xyz/sc.w;let su=vec2f(sp.x*0.5+0.5,0.5-sp.y*0.5);let mg=min(min(su.x,1.0-su.x),min(su.y,1.0-su.y));if(mg<=0.002||sp.z<=0.0||sp.z>=1.0){return 1.0;}let rd=clamp(sp.z-0.0008,0.0,1.0);let fr=clamp((lt.extra.z/max(sc.w,0.5))*0.06,2.0/512.0,12.0/512.0);let ra=ign(fc)*TWO_PI;let ca=cos(ra)*fr;let sa=sin(ra)*fr;var sm=0.0;for(var k=0u;k<8u;k++){sm+=textureSampleCompareLevel(localShadowMap,shadowSampler,cUv(su+rot2(VOGEL8[k],ca,sa)),i32(idx),rd);}return mix(1.0,sm*0.125,smoothstep(0.002,0.06,mg));}
+fn evalSurfaceAreaLights(wp:vec3f,Ng:vec3f,N:vec3f,V:vec3f,bp:BrdfPrep,recSh:bool,fc:vec2f)->vec3f{
+g4_alSp=vec3f(0.0);let cnt=min(u_areaLights.countFlags.x,64u);if(cnt==0u){return vec3f(0.0);}
+let ltc=alLtcCoeffs(bp.rg,bp.nv);let vP=V-N*dot(V,N);let vp2=dot(vP,vP);let fbT=cross(select(vec3f(0.0,1.0,0.0),vec3f(1.0,0.0,0.0),abs(N.y)>0.9),N);let T1=select(safeNormalize(fbT,vec3f(1.0,0.0,0.0)),vP*inverseSqrt(max(vp2,1e-12)),vp2>1e-8);let T2=cross(N,T1);let tang=transpose(mat3x3f(T1,T2,N));
+var spF0=bp.F0;if(G4_KHR_EXT&&bp.irK>0.001){spF0=mix(spF0,bp.irF,bp.irK);}
+let spBrdf=(spF0*max(ltc.t2.x-ltc.t2.y,0.0)+vec3f(bp.f90*ltc.t2.y))*bp.ms;
+let dfBrdf=max(vec3f(1.0)-clamp(spBrdf,vec3f(0.0),vec3f(1.0)),vec3f(0.0))*(1.0-bp.mt)*bp.al;
+var ccLtc=AlLtc(vec4f(1.0,0.0,0.0,1.0),vec4f(1.0,0.0,1.0,1.0));var ccTang=tang;
+if(G4_COAT&&bp.cc>0.005){ccLtc=alLtcCoeffs(sqrt(bp.ca),bp.nvC);let cvP=V-bp.Nc*dot(V,bp.Nc);let cvp2=dot(cvP,cvP);let cfb=cross(select(vec3f(0.0,1.0,0.0),vec3f(1.0,0.0,0.0),abs(bp.Nc.y)>0.9),bp.Nc);let cT1=select(safeNormalize(cfb,vec3f(1.0,0.0,0.0)),cvP*inverseSqrt(max(cvp2,1e-12)),cvp2>1e-8);ccTang=transpose(mat3x3f(cT1,cross(bp.Nc,cT1),bp.Nc));}
+var acc=vec3f(0.0);
+for(var k=0u;k<cnt;k++){
+let lt=u_areaLights.lights[k];let pw=lt.colorIntensity.w;if(pw<=1e-5){continue;}
+let c=lt.posKind.xyz;let rel=wp-c;let twoSided=lt.extra.x>0.5;
+if(!twoSided&&dot(rel,lt.dirRange.xyz)<=1e-5){continue;}
+let kind=u32(round(max(lt.posKind.w,0.0)));let ax=lt.rightHalfW.xyz;let ay=lt.upHalfH.xyz;let hw0=lt.rightHalfW.w;let hh0=lt.upHalfH.w;
+var rAtt=1.0;let rng=lt.dirRange.w;
+if(rng>0.0){var dist=0.0;if(kind==0u){let u=clamp(dot(rel,ax),-hw0,hw0);let v=clamp(dot(rel,ay),-hh0,hh0);dist=length(rel-ax*u-ay*v);}else if(kind==1u){let pu=dot(rel,ax);let pv=dot(rel,ay);let pr=length(vec2f(pu,pv));let sc=select(1.0,hw0/max(pr,1e-6),pr>hw0);dist=length(rel-ax*(pu*sc)-ay*(pv*sc));}else{let u=clamp(dot(rel,ax),-hw0,hw0);dist=max(length(rel-ax*u)-hh0,0.0);}if(dist>=rng){continue;}let r2=(dist/rng)*(dist/rng);let wn=max(1.0-r2*r2,0.0);rAtt=wn*wn;}
+var eX=ax*hw0;var eY=ay*hh0;
+if(kind==1u){eX=ax*(hw0*0.8862269);eY=ay*(hw0*0.8862269);}
+else if(kind==2u){let ort=cross(ax,-rel);let o2=dot(ort,ort);eY=select(ay,ort*inverseSqrt(max(o2,1e-12)),o2>1e-8)*hh0;}
+let p0=c-eX-eY;let p1=c+eX-eY;let p2=c+eX+eY;let p3=c-eX+eY;
+let q=array<vec3f,4>(tang*(p0-wp),tang*(p1-wp),tang*(p2-wp),tang*(p3-wp));
+var clipped:array<vec3f,6>;let n=ltcClipHorizon(q,&clipped);
+if(n<3u){continue;}
+let diffIrr=alIntegrate6(clipped,n);let specIrr=alEvalSpecClipped(clipped,n,ltc.t1);
+var df=dfBrdf*(diffIrr*g4_m.y);var sp=spBrdf*(specIrr*g4_m.z);
+if(G4_COAT&&bp.cc>0.005){let cAtt=1.0-bp.cE*g4_m.x;df*=cAtt;sp*=cAtt;let cq=array<vec3f,4>(ccTang*(p0-wp),ccTang*(p1-wp),ccTang*(p2-wp),ccTang*(p3-wp));var cCl:array<vec3f,6>;let cn=ltcClipHorizon(cq,&cCl);if(cn>=3u){let cIrr=alEvalSpecClipped(cCl,cn,ccLtc.t1);let cBrdf=(bp.ccF0*max(ccLtc.t2.x-ccLtc.t2.y,0.0)+ccLtc.t2.y)*bp.cMs*bp.cc;sp+=vec3f(cBrdf*cIrr*g4_m.z);}}
+let shV=select(1.0,evalAreaShadow(wp,Ng,lt,fc),recSh);
+let rad=lt.colorIntensity.rgb*(pw*rAtt*shV);
+g4_alSp+=sp*rad;acc+=(df+sp)*rad;}
+return acc;}
+`;
+}
+
+/** Inject surface-shader Heitz LTC area lighting into any PBR WGSL containing `fn shadePbrSurfaceEx(`. */
+export function injectAreaLightWgsl(code, useLut = true) {
+  if (!code || !code.includes('fn shadePbrSurfaceEx(') || code.includes('fn evalSurfaceAreaLights(')) return code;
+  const anchor = 'let ap=max(u_frame.sunColorAmb.w,0.05);';
+  if (!code.includes(anchor)) return code;
+  return code
+    .replace('fn shadePbrSurfaceEx(', `${buildSurfaceAreaLightWgsl(useLut)}fn shadePbrSurfaceEx(`)
+    .replace(anchor, `dR+=evalSurfaceAreaLights(wp,Ng,N,V,bp,rS,i.clip.xy);${anchor}`);
 }
 
 export class LtcAreaLightManager {
@@ -1044,12 +1460,19 @@ export class LtcAreaLightManager {
     this.lut = createLtcLutTextures(device);
     this.lights = [];
     this.count = 0;
+    this.shadowCount = 0;
+    this.hasShadowCasters = false;
     this.lightBuf = null;
+    this.surfaceAb = new ArrayBuffer(SURFACE_AREA_LIGHTS_UNIFORM_BYTES);
+    this.surfaceBuf = device.createBuffer({ label: 'ltc-surface-area-lights', size: SURFACE_AREA_LIGHTS_UNIFORM_BYTES, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     this.uniBuf = device.createBuffer({ label: 'ltc-area-uni', size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     this.uniU32 = new Uint32Array(4);
     this._bgl = null;
     this._pipe = null;
     this._uploadedOrigin = [0, 0, 0];
+    this._surfaceOrigin = [NaN, NaN, NaN];
+    this._surfaceDirty = true;
+    this._surfaceVersion = 0;
     this.setLights(lights);
   }
 
@@ -1057,6 +1480,7 @@ export class LtcAreaLightManager {
     this.lights = Array.isArray(lights) ? lights : [];
     const { f32, count } = packAreaLights(this.lights, rteOrigin);
     this.count = count;
+    this.hasShadowCasters = this.lights.some((lt) => lt && lt.enabled !== false && Boolean(lt.castShadow));
     const need = Math.max(64, f32.byteLength);
     if (!this.lightBuf || this.lightBuf.size < need) {
       try { this.lightBuf?.destroy(); } catch { /* gone */ }
@@ -1066,7 +1490,36 @@ export class LtcAreaLightManager {
     this._uploadedOrigin[0] = Number(rteOrigin?.[0]) || 0;
     this._uploadedOrigin[1] = Number(rteOrigin?.[1]) || 0;
     this._uploadedOrigin[2] = Number(rteOrigin?.[2]) || 0;
+    this._surfaceDirty = true;
+    this._surfaceVersion++;
+    this.syncSurface(rteOrigin, null);
     return count;
+  }
+
+  /** Sync the 6160-byte surface uniform buffer (and optional local shadow slices) to GPU. Returns total local shadow slices used. */
+  syncSurface(rteOrigin = null, shadowCtx = null) {
+    if (this.disposed || !this.surfaceBuf) return shadowCtx ? (shadowCtx.startSlice | 0) : 0;
+    const ox = Number(rteOrigin?.[0]) || 0, oy = Number(rteOrigin?.[1]) || 0, oz = Number(rteOrigin?.[2]) || 0;
+    const originChanged = ox !== this._surfaceOrigin[0] || oy !== this._surfaceOrigin[1] || oz !== this._surfaceOrigin[2];
+    if (!this._surfaceDirty && !originChanged && !shadowCtx) {
+      return 0;
+    }
+    const packed = packSurfaceAreaLights(this.lights, rteOrigin, shadowCtx, this.surfaceAb);
+    this.count = packed.count;
+    this.shadowCount = packed.shadowCount;
+    this.device.queue.writeBuffer(this.surfaceBuf, 0, this.surfaceAb);
+    this._surfaceOrigin[0] = ox; this._surfaceOrigin[1] = oy; this._surfaceOrigin[2] = oz;
+    this._surfaceDirty = false;
+    return packed.usedSlices;
+  }
+
+  /** `@group(3)` bind-group entries for surface shading (`@binding(9)` uniform buffer + optional `@binding(10)` packed LTC table). */
+  getSurfaceEntries(useLut = true) {
+    if (this.disposed || !this.surfaceBuf) return null;
+    if (useLut && !this.lut?.tableView) return null;
+    return useLut
+      ? [{ binding: 9, resource: { buffer: this.surfaceBuf } }, { binding: 10, resource: this.lut.tableView }]
+      : [{ binding: 9, resource: { buffer: this.surfaceBuf } }];
   }
 
   _ensurePass() {
@@ -1148,13 +1601,17 @@ export class LtcAreaLightManager {
     if (this.disposed) return;
     this.disposed = true;
     try { this.lut?.destroy(); } catch { /* gone */ }
+    try { this.surfaceBuf?.destroy(); } catch { /* gone */ }
     try { this.lightBuf?.destroy(); } catch { /* gone */ }
     try { this.uniBuf?.destroy(); } catch { /* gone */ }
+    this.surfaceBuf = null;
     this.lightBuf = null;
     this.uniBuf = null;
     this._pipe = null;
     this._bgl = null;
     this.count = 0;
+    this.shadowCount = 0;
+    this.hasShadowCasters = false;
   }
 }
 

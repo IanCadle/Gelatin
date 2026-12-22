@@ -15,6 +15,8 @@ const TRAITS = 'STUDIO SKY BOXES HDRI CLOUDS FOG SHADOW LAMPS MANY_LAMPS LAMP_SH
 export const FIXED_SUN_BIT = 2097152;
 /** Extra lean-shader trait bit (not a WGSL override): set when opt-in `sunCascades > 2` is active on automatic bounds. */
 export const MULTI_CASCADE_BIT = 4194304;
+/** Extra surface-shader trait bit (not a WGSL override): set when surface LTC area lights are active. */
+export const AREA_LIGHTS_BIT = 8388608;
 /** The bits of these traits: `traitBits({ FOG: true })`. */
 export function traitBits(used) {
   let bits = 0;
@@ -196,7 +198,7 @@ export const SHD_COMMON_WGSL = /* @__PURE__ */ cat(BASE_STRUCTS, MESH_SWAY_WGSL)
 export const SKY_COMMON_WGSL = /* @__PURE__ */ cat(TRAIT_OVERRIDES, BASE_STRUCTS, SKY_NOISE_WGSL, AGX_WGSL);
 
 // Pre-strip dead WGSL before createShaderModule for minimal direct-to-swapchain scenes (P-16a cold compile + P-10/P-01/P-12 direct GPU!).
-export const LEAN_DIRECT_FORBIDDEN = /* @__PURE__ */ traitBits({ HDRI: 1, CLOUDS: 1, FOG: 1, LAMPS: 1, MANY_LAMPS: 1, LAMP_SHADOWS: 1, VIEWS: 1, ANISO: 1, COAT: 1, PICTURES: 1, TRIPLANAR: 1, KHR_EXT: 1, DDGI: 1, CLIP: 1, LIGHTMAP: 1, LIGHT_EXT: 1 });
+export const LEAN_DIRECT_FORBIDDEN = /* @__PURE__ */ (traitBits({ HDRI: 1, CLOUDS: 1, FOG: 1, LAMPS: 1, MANY_LAMPS: 1, LAMP_SHADOWS: 1, VIEWS: 1, ANISO: 1, COAT: 1, PICTURES: 1, TRIPLANAR: 1, KHR_EXT: 1, DDGI: 1, CLIP: 1, LIGHTMAP: 1, LIGHT_EXT: 1 }) | AREA_LIGHTS_BIT);
 export const LEAN_SKY_FORBIDDEN = /* @__PURE__ */ traitBits({ HDRI: 1, CLOUDS: 1, VIEWS: 1 });
 
 export function buildLeanShadowOpaqueWgsl() {

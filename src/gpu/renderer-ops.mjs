@@ -3074,7 +3074,14 @@ export function writeLightsOp(r, localShadowSize = 512) {
   const { lights, shadows, environment } = r._settings, q = r.device.queue;
   r._lightsDirty = false;
   const prevLocal = r._localShadows;
-  r._localShadows = packLights(lights, shadows, r._lightData, r._lightMatrices, r._rteOrigin, r._localShadowMasks);
+  let used = packLights(lights, shadows, r._lightData, r._lightMatrices, r._rteOrigin, r._localShadowMasks);
+  const alMgr = r._ext?.state?.areaLights;
+  if (alMgr && !alMgr.disposed) {
+    const rte = r._rteActive ? r._rteOrigin : null;
+    const alUsed = alMgr.syncSurface(rte, shadows ? { matrices: r._lightMatrices, sliceMasks: r._localShadowMasks, startSlice: used, maxSlices: MAX_LOCAL_SHADOWS } : null);
+    if (shadows && alUsed > used) used = alUsed;
+  }
+  r._localShadows = used;
   packUniformLightBounds(r._lightData, lights.length);
   if ((prevLocal === 0) !== (r._localShadows === 0)) r._syncSimpleFlags();
   if (r._localShadows) {
@@ -3239,59 +3246,113 @@ export function getGroup3ForLayoutOp(r, layout) {
   const bg = r._bg, pipes = r._pipes;
   if (!layout || !bg || !pipes || !r.device) return null;
   const l = pipes.layouts;
-  if (layout === l.lightExt) {
+  const mask = pipes._g3MaskOf?.get(layout) ?? (layout === l.lightExt ? 1 : layout === l.domVis ? 2 : layout === l.lxDomVis ? 3 : layout === l.csVis ? 4 : 0);
+  if (!mask) return pipes.getCachedGroup3(layout);
+  if (mask === 1) {
     if (!r._lightCookies || r._lightCookies.disposed) return pipes.rememberGroup3(layout, null);
     const cur = r._lightCookies.getBindGroup?.() ?? bg.lightExt ?? null;
     if (cur) { bg.lightExt = cur; return pipes.rememberGroup3(layout, cur); }
     return pipes.getCachedGroup3(layout);
   }
-  const modeByLayout = [
-    [l.domVis, 2, 'domVis'],
-    [l.lxDomVis, 3, 'lxDomVis'],
-    [l.csVis, 4, 'csVis'],
-    [l.lxCsVis, 5, 'lxCsVis'],
-    [l.domCsVis, 6, 'domCsVis'],
-    [l.lxDomCsVis, 7, 'lxDomCsVis'],
-  ];
-  for (const [known, mode, slot] of modeByLayout) {
-    if (layout !== known) continue;
-    const needLx = (mode & 1) !== 0, needSv = (mode & 2) !== 0, needCs = (mode & 4) !== 0;
-    let lcBg = null, lc = null, domEntries = null, csView = null;
-    if (needLx) {
-      if (!r._lightCookies || r._lightCookies.disposed) { bg[slot] = null; return pipes.rememberGroup3(layout, null); }
-      lc = r._lightCookies; lcBg = lc.getBindGroup?.() ?? bg.lightExt ?? null;
-      if (!lcBg || !lc._lightExtBuf || !lc._pickMaskBuf || !lc._atlasView || !lc._sampler) return pipes.getCachedGroup3(layout);
-      bg.lightExt = lcBg;
-    }
-    if (needSv) {
-      if (!r._strands || r._strands.disposed) { bg[slot] = null; return pipes.rememberGroup3(layout, null); }
-      domEntries = r._strands.getDomEntries();
-      if (!domEntries) return pipes.getCachedGroup3(layout);
-    }
-    if (needCs) {
-      csView = getContactDepthViewOp(r);
-      if (!csView) return pipes.getCachedGroup3(layout);
-    }
-    const cache = (bg._g3Refs ??= {});
-    const prev = cache[slot];
-    if (!bg[slot] || prev?.lc !== lcBg || prev?.sv !== (needSv ? r._strands : null) || prev?.cs !== csView) {
-      const entries = [];
-      if (needLx) {
-        entries.push(
-          { binding: 0, resource: { buffer: lc._lightExtBuf } },
-          { binding: 1, resource: { buffer: lc._pickMaskBuf } },
-          { binding: 2, resource: lc._atlasView },
-          { binding: 3, resource: lc._sampler },
-        );
-      }
-      if (needSv) entries.push(...domEntries);
-      if (needCs) entries.push({ binding: 8, resource: csView });
-      bg[slot] = r.device.createBindGroup({ label: `${slot}-group3`, layout, entries });
-      cache[slot] = { lc: lcBg, sv: needSv ? r._strands : null, cs: csView };
-    }
-    return pipes.rememberGroup3(layout, bg[slot]);
+  const needLx = (mask & 1) !== 0, needSv = (mask & 2) !== 0, needCs = (mask & 4) !== 0, needAl = (mask & 8) !== 0, needAlLut = (mask & 16) !== 0;
+  let lcBg = null, lc = null, domEntries = null, csView = null, alMgr = null, alEntries = null;
+  if (needLx) {
+    if (!r._lightCookies || r._lightCookies.disposed) return pipes.rememberGroup3(layout, null);
+    lc = r._lightCookies; lcBg = lc.getBindGroup?.() ?? bg.lightExt ?? null;
+    if (!lcBg || !lc._lightExtBuf || !lc._pickMaskBuf || !lc._atlasView || !lc._sampler) return pipes.getCachedGroup3(layout);
+    bg.lightExt = lcBg;
   }
-  return pipes.getCachedGroup3(layout);
+  if (needSv) {
+    if (!r._strands || r._strands.disposed) return pipes.rememberGroup3(layout, null);
+    domEntries = r._strands.getDomEntries();
+    if (!domEntries) return pipes.getCachedGroup3(layout);
+  }
+  if (needCs) {
+    csView = getContactDepthViewOp(r);
+    if (!csView) return pipes.getCachedGroup3(layout);
+  }
+  if (needAl) {
+    alMgr = r._ext?.state?.areaLights;
+    if (!alMgr || alMgr.disposed) return pipes.rememberGroup3(layout, null);
+    alEntries = alMgr.getSurfaceEntries(needAlLut);
+    if (!alEntries) return pipes.getCachedGroup3(layout);
+  }
+  const cache = (bg._g3Map ??= new Map());
+  const prev = cache.get(mask);
+  const domRef = needSv ? r._strands : null;
+  const alBuf = alMgr?.surfaceBuf ?? null;
+  if (!prev || prev.layout !== layout || prev.lcBg !== lcBg || prev.domRef !== domRef || prev.csView !== csView || prev.alMgr !== alMgr || prev.alBuf !== alBuf) {
+    const entries = [];
+    if (needLx) {
+      entries.push(
+        { binding: 0, resource: { buffer: lc._lightExtBuf } },
+        { binding: 1, resource: { buffer: lc._pickMaskBuf } },
+        { binding: 2, resource: lc._atlasView },
+        { binding: 3, resource: lc._sampler },
+      );
+    }
+    if (needSv) entries.push(...domEntries);
+    if (needCs) entries.push({ binding: 8, resource: csView });
+    if (needAl) entries.push(...alEntries);
+    const created = r.device.createBindGroup({ label: `g3-bg-m${mask}`, layout, entries });
+    cache.set(mask, { bg: created, layout, lcBg, domRef, csView, alMgr, alBuf });
+    if (mask === 2) bg.domVis = created;
+    else if (mask === 3) bg.lxDomVis = created;
+  }
+  return pipes.rememberGroup3(layout, cache.get(mask).bg);
+}
+
+/** Per-frame sync for surface area lights (re-packs on RTE shift or dirty edits, counts shaded frames). */
+export function syncAreaLightsFrameOp(r) {
+  const mgr = r._ext?.state?.areaLights;
+  if (!mgr || mgr.disposed || !mgr.count) return;
+  const ox = r._rteActive ? (Number(r._rteOrigin?.[0]) || 0) : 0;
+  const oy = r._rteActive ? (Number(r._rteOrigin?.[1]) || 0) : 0;
+  const oz = r._rteActive ? (Number(r._rteOrigin?.[2]) || 0) : 0;
+  if (r._rteShifted || mgr._surfaceDirty || ox !== mgr._surfaceOrigin[0] || oy !== mgr._surfaceOrigin[1] || oz !== mgr._surfaceOrigin[2]) {
+    r._lightsDirty = true;
+    r._writeLights();
+  }
+  if (!r._aside && r._ext?.stats) r._ext.stats.areaLights++;
+}
+
+/** Sync surface area-light shader injection, traits, local shadow slices, and trimmed pipelines. */
+export async function syncAreaLightsStateOp(r, mod = null) {
+  if (!r || r.disposed) return;
+  const mgr = r._ext?.state?.areaLights;
+  const wantAl = Boolean(mgr && !mgr.disposed && mgr.count > 0);
+  const wantSh = Boolean(wantAl && mgr.hasShadowCasters);
+  if (mod?.injectAreaLightWgsl) {
+    r._areaLightsInject = mod.injectAreaLightWgsl;
+    r._pipes?.setAreaLightInjector?.(mod.injectAreaLightWgsl);
+  }
+  const changed = r._areaLightsActive !== wantAl || r._hasAreaShadowCasters !== wantSh;
+  r._areaLightsActive = wantAl;
+  r._hasAreaShadowCasters = wantSh;
+  if (r._bg?._g3Map) r._bg._g3Map.clear();
+  if (!wantAl && r._pipes?._g3Layouts) {
+    for (const [m, lay] of r._pipes._g3Layouts) if (m & 8) r._pipes.rememberGroup3(lay, null);
+  }
+  r._lightsDirty = true;
+  r._localShadowInvalid = true;
+  if (r.device && !r.deviceLost && r._world) {
+    r._writeLights();
+    r._world.traits = r._computeSceneTraits(r._world);
+    if (r._pipes) {
+      r._pipes.traits = r._world.traits;
+      r._pipes.simpleFlags = r._computeSimpleFlags(r._world);
+      if (changed) r._pipes._dropSurfaceReady?.();
+    }
+    r._invalidateBundles();
+    if (changed && r._pipes && r._world.lists) {
+      const active = r._activeTrimPipes();
+      for (const arr of [r._world.lists.blend, r._world.lists.wboit, r._world.lists.overlay]) {
+        if (arr) for (const it of arr) if (it.pipe && r._pipes.isTrimmable(it.pipe) && !active.includes(it.pipe)) active.push(it.pipe);
+      }
+      if (active.length) await r._pipes.ensureTrimmed(active, r._world.traits);
+    }
+  }
+  r.opts?.onNeedsFrame?.();
 }
 
 export function syncFieldExtGroupsOp(r) {

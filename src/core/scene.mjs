@@ -310,10 +310,10 @@ export function normalizeStyle(input = 'pbr') {
 export const LIGHT_SETTINGS = /* @__PURE__ */ (() => {
   const nonNeg = numberFrom(0), posNum = numberFrom(0.001), o = {
     type: oneOf(['point', 'spot', 'directional', ...AREA_SHAPES, 'area']), shape: oneOf(AREA_SHAPES),
-    pos: TRIPLE, dir: DIRECTION, up: DIRECTION, intensity: nonNeg, radius: nonNeg, cookieIntensity: nonNeg, iesIntensityScale: nonNeg,
+    pos: TRIPLE, dir: DIRECTION, right: DIRECTION, up: DIRECTION, intensity: nonNeg, radius: nonNeg, cookieIntensity: nonNeg, iesIntensityScale: nonNeg,
     range: posNum, width: posNum, height: posNum, length: posNum, innerCone: HALF_ANGLE, outerCone: HALF_ANGLE,
   };
-  for (const k of 'id name color twoSided castShadow enabled nodeIndex layerMask cookie cookieSize cookieMatrix cookieRepeat ies useRawCandela'.split(' ')) o[k] = ANYTHING;
+  for (const k of 'id name color twoSided castShadow enabled nodeIndex layerMask cookie cookieSize cookieMatrix cookieRepeat ies useRawCandela userData'.split(' ')) o[k] = ANYTHING;
   return o;
 })();
 const CONES = 'Use outerCone and innerCone, half angles in radians.';
@@ -537,15 +537,49 @@ export function createScene(environment = {}, opts = null) {
     const rawShape = desc.shape ?? (desc.type && desc.type !== 'area' ? desc.type : 'rect');
     const shape = String(rawShape).trim().toLowerCase();
     if (!AREA_SHAPES.includes(shape)) fail(`${where}: unknown shape "${rawShape}" (valid: ${AREA_SHAPES.join(', ')}).${didYouMean(shape, AREA_SHAPES)}`);
-    const dir = vec3Check(desc.dir, [0, -1, 0], where, 'dir', true);
+    const rawDir = desc.dir ?? desc.direction ?? desc.normal;
+    const hasDir = rawDir != null, hasRight = desc.right != null, hasUp = desc.up != null;
+    const cross3 = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    const norm3 = (v, fb) => { const l = Math.hypot(v[0], v[1], v[2]); return l > 1e-8 ? [v[0] / l, v[1] / l, v[2] / l] : fb; };
+    const ortho = (v, axis, fb) => {
+      const d = v[0] * axis[0] + v[1] * axis[1] + v[2] * axis[2];
+      const p = [v[0] - axis[0] * d, v[1] - axis[1] * d, v[2] - axis[2] * d];
+      if (Math.hypot(p[0], p[1], p[2]) > 1e-6) return norm3(p, fb);
+      const d2 = fb[0] * axis[0] + fb[1] * axis[1] + fb[2] * axis[2];
+      const p2 = [fb[0] - axis[0] * d2, fb[1] - axis[1] * d2, fb[2] - axis[2] * d2];
+      return norm3(p2, Math.abs(axis[0]) > 0.9 ? [0, 0, 1] : [1, 0, 0]);
+    };
+    let dir, right, up;
+    if (!hasDir && hasRight && hasUp) {
+      right = vec3Check(desc.right, [1, 0, 0], where, 'right', true);
+      up = ortho(vec3Check(desc.up, [0, 0, 1], where, 'up', true), right, Math.abs(right[1]) > 0.9 ? [0, 0, 1] : [0, 1, 0]);
+      dir = norm3(cross3(right, up), [0, -1, 0]);
+    } else if (!hasDir && hasRight) {
+      right = vec3Check(desc.right, [1, 0, 0], where, 'right', true);
+      dir = ortho([0, -1, 0], right, [0, 0, -1]);
+      up = norm3(cross3(dir, right), [0, 0, 1]);
+    } else {
+      dir = vec3Check(rawDir, [0, -1, 0], where, desc.dir != null ? 'dir' : (desc.direction != null ? 'direction' : 'normal'), true);
+      if (hasRight) {
+        right = ortho(vec3Check(desc.right, [1, 0, 0], where, 'right', true), dir, Math.abs(dir[1]) > 0.9 ? [1, 0, 0] : [0, 1, 0]);
+        up = norm3(cross3(dir, right), [0, 0, 1]);
+      } else {
+        const defUp = Math.abs(dir[1]) > 0.98 ? [0, 0, 1] : [0, 1, 0];
+        up = ortho(hasUp ? vec3Check(desc.up, defUp, where, 'up', true) : defUp, dir, defUp);
+        right = norm3(cross3(up, dir), [1, 0, 0]);
+      }
+    }
     const posNum = (k, fb) => finiteNumber(desc[k], fb, where, k, 0, Infinity, true);
     const entry = {
-      id, type: shape, shape, pos: vec3Check(desc.pos, [0, 3, 0], where, 'pos'), dir,
-      up: vec3Check(desc.up, Math.abs(dir[1]) > 0.98 ? [0, 0, 1] : [0, 1, 0], where, 'up', true),
-      color: desc.color ?? [1, 1, 1], intensity: finiteNumber(desc.intensity, 10, where, 'intensity', 0),
+      id, ...(desc.name != null ? { name: String(desc.name) } : null),
+      type: shape, shape, pos: vec3Check(desc.pos ?? desc.position, [0, 3, 0], where, 'pos'), dir, right, up,
+      color: desc.color != null ? parseColorLinear(desc.color, [1, 1, 1], `${where} color`) : [1, 1, 1],
+      intensity: finiteNumber(desc.intensity, 10, where, 'intensity', 0),
       twoSided: Boolean(desc.twoSided), castShadow: Boolean(desc.castShadow), enabled: desc.enabled !== false,
     };
     if (desc.range != null) entry.range = posNum('range', 20);
+    if (desc.layerMask != null) entry.layerMask = desc.layerMask >>> 0;
+    if (desc.userData !== undefined) entry.userData = desc.userData;
     if (shape === 'rect') { entry.width = posNum('width', 1); entry.height = posNum('height', 1); }
     else { entry.radius = posNum('radius', shape === 'disk' ? 0.5 : 0.05); if (shape === 'tube') entry.length = posNum('length', 1); }
     areaLights.push(entry);

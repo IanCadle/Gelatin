@@ -4,7 +4,7 @@
  * accessible `OrbitCameraController`. The renderers are loaded when one is mounted.
  */
 
-import type { Bounds, ClipPlaneInput, ColorInput, EnvironmentInput, MeshData, NumericArray, PresetName, RenderLayer, ResolvedEnvironment, TimeOfDayOptions, Vec2, Vec2Input, Vec3, Vec3Input, Vec4 } from './core.js';
+import type { AreaLightDesc, AreaLightEntry, Bounds, ClipPlaneInput, ColorInput, EnvironmentInput, MeshData, NumericArray, PresetName, RenderLayer, ResolvedEnvironment, TimeOfDayOptions, Vec2, Vec2Input, Vec3, Vec3Input, Vec4 } from './core.js';
 import type {
   AddSpriteOptions, AOVModeName, CustomComputePassDesc, CustomComputePassHandle, CustomPickPassDesc, CustomPickPassHandle, CustomRenderPassDesc,
   CustomRenderPassHandle, CustomShadowPassDesc, CustomShadowPassHandle, DrawLinesOptions, DrawPointsOptions, ExternalTextureHandle,
@@ -660,6 +660,8 @@ export interface ViewerHandle extends SceneEdits {
   setClipPlanes(planes: readonly ClipPlaneInput[] | null): void;
   /** Capture a 6-face right-handed cubemap at `position` with optional GPU FIS GGX PMREM and L2 SH projection (WebGPU). */
   renderToCubemap(position: Vec3Input, timeSec?: number, opts?: RenderToCubemapOptions): GpuCubemapHandle | null;
+  /** Configure surface-shader Heitz LTC area lights (`rect`/`disk`/`tube`, up to 64 lights, soft local shadows on WebGPU; warns once on WebGL 2/software). */
+  setAreaLights(list: readonly AreaLightDesc[] | readonly AreaLightEntry[] | { items: readonly AreaLightDesc[] } | null): Promise<unknown>;
   /** Configure and auto-bake live BPCEM local reflection probes (WebGPU). */
   setReflectionProbes(probes: readonly ReflectionProbeDesc[] | { items: readonly ReflectionProbeDesc[] } | null): Promise<unknown>;
   /** Re-bake all (or selected `ids`) active BPCEM local reflection probes on demand (WebGPU). */

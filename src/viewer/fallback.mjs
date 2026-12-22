@@ -49,6 +49,7 @@ export const BACKEND_SUPPORT = /* @__PURE__ */ Object.freeze({
   shadowRange: [true, false, 'nothing casts a shadow'],
   // scenes and viewers
   lights: [true, false, 'only the sun and the sky light the scene'],
+  areaLights: [false, false, 'area lights are ignored'],
   skinning: [true, true, 'the mesh keeps its rest pose'],
   morphWeights: [true, true, 'the mesh keeps its base shape'],
   topology: [true, false, 'lines and points are not shown'],
@@ -138,6 +139,7 @@ const scanScene = (backend, scene, opts, hit) => {
   if (env && typeof env === 'object') hit(env, { ...normalizeEnvironment(), ...ENVIRONMENT_PRESETS[env.preset] });
   hit({
     lights: opts?.lights ?? scene?.lights,
+    areaLights: opts?.areaLights ?? scene?.areaLights,
     skinning: scene?.skins?.length ? true : scene?.objects?.some((o) => o?.mesh?.joints || o?.mesh?.skinOffsets),
     ...(optFeatures(opts) ?? {}),
   });
@@ -395,6 +397,7 @@ export class FallbackRenderer extends SceneEdits {
     return super.updateLight(index, patch);
   }
   setHDRI(source) { warnDropped(this.backend, { hdri: source }); return Promise.resolve(null); }
+  setAreaLights(list) { warnDropped(this.backend, { areaLights: list }); return Promise.resolve(null); }
   setTAA(on) { warnDropped(this.backend, { taa: on }); return Promise.resolve(); }
   setSSR(on) { warnDropped(this.backend, { ssrStrength: on }); return Promise.resolve(); }
   setClipPlanes(planes) { warnDropped(this.backend, { clipPlanes: planes }); return null; }

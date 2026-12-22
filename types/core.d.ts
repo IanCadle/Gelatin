@@ -1024,7 +1024,11 @@ export interface AreaLightDesc {
   shape?: AreaLightShape;
   type?: AreaLightShape;
   pos?: Vec3Input;
+  position?: Vec3Input;
   dir?: Vec3Input;
+  direction?: Vec3Input;
+  normal?: Vec3Input;
+  right?: Vec3Input;
   up?: Vec3Input;
   color?: ColorInput;
   intensity?: number;
@@ -1035,6 +1039,7 @@ export interface AreaLightDesc {
   range?: number;
   twoSided?: boolean;
   castShadow?: boolean;
+  layerMask?: number;
   enabled?: boolean;
   userData?: unknown;
 }
@@ -1046,6 +1051,7 @@ export interface AreaLightEntry {
   shape: AreaLightShape;
   pos: Vec3;
   dir: Vec3;
+  right: Vec3;
   up: Vec3;
   color: Vec3;
   intensity: number;
@@ -1056,6 +1062,7 @@ export interface AreaLightEntry {
   range?: number;
   twoSided: boolean;
   castShadow: boolean;
+  layerMask?: number;
   enabled: boolean;
   userData?: unknown;
 }

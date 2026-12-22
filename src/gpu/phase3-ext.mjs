@@ -136,7 +136,6 @@ export class Phase3Extension {
       || this.state.xegtao
       || this.state.froxelFog
       || this.state.decals?.count
-      || this.state.areaLights?.count
       || this.state.reflectionProbes?.pool?.count
       || this.state.dof?.enabled
       || this.state.style,
@@ -145,8 +144,7 @@ export class Phase3Extension {
 
   get needsOpaqueColor() {
     return Boolean(
-      this.state.areaLights?.count
-      || this.state.reflectionProbes?.pool?.count
+      this.state.reflectionProbes?.pool?.count
       || (this.state.xegtao && !this.state.xegtao.aoOnly),
     );
   }
@@ -172,7 +170,6 @@ export class Phase3Extension {
       || this.state.xegtao
       || this.state.froxelFog
       || this.state.decals?.count
-      || this.state.areaLights?.count
       || this.state.reflectionProbes?.pool?.count
       || this.state.dof?.enabled
       || this.state.style
@@ -303,21 +300,24 @@ export class Phase3Extension {
     if (name === 'areaLights') {
       const turn = (this._turns.areaLights = (this._turns.areaLights ?? 0) + 1);
       this._areaLightList = Array.isArray(arg) ? arg : (Array.isArray(arg?.items) ? arg.items : []);
+      const renderer = this.host.getRenderer?.();
       if (!this._areaLightList.length) {
         this.state.areaLights?.destroy?.(); this.state.areaLights = null;
         this._updateNeedsHdr();
+        await renderer?._syncAreaLightsState?.(null);
         this.host.onExtTargetsChanged?.(false);
         return null;
       }
-      const { LtcAreaLightManager } = await import('./ltc-decals.mjs');
+      const mod = await import('./ltc-decals.mjs');
       if (this.host.getDevice() !== device || this._turns.areaLights !== turn) return null;
       if (this.state.areaLights && !this.state.areaLights.disposed) {
-        this.state.areaLights.setLights(this._areaLightList);
+        this.state.areaLights.setLights(this._areaLightList, renderer?._rteActive ? renderer._rteOrigin : null);
       } else {
-        this.state.areaLights = new LtcAreaLightManager(device, this._areaLightList);
+        this.state.areaLights = new mod.LtcAreaLightManager(device, this._areaLightList);
       }
       this._updateNeedsHdr();
-      this.host.onExtTargetsChanged?.(true);
+      await renderer?._syncAreaLightsState?.(mod);
+      this.host.onNeedsFrame();
       return { lut: this.state.areaLights.lut, lights: this.state.areaLights.lights, manager: this.state.areaLights };
     }
 
@@ -570,10 +570,6 @@ export class Phase3Extension {
       if (n > 0) { calls += n; this.stats.decals++; }
     }
     const activeRte = r._rteActive ? r._rteOrigin : null;
-    if (this.state.areaLights?.count && opaqueView) {
-      const n = this.state.areaLights.encode(enc, { frameBuf: r._frameBuffer, depthView, opaqueView, targetView, width, height, drsW, drsH, rteOrigin: activeRte });
-      if (n > 0) { calls += n; this.stats.areaLights++; }
-    }
     if (this.state.reflectionProbes?.pool?.count && opaqueView) {
       const rp = this.state.reflectionProbes;
       const ox = Number(activeRte?.[0]) || 0, oy = Number(activeRte?.[1]) || 0, oz = Number(activeRte?.[2]) || 0;
