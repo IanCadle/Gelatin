@@ -3,7 +3,7 @@
 import { VERTEX_STRIDE_FLOATS, VERTEX_STRIDE_BYTES, RENDER_INSTANCE_BYTES, clamp, TEXTURE_SLOTS } from '../core/index.mjs';
 import { LiveScene, refuse, writePose } from './live-scene.mjs';
 import { packMaterialGpu, packMaterialExt, MAT_EXT_BYTES } from './material-pack.mjs';
-import { materialTraits, traitBits } from './pbr-include.mjs';
+import { materialTraits, traitBits, hasFieldVertex } from './pbr-include.mjs';
 import { MATERIAL_GPU_BYTES, SKIN_META_BYTES, CULL_UNIFORM_BYTES } from './shaders-core.mjs';
 import { placeRecord, RangeAllocator, SCATTER_PICK_BASE, SCATTER_PICK_COUNT } from './scene-records.mjs';
 
@@ -15,6 +15,12 @@ const loadPrims = () => primMod ? Promise.resolve(primMod) : import('./point-clo
 const EXT_BYTES = MAT_EXT_BYTES, SKIN_VERTEX_BYTES = 24, SLOT = 256, INST = RENDER_INSTANCE_BYTES / 4;
 const LINES = { 'line-list': 'pLine', 'line-strip': 'pLineStrip', 'point-list': 'pPoint' };
 const SHORT = { opaque: 'O', cutout: 'C', both: 'D', blend: 'Tr', blendDS: 'TrDS' };
+const isPickPipe = (p) => Boolean(p && (p.startsWith('pk') || p.includes(' pk')));
+const hasDynamicFieldVtx = (g) => {
+  if (!hasFieldVertex(g)) return false;
+  if (g?.vertexCompiled) return Boolean(g.vertexCompiled.usesTime);
+  return Boolean(g?.usesTime || /\b(?:camPosTime\.w|inp\.(?:time|prevTime))\b/.test(g?.wgsl || ''));
+};
 
 const PAGE_SHIFT = 6, PAGE_SIZE = 64; // 64-slot dirty page bitset
 
@@ -407,8 +413,13 @@ export class GpuScene extends LiveScene {
       this.readTextures(m, again);
       if (look.texture !== before.texture) this.texturesDirty = true;
     }
-    if (look.fieldGraph !== before.fieldGraph) this.readFields(m);
-    else if (patch.uniforms && m.uniforms && fieldUniMod) this.device.queue.writeBuffer(m.uniforms, 0, fieldUniMod.packUniforms(m.fields, look.uniforms));
+    if (look.fieldGraph !== before.fieldGraph) {
+      this.readFields(m);
+      if (hasFieldVertex(look.fieldGraph) || hasFieldVertex(before.fieldGraph)) { this.boundsDirty = true; this.shadowVersion++; }
+    } else if (patch.uniforms && m.uniforms && fieldUniMod) {
+      this.device.queue.writeBuffer(m.uniforms, 0, fieldUniMod.packUniforms(m.fields, look.uniforms));
+      if (hasFieldVertex(look.fieldGraph)) this.shadowVersion++;
+    }
     if (look.fieldGraph !== before.fieldGraph || classKey(look) !== classKey(before)) this.regroup((y) => y.material === m);
     if ((look.wind > 0.001) !== (before.wind > 0.001)) {
       for (const r of this.wearers(m)) if (r.group?.items) {
@@ -608,7 +619,7 @@ export class GpuScene extends LiveScene {
       if (r.material?.look?.wind > 0.001) g.hasWind = true;
       this.writeInstance(r);
       for (const it of g.items) { it.n = g.records.length; it.hasWind = Boolean(g.hasWind); }
-      if (g.pick?.startsWith('pk')) this.triangles += Math.round(g.mesh.count / 3);
+      if (isPickPipe(g.pick)) this.triangles += Math.round(g.mesh.count / 3);
       if (g.list === 'main' && !g.sk && !g.uniforms) this.opaqueInstanceCount++;
       this.bundlesDirty = true;
       this.cullDirty = true;
@@ -648,7 +659,7 @@ export class GpuScene extends LiveScene {
     if (g.shadow) items.push(insertGrouped(this.lists.shadow, { ...item, pipe: g.shadow }));
     if (g.pick) items.push(g.list === 'overlay' ? (this.lists.pick.push({ ...item, pipe: g.pick }), this.lists.pick.at(-1)) : insertGrouped(this.lists.pick, { ...item, pipe: g.pick }));
     g.items = items;
-    if (g.pick?.startsWith('pk')) this.triangles += Math.round(g.mesh.count / 3);
+    if (isPickPipe(g.pick)) this.triangles += Math.round(g.mesh.count / 3);
     if (g.list === 'main' && !g.sk && !g.uniforms) this.opaqueInstanceCount++;
     this.bundlesDirty = true;
     this.cullDirty = true;
@@ -678,7 +689,7 @@ export class GpuScene extends LiveScene {
     this.instances.touch(vacated);
     r.slot = -1; r.groupIndex = -1; r._fastBit = 0;
     for (const it of g.items) it.n = g.records.length;
-    if (wasVisible && g.pick?.startsWith('pk')) this.triangles = Math.max(0, this.triangles - Math.round(g.mesh.count / 3));
+    if (wasVisible && isPickPipe(g.pick)) this.triangles = Math.max(0, this.triangles - Math.round(g.mesh.count / 3));
     if (g.list === 'main' && !g.sk && !g.uniforms) this.opaqueInstanceCount = Math.max(0, this.opaqueInstanceCount - 1);
     if (g.records.length === 0) {
       // Remove empty group cleanly and recycle its slot block so repeated chunk/add/remove cycles stay O(1) with 0 buffer growth!
@@ -705,7 +716,7 @@ export class GpuScene extends LiveScene {
     if (visible) this.instances.u32[o + 14] |= 1;
     else this.instances.u32[o + 14] &= ~1;
     this.instances.touch(r.slot);
-    if (r.group?.pick?.startsWith('pk')) this.triangles = Math.max(0, this.triangles + (visible ? 1 : -1) * Math.round((r.sliceMesh ?? r.mesh).count / 3));
+    if (isPickPipe(r.group?.pick)) this.triangles = Math.max(0, this.triangles + (visible ? 1 : -1) * Math.round((r.sliceMesh ?? r.mesh).count / 3));
     return true;
   }
 
@@ -1027,9 +1038,16 @@ export class GpuScene extends LiveScene {
     const ro = r.renderOrder || 0, lm = r.layerMask ?? 1;
     // Crowd-instance opaque/cutout skinned meshes without morph targets via per-instance joint offset in `ids.x` (`35.05`)!
     const g = {
-      dead: false, single: Boolean(sk && (mesh.targets.length > 0 || mesh.hasCsrMorph || mesh.hasCsrSkin)), mesh, sk, hasWind: false, list: 'main', pipe: `p${S}${SHORT[variant]}${cw}`,
-      back: null, shadow: null, pick: `pk${S}${cut ? 'C' : cw}`, uniforms: null, records: [], items: null, first: 0, cap: 0,
+      dead: false, single: Boolean(sk && (mesh.targets.length > 0 || mesh.hasCsrMorph || mesh.hasCsrSkin)), mesh, sk, hasWind: false, hasDynamicVtx: false, list: 'main', pipe: `p${S}${SHORT[variant]}${cw}`,
+      back: null, shadow: null, zPre: null, pick: `pk${S}${cut ? 'C' : cw}`, uniforms: null, records: [], items: null, first: 0, cap: 0,
       renderOrder: ro, layerMask: lm, isSprite: false, wireframe: false, noBundle: Boolean(l.stencil), stencilRef: l.stencil ? ((l.stencil.reference ?? 0) & 0xff) : 0,
+    };
+    const wireDisplaced = (own, allowShadow, allowZPre) => {
+      if (!own || !hasFieldVertex(l.fieldGraph)) return;
+      g.hasDynamicVtx = hasDynamicFieldVtx(l.fieldGraph);
+      g.pick = own.name(cut ? 'pkC' : `pk${cw}`);
+      if (allowShadow && r.castShadow) g.shadow = own.name(kind === 'cutout' ? `sh${SHORT[variant]}` : `shO${cw}`);
+      if (allowZPre && !sk && !holes) g.zPre = own.name(variant === 'opaque' ? `zPreO${cw}` : 'zPreD');
     };
     let key = g.pipe;
     if (l.fieldGraph?.wgsl && (line || isSprite || kind === 'glass' || kind === 'water')) refuse(`"${r.id}": ${line || isSprite ? 'lines and points' : kind} cannot be drawn with a defineMaterial() shader; the plain settings of material "${m.label}" are used.`);
@@ -1046,7 +1064,7 @@ export class GpuScene extends LiveScene {
       g.list = 'overlay'; g.single = true;
       const bv = (kind === 'blend' || kind === 'wboit' || customBlend) ? (twoSided ? 'blendDS' : 'blend') : (variant === 'both' ? 'cutout' : variant);
       const own = l.fieldGraph?.wgsl && kind !== 'water' && kind !== 'glass' ? this.ownPipes(m, sk ? 'skinned' : 'mesh') : null;
-      if (own) { g.pipe = own.name(bv + cw); g.uniforms = m.uniformGroup; key = `${g.pipe}${g.uniforms ? m.slot : ''}`; }
+      if (own) { g.pipe = own.name(bv + cw); g.uniforms = m.uniformGroup; key = `${g.pipe}${g.uniforms ? m.slot : ''}`; wireDisplaced(own, false, false); }
       else if (kind === 'blend' || kind === 'wboit' || customBlend) g.pipe = `p${S}${SHORT[twoSided ? 'blendDS' : 'blend']}${cw}`;
     } else if (kind === 'water' && !sk) { g.list = 'water'; g.pipe = key = 'w'; }
     else if (kind === 'glass') { g.list = 'glass'; g.single = true; g.back = `g${S}B${cw}`; g.pipe = `g${S}F${cw}`; }
@@ -1055,13 +1073,13 @@ export class GpuScene extends LiveScene {
       g.list = 'blend'; g.single = true;
       const bv = twoSided ? 'blendDS' : 'blend';
       const own = l.fieldGraph?.wgsl ? this.ownPipes(m, sk ? 'skinned' : 'mesh') : null;
-      if (own) { g.pipe = own.name(bv + cw); g.uniforms = m.uniformGroup; key = `${g.pipe}${g.uniforms ? m.slot : ''}`; }
+      if (own) { g.pipe = own.name(bv + cw); g.uniforms = m.uniformGroup; key = `${g.pipe}${g.uniforms ? m.slot : ''}`; wireDisplaced(own, false, false); }
       else g.pipe = `p${S}${SHORT[bv]}${cw}`;
     }
     else if (kind === 'wboit' && (this.useWboit || r.layer === 'wboit' || m.source?.layer === 'wboit' || r.obj.wboit || m.source?.wboit)) {
       g.list = 'wboit';
       const own = l.fieldGraph?.wgsl ? this.ownPipes(m, sk ? 'skinned' : 'mesh') : null;
-      if (own) { g.pipe = own.name(`wboit${cw}`); g.uniforms = m.uniformGroup; key = `${g.pipe}${g.uniforms ? m.slot : ''}`; }
+      if (own) { g.pipe = own.name(`wboit${cw}`); g.uniforms = m.uniformGroup; key = `${g.pipe}${g.uniforms ? m.slot : ''}`; wireDisplaced(own, false, false); }
       else { g.pipe = key = `wboit${S}${cw}`; }
       this.need('wboitRes');
     }
@@ -1069,7 +1087,10 @@ export class GpuScene extends LiveScene {
       if (kind === 'blend' || kind === 'wboit') { g.list = 'blend'; g.single = true; }
       else if (r.castShadow) g.shadow = `sh${S}${kind === 'cutout' ? SHORT[variant] : `O${cw}`}`;
       const own = l.fieldGraph?.wgsl && kind !== 'water' ? this.ownPipes(m, sk ? 'skinned' : 'mesh') : null;
-      if (own) { g.pipe = own.name((variant === 'both' ? 'cutout' : variant) + cw); g.uniforms = m.uniformGroup; key = `${g.pipe}${g.uniforms ? m.slot : ''}`; }
+      if (own) {
+        g.pipe = own.name((variant === 'both' ? 'cutout' : variant) + cw); g.uniforms = m.uniformGroup; key = `${g.pipe}${g.uniforms ? m.slot : ''}`;
+        wireDisplaced(own, kind !== 'blend' && kind !== 'wboit', kind !== 'blend' && kind !== 'wboit');
+      }
     }
     if (g.list === 'overlay') this.hasOverlay = true;
     if (g.noBundle) this.hasStencil = true;
@@ -1104,13 +1125,16 @@ export class GpuScene extends LiveScene {
     const m = s.material.look, { kind, holes, cut } = classify(s.layer ?? m.layer, m), how = holes ? 'C' : cut ? 'D' : 'O';
     if (kind !== 'opaque' && kind !== 'cutout') refuse(`Scatter layer "${s.id}" cannot be drawn as "${kind === 'blend' ? 'wboit' : kind}"; it is drawn opaque.`);
     const own = m.fieldGraph?.wgsl ? this.ownPipes(s.material, 'scatter') : null;
+    const hasVtx = Boolean(own && hasFieldVertex(m.fieldGraph));
     s.pipe = own ? own.name(cut ? 'cutout' : 'opaque') : s.leafLighting ? 'pScLeaf' : `pSc${how}`; s.uniformGroup = own ? s.material.uniformGroup : null;
-    s.shadow = s.castShadow ? `shSc${how}` : null; s.pick = cut ? 'pkScC' : 'pkScO';
+    s.shadow = s.castShadow ? (hasVtx ? own.name(`sh${how}`) : `shSc${how}`) : null;
+    s.pick = hasVtx ? own.name(cut ? 'pkC' : 'pkO') : (cut ? 'pkScC' : 'pkScO');
+    s.hasDynamicVtx = hasVtx && hasDynamicFieldVtx(m.fieldGraph);
     this.need('cull', s.pipe, s.shadow);
   }
 
-  _mkItem(g, r, n, hasWind) { return { mesh: g.mesh, sk: g.sk, crowdSkin: Boolean(g.sk && !g.single), hasWind, r, first: r.slot, n, renderOrder: g.renderOrder, layerMask: g.layerMask }; }
-  _mkDrawn(g, item) { return { ...item, pipe: g.pipe, back: g.back, uniforms: g.uniforms, ...(g.isSprite ? { isSprite: true } : null), ...(g.wireframe ? { wireframe: true } : null), ...(g.noBundle ? { noBundle: true, stencilRef: g.stencilRef } : null) }; }
+  _mkItem(g, r, n, hasWind) { return { mesh: g.mesh, sk: g.sk, crowdSkin: Boolean(g.sk && !g.single), hasWind, ...(g.hasDynamicVtx ? { hasDynamicVtx: true } : null), r, first: r.slot, n, uniforms: g.uniforms, renderOrder: g.renderOrder, layerMask: g.layerMask }; }
+  _mkDrawn(g, item) { return { ...item, pipe: g.pipe, back: g.back, ...(g.zPre ? { zPre: g.zPre } : null), ...(g.isSprite ? { isSprite: true } : null), ...(g.wireframe ? { wireframe: true } : null), ...(g.noBundle ? { noBundle: true, stencilRef: g.stencilRef } : null) }; }
 
   getPickLayerMasks() {
     const v = this.pickLayerMasksVersion;
@@ -1197,7 +1221,7 @@ export class GpuScene extends LiveScene {
       const sh = list('shadow', g.shadow, item); if (sh) items.push(sh);
       const pk = list('pick', g.pick, item); if (pk) items.push(pk);
       g.items = items;
-      if (g.pick?.startsWith('pk')) tris += (g.mesh.count / 3) * n;
+      if (isPickPipe(g.pick)) tris += (g.mesh.count / 3) * n;
       if (g.list === 'main' && !g.sk && !g.uniforms) opqInst += n;
     };
     for (const g of active) {

@@ -8,7 +8,7 @@ import { asScene, SceneEdits } from './live-scene.mjs';
 import { homeOf } from './scene-records.mjs';
 import { MAX_LOCAL_SHADOWS, MAX_UNIFORM_LIGHTS } from './light-pack.mjs';
 import { bindPipelineGroups23, BLEND, hasCustomRenderState, Pipelines, shaderProblem } from './pipelines.mjs';
-import { FIXED_SUN_BIT, traitBits, traitConstants } from './pbr-include.mjs';
+import { FIXED_SUN_BIT, traitBits, traitConstants, clipShadowPipe } from './pbr-include.mjs';
 import { AOV_MODES, CLUSTER_COUNT, CLUSTER_MAX_LIGHTS, CULL_UNIFORM_BYTES, FRAME_UNIFORM_BYTES } from './shaders-core.mjs';
 
 let hdrFrameMod = null, hdrFrameProm = null, opsMod = null, opsProm = null;
@@ -23,7 +23,6 @@ const AUTO_GPU_CULL_TRIS = 250000;
 const DDGI_TRAIT_BIT = traitBits({ DDGI: true });
 const CLIP_BIT = traitBits({ CLIP: true });
 const LIGHT_EXT_BIT = traitBits({ LIGHT_EXT: true });
-const CLIP_SH_RE = /^shS?[OCD](CW)?$/;
 const DIRECT_PIPE_RE = /^(p(O|C|D)(CW)?|pLine|pLineStrip|pPoint)$/;
 const DIRECT_SCATTER_RE = /^pSc[OCD]$/;
 const EMPTY_ARR = Object.freeze([]);
@@ -739,7 +738,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
       if (!isShadow) {
         const sub = (it.pipe === 'pPoint' || it.isPoint) ? [this._pointCloud, ptSlot] : (it.pipe === 'pSprite' || it.isSprite || look?.billboard) ? [this._sprites, spSlot] : null;
         if (sub?.[0]) { calls += sub[0].drawItem(pass, it, sub[0] === this._pointCloud ? ptSlot++ : spSlot++, w, dr, fmt, ms, dOpt); rst(); continue; }
-        const isWire = (!it.sk && look?.wireframe && !it.pipe?.startsWith('pk')) || it.pipe === 'pWire';
+        const isWire = (!isPick && !it.sk && look?.wireframe && !it.pipe?.startsWith('pk') && !it.pipe?.includes(' pk')) || it.pipe === 'pWire';
         const isLine = it.pipe === 'pLine' || it.pipe === 'pLineStrip' || isWire;
         if (this._ribbons && isLine) {
           if (isWire) opsMod?.ensureWireframeIndices?.(w, it.mesh);
@@ -763,9 +762,9 @@ export class WebGpuCinemaRenderer extends SceneEdits {
         else { pass.setVertexBuffer(1, w.extraBuffer); pass.setBindGroup(1, this._bg.mi); }
       }
       if (skinned) pass.setBindGroup(1, it.crowdSkin ? w.crowdSkinGroup : it.r.skinGroup);
-      const rawPipe = clipSh && CLIP_SH_RE.test(it.pipe) ? `${it.pipe}Clip` : it.pipe;
+      const rawPipe = clipSh ? clipShadowPipe(it.pipe) : it.pipe;
       const pipeNames = it.back ? [it.back, rawPipe] : [rttFormat ? rawPipe : (direct && DIRECT_PIPE_RE.test(rawPipe) ? `${rawPipe}Direct` : rawPipe)];
-      const customState = !isShadow && !isPick && !rttFormat && !rawPipe?.startsWith('pk') && hasCustomRenderState(look);
+      const customState = !isShadow && !isPick && !rttFormat && !rawPipe?.startsWith('pk') && !rawPipe?.includes(' pk') && hasCustomRenderState(look);
       for (const p of pipeNames) {
         let made;
         if (rttFormat) made = this._pipes.rtt(p, rttFormat);
@@ -952,7 +951,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
         calls += this._drawShadow(enc, k, this._sunSlices[k], ctx);
       }
       const clipShadows = this.hasClipPlanes;
-      const allReady = lists.shadow.every((it) => Boolean((this._preSkinActive && it.sk && this._preSkin?.outCur) || pipes.use(clipShadows && CLIP_SH_RE.test(it.pipe) ? `${it.pipe}Clip` : it.pipe))) && w.scatter.every((sc) => sc.hidden || !sc.shadow || Boolean(pipes.use(sc.shadow)));
+      const allReady = lists.shadow.every((it) => Boolean((this._preSkinActive && it.sk && this._preSkin?.outCur) || pipes.use(clipShadows ? clipShadowPipe(it.pipe) : it.pipe))) && w.scatter.every((sc) => sc.hidden || !sc.shadow || Boolean(pipes.use(clipShadows ? clipShadowPipe(sc.shadow) : sc.shadow)));
       if (allReady && (!this._aside || this._shareRttShadows)) {
         this._bakedLandscape = sunCount === 2 ? e.shadowBounds?.landscape : null;
         this._bakedLandscapeView = this._sunSlices[1];

@@ -1,7 +1,7 @@
 // Every bind group layout and pipeline of the WebGPU renderer. Core pipelines live in shaders-core.mjs;
 // optional post-FX, water/glass, skinned/scatter/custom-field shaders are lazily dynamic-imported on demand.
 import { VERTEX_STRIDE_BYTES, warnOnce } from '../core/index.mjs';
-import { traitBits, traitConstants, filterStageConstants, rememberShaderCode, LEAN_DIRECT_FORBIDDEN, LEAN_SKY_FORBIDDEN, buildLeanDirectPbrWgsl, buildLeanSkyDirectWgsl, buildLeanShadowOpaqueWgsl, injectDdgiWgsl, injectClipWgsl } from './pbr-include.mjs';
+import { traitBits, traitConstants, filterStageConstants, rememberShaderCode, LEAN_DIRECT_FORBIDDEN, LEAN_SKY_FORBIDDEN, buildLeanDirectPbrWgsl, buildLeanSkyDirectWgsl, buildLeanShadowOpaqueWgsl, injectDdgiWgsl, injectClipWgsl, hasFieldVertex } from './pbr-include.mjs';
 import { SHADOW_WGSL, SHADOW_OPAQUE_WGSL, SKY_WGSL, PBR_MESH_WGSL, PBR_DIRECT_MESH_WGSL } from './shaders-core.mjs';
 
 const HDRI_TRAIT_BIT = traitBits({ HDRI: true }), KHR_EXT_BIT = traitBits({ KHR_EXT: true }), CLIP_TRAIT_BIT = traitBits({ CLIP: true }), LIGHTMAP_BIT = traitBits({ LIGHTMAP: true }), LIGHT_EXT_BIT = traitBits({ LIGHT_EXT: true });
@@ -712,6 +712,16 @@ export class Pipelines {
     this.fields.set(id, made);
     for (const v of ['opaque', 'cutout', 'blend', 'blendDS', 'wboit']) for (const s of ['', 'CW']) {
       const k = made.name(v + s); variantKeys.push(k); this.ownerOf.set(k, made);
+    }
+    if (hasFieldVertex(graph)) {
+      const shV = mode === 'scatter'
+        ? ['shO', 'shC', 'shD', 'shOClip', 'shCClip', 'shDClip']
+        : ['shO', 'shOCW', 'shC', 'shD', 'shOClip', 'shOCWClip', 'shCClip', 'shDClip'];
+      const pkV = mode === 'scatter' ? ['pkO', 'pkC'] : ['pk', 'pkCW', 'pkC'];
+      const zV = mode === 'mesh' ? ['zPreO', 'zPreOCW', 'zPreD', 'zPreOClip', 'zPreOCWClip', 'zPreDClip'] : [];
+      for (const v of [...shV, ...zV, ...pkV]) {
+        const k = made.name(v); variantKeys.push(k); this.ownerOf.set(k, made);
+      }
     }
     const build = (m) => { this._regExtra(m); return m.buildFieldPipelines(this, graph, mode, made, BLEND, injectDdgiWgsl, patchCrowdSkinWgsl, shaderProblem); };
     made.ready = extraModCache ? build(extraModCache) : (made.prep = loadExtra().then((m) => build(extraModCache = m)));
