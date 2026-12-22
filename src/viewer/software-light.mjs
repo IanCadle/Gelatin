@@ -300,6 +300,18 @@ export function createLight(env, cam, time) {
       coatScale = (ccF0 * cs + cb) * (1 + ccF0 * (1 / max(cs + cb, 0.05) - 1)) * coat * openC;
       if (!coatAdd) iblKeep = 1 - coat * cEv;
     }
+    const vi = ext?.vertexIrr;
+    if (vi && vi[3] < -0.5) {
+      const skyVis = clamp(-vi[3] - 1, 0, 1);
+      const invPiAmb = 1 / (PI * ambient);
+      for (let i = 0; i < 3; i++) {
+        const room = max(vi[i], 0) * invPiAmb;
+        e[i] = e[i] * skyVis + room;
+        r0[i] = r0[i] * skyVis + room;
+        if (shM > 0.001) shEnv[i] = shEnv[i] * skyVis + room;
+        if (coat > 0.005) r1[i] = r1[i] * skyVis + room;
+      }
+    }
     for (let i = 0; i < 3; i++) {
       const fE = clamp((F0[i] * eScale + f90 * eBias) * (1 + F0[i] * ms), 0, 1);
       let ibl = max(1 - fE, 0) * (1 - metal) * albedo[i] * e[i] * ao * dOn + r0[i] * fE * open * sOn;

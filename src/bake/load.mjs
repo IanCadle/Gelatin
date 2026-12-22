@@ -479,6 +479,7 @@ export async function loadSceneSnapshot(arrayBufferOrUint8, opts = {}) {
   const scatterSlab = decoded.byKind.get(G4PACK_SECTION.SCATTER_SLAB) ?? null;
   const animSlab = decoded.byKind.get(G4PACK_SECTION.ANIM_SLAB) ?? null;
   const irBytes = decoded.byKind.get(G4PACK_SECTION.IR_JSON) ?? null;
+  const bakedLightingBytes = decoded.byKind.get(G4PACK_SECTION.BAKED_LIGHTING) ?? null;
 
   // 1. Textures (zero-copy views over TEXTURE_SLAB)
   const rawTextures = Array.isArray(manifest.textures) ? manifest.textures : [];
@@ -698,6 +699,13 @@ export async function loadSceneSnapshot(arrayBufferOrUint8, opts = {}) {
   if (skins.length) scene.skins = skins;
   if (animations.length) scene.animations = animations;
 
+  let bakedLighting = null;
+  if (bakedLightingBytes && bakedLightingBytes.byteLength > 0) {
+    const { applyBakedLightingSync, decodeBakedLightingSection } = await import('./baked-light-codec.mjs');
+    bakedLighting = decodeBakedLightingSection(bakedLightingBytes);
+    applyBakedLightingSync(scene, bakedLighting, { enableMaterial: true });
+  }
+
   let ir = null;
   if (irBytes) {
     try {
@@ -714,6 +722,7 @@ export async function loadSceneSnapshot(arrayBufferOrUint8, opts = {}) {
     clodAssets,
     cwbvhBlas,
     bakedProbes,
+    bakedLighting,
     ir,
     warnings,
     manifest: {

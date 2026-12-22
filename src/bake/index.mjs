@@ -38,3 +38,21 @@ export {
   deserializeOctahedralImpostor,
   bakeOctahedralImpostor,
 } from './impostor.mjs';
+export {
+  BAKED_LIGHTING_MAGIC,
+  BAKED_LIGHTING_FORMAT_VERSION,
+  packRgb9e5,
+  unpackRgb9e5,
+  packSkyVis16,
+  unpackSkyVis16,
+  encodeBakedLightingSection,
+  decodeBakedLightingSection,
+  applyBakedLightingSync as applyBakedLighting,
+  setBakedSunLayerSync as setBakedSunLayer,
+} from './baked-light-codec.mjs';
+
+/** Lazy-loaded multi-bounce vertex radiosity baker (0 KB cold-boot impact). */
+export async function bakeLighting(scene, opts = {}) {
+  const mod = await import('./lighting.mjs');
+  return mod.bakeLighting(scene, opts);
+}

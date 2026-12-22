@@ -45,7 +45,7 @@ for (const [name, entry, limit] of [
   ['@gelatin/engine/meshlet', 'meshlet/public', 60], // Stage 6.6 G-buffer MRT meshlet support (measured ~58.02 KB + ~2 KB per Section 1.6)
   ['@gelatin/engine/world', 'world/index', 58], // v1.4 + ray-scene parity: raised 55 -> 58 KB (measured 56.26 KB + ~1.7 KB) for DDGI HDRI/lamps/multi-bounce + ray-scene parity (vertex colour, albedo texture & cutout sampling, scatter tints)
   ['@gelatin/engine/sim', 'sim/index', 48], // v4.0: 16-bin SAH BVH, GJK-Ray, DynamicAABBTree, verifyWalkability, XPBD drapeCloth/dropToRest
-  ['@gelatin/engine/bake', 'bake/public', 122], // v4.0 + 7.6 + 7.8: raised 120 -> 122 KB (measured 120.13 KB + ~2 KB) for full .g4pack v1 fidelity + legacy scatter tint-bend-seed migration (visitor loadSceneSnapshot is 20.21/24 KB)
+  ['@gelatin/engine/bake', 'bake/public', 125], // v4.0 + 7.6 + 7.8 + 4.5: raised 122 -> 125 KB (measured 122.69 KB + ~2.3 KB) for Section 10 baked-lighting RGB9E5/SkyVis16 codec & sun-layer switching (heavy baker & visitor loadSceneSnapshot codec are lazy-loaded!)
   ['@gelatin/engine/react', 'react/index', 5], // v4.0: SSR-safe React 18/19 StrictMode adapter (zero runtime react dep)
 ]) row(name, await measure(`export * from './src/${entry}.mjs';`), limit);
 row('@gelatin/engine/bake (loadSceneSnapshot only)', await measure(`export { loadSceneSnapshot } from './src/bake/public.mjs';`), 24);
@@ -64,7 +64,7 @@ const r = new ${renderer}(); document.body.append(r.domElement); r.render(s, new
 console.log('\n=== A page with one ball ===');
 const first = await measure(gelatinBall), drawing = {};
 row('gelatin, first download', first, 32);
-for (const [backend, files, limit] of [['WebGPU', /gpu/, 95], ['WebGL 2', /webgl2|software/, 87]]) { // Hygiene guardrails; Stage 5 raised WebGL 2 83 -> 85 KB (measured ~83.13 KB + ~1.9 KB per Section 1.6) for Stage 5 WebGL 2 parity
+for (const [backend, files, limit] of [['WebGPU', /gpu/, 95], ['WebGL 2', /webgl2|software/, 87]]) { // Hygiene guardrails; raised WebGL 2 85 -> 87 KB (measured ~85.18 KB + ~1.8 KB) for Software vertexIrradiance parity (matches 4.7 headroom)
   const all = drawing[backend] = await measure(gelatinBall, files);
   console.log(`      then, to draw with ${backend.padEnd(40)} brotli=${(all.kb - first.kb).toFixed(2).padStart(6)} KB`);
   row(`gelatin, all of it until the ${backend} picture`, all, limit);

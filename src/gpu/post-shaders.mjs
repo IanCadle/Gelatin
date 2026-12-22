@@ -210,16 +210,20 @@ return mix(center,min(filtered,center*2.+.15),weight);
 @fragment fn fs_composite(i:PostOut)->@location(0)vec4f{let taauUp=u_frame.postParams.y<-0.5;let dSc=select(vec2f(1.0),min(u_frame.timeInfo.zw,vec2f(1.0)),u_frame.timeInfo.zw>vec2f(1e-4));let dUv=i.uv*dSc;let hUv=select(dUv,i.uv,taauUp);let raw=textureSampleLevel(hT,sL,hUv,0.0);var h=max(raw.rgb,vec3f(0.0));let a=u_frame.modeParams.y;
 if(a!=0u){if(a==8u||a==9u){return vec4f(tonemap(h*max(u_frame.renderParams.x,0.05),(u_frame.modeParams.w>>24u)&3u,i.clip.xy),1.0);}return vec4f(select(clamp(h,vec3f(0.0),vec3f(1.0)),linToSrgb(h),a==1u),1.0);}
 if(u_frame.postParams.y==0. && u_frame.postParams.z==1.){h=smoothEdges(hUv,h,dSc);}
-let isUnlit=raw.a<-0.5;
-let isStrand=raw.a>=31.5;
-let indShare=select(select(clamp(raw.a,0.0,1.0),clamp(floor(raw.a*0.5)/15.0,0.0,1.0),u_frame.postParams.x>0.001),0.35,isStrand);
-if(!isUnlit){
+let hDim=vec2i(textureDimensions(hT));let hPx=clamp(vec2i(hUv*vec2f(hDim)),vec2i(0),max(hDim-vec2i(1),vec2i(0)));
+let codeA=textureLoad(hT,hPx,0).a;
+let ssrOn=u_frame.postParams.x>0.001;
 let hasGb=u_frame.reserved0.x>0.5;
 let gDim=vec2i(textureDimensions(gb0T));let gPx=clamp(vec2i(dUv*vec2f(gDim)),vec2i(0),max(gDim-vec2i(1),vec2i(0)));
 let gb0=textureLoad(gb0T,gPx,0);let gb1=textureLoad(gb1T,gPx,0);
-if(!isStrand&&u_frame.postParams.x>0.001&&u_frame.postParams.y<=0.001){let ssrW=clamp(raw.a-floor(raw.a*0.5)*2.0,0.0,1.0);let dDim=vec2i(textureDimensions(dT));let dPx=clamp(vec2i(dUv*vec2f(dDim)),vec2i(0),max(dDim-vec2i(1),vec2i(0)));let sr=textureSampleLevel(ssrT,sL,dUv,0.0);h=applyGbufSsr(h,sr,gb0,gb1,textureLoad(dT,dPx,0),i.uv,u_frame.postParams.x,ssrW);}
+let isBakedGi=select(codeA<-0.05&&codeA>-0.5,codeA<=-1.5,ssrOn);
+let isUnlit=codeA<-0.5&&!isBakedGi&&!(ssrOn&&hasGb&&gb1.a>0.5);
+let isStrand=codeA>=31.5;
+let indShare=select(select(select(clamp(codeA,0.0,1.0),clamp((-codeA-0.125)*4.0,0.0,1.0),isBakedGi),select(clamp(floor(codeA*0.5)/15.0,0.0,1.0),clamp((-floor(codeA*0.5)-30.0)/15.0,0.0,1.0),isBakedGi),ssrOn),0.35,isStrand);
+if(!isUnlit){
+if(!isStrand&&ssrOn&&u_frame.postParams.y<=0.001){let ssrW=clamp(codeA-floor(codeA*0.5)*2.0,0.0,1.0);let dDim=vec2i(textureDimensions(dT));let dPx=clamp(vec2i(dUv*vec2f(dDim)),vec2i(0),max(dDim-vec2i(1),vec2i(0)));let sr=textureSampleLevel(ssrT,sL,dUv,0.0);h=applyGbufSsr(h,sr,gb0,gb1,textureLoad(dT,dPx,0),i.uv,u_frame.postParams.x,ssrW);}
 if((u_frame.modeParams.w&(1u<<26u))!=0u){let cs=clamp(textureSampleLevel(csT,sL,dUv,0.0).r,0.0,1.0);h*=mix(cs,1.0,indShare);}
-if(u_frame.ssaoParams.x>0.5){let sa=textureSampleLevel(aT,sL,dUv,0.0);let hasGi=u_frame.ssaoParams.z>0.001;let aoF=mix(1.0,clamp(select(sa.r,sa.a,u_frame.ssaoParams.x>1.5),0.0,1.0),u_frame.ssaoParams.y);h*=mix(1.0,aoF,indShare);if(hasGi){let giTint=select(vec3f(1.0),clamp(gb0.rgb,vec3f(0.0),vec3f(1.0))*(1.0-clamp(gb0.a,0.0,1.0)),hasGb&&gb1.a>0.5);h+=max(sa.rgb,vec3f(0.0))*giTint*u_frame.ssaoParams.z;}}
+if(u_frame.ssaoParams.x>0.5){let sa=textureSampleLevel(aT,sL,dUv,0.0);let hasGi=u_frame.ssaoParams.z>0.001;let aoF=mix(1.0,clamp(select(sa.r,sa.a,u_frame.ssaoParams.x>1.5),0.0,1.0),u_frame.ssaoParams.y);h*=mix(1.0,aoF,indShare);if(hasGi&&!isBakedGi){let giTint=select(vec3f(1.0),clamp(gb0.rgb,vec3f(0.0),vec3f(1.0))*(1.0-clamp(gb0.a,0.0,1.0)),hasGb&&gb1.a>0.5);h+=max(sa.rgb,vec3f(0.0))*giTint*u_frame.ssaoParams.z;}}
 }
 if(u_water.flags.x!=0u&&u_frame.camPosTime.y<u_water.waterLevel.x+0.12){
   let camSub=u_water.waterLevel.x-u_frame.camPosTime.y;
@@ -432,7 +436,7 @@ fn prjS(wp:vec3f)->vec3f{let h=u_frame.viewProj*vec4f(wp,1.0);let iw=1.0/max(h.w
 let d0=textureLoad(dT,fp,0);if(d0<=1e-6){return vec4f(0.0);}
 let gDim=vec2i(textureDimensions(gb1T));let gPx=clamp(fp,vec2i(0),max(gDim-vec2i(1),vec2i(0)));
 let gb1=textureLoad(gb1T,gPx,0);let useGb=u_frame.reserved0.x>0.5&&gb1.a>0.5;
-let c0=textureLoad(cT,fp,0);let ssrW=clamp(c0.a-floor(c0.a*0.5)*2.0,0.0,1.0);
+let c0=textureLoad(cT,fp,0);let isUnlitSsr=!useGb&&c0.a<-0.5&&c0.a>-1.5;let ssrW=select(clamp(c0.a-floor(c0.a*0.5)*2.0,0.0,1.0),0.0,isUnlitSsr);
 let gbRough=clamp(gb1.b,0.03,0.98);let roughFade=1.0-smoothstep(0.08,0.55,gbRough);
 if(useGb){if(roughFade<0.01){return vec4f(0.0);}}else if(ssrW<0.02){return vec4f(0.0);}
 let np=u_frame.camRightNear.w;let fpl=u_frame.camUpFar.w;let z0=rzLin(d0,np,fpl);
@@ -538,7 +542,7 @@ fn evalTaa(i:PostOut)->vec4f{let vp=u_frame.viewport.xy;let iv=u_frame.viewport.
 let cRaw=textureLoad(curT,fp,0);var cur=max(cRaw.rgb,vec3f(0.0));
 var ssrConf=0.0;var ssrFbSpec=vec3f(0.0);var ssrNewSpec=vec3f(0.0);var ssrUseGb=false;var ssrRawRgb=vec3f(0.0);
 let d0C=textureLoad(dT,fp,0);
-if(u_frame.postParams.x>0.001&&cRaw.a>=-0.5&&cRaw.a<31.5){let ssrW=clamp(cRaw.a-floor(cRaw.a*0.5)*2.0,0.0,1.0);let sr=textureSampleLevel(ssrT,sL,i.uv*dSc,0.0);ssrConf=clamp(sr.a*clamp(u_frame.postParams.x,0.0,1.0),0.0,1.0);ssrRawRgb=max(sr.rgb,vec3f(0.0));let gDim=vec2i(textureDimensions(gb0T));let gPx=clamp(fp,vec2i(0),max(gDim-vec2i(1),vec2i(0)));let gb0=textureLoad(gb0T,gPx,0);let gb1=textureLoad(gb1T,gPx,0);cur=applyGbufSsr(cur,sr,gb0,gb1,d0C,(vec2f(fp)+0.5)*iv,u_frame.postParams.x,ssrW);if(ssrConf>0.0005&&u_frame.reserved0.x>0.5&&gb1.a>0.5&&d0C>1e-6){let sp=evalGbufSpecPair(sr,gb0,gb1,d0C,(vec2f(fp)+0.5)*iv);ssrFbSpec=sp[0];ssrNewSpec=sp[1];ssrUseGb=true;}else if(ssrW<0.02){ssrConf=0.0;}}
+if(u_frame.postParams.x>0.001&&cRaw.a<31.5){let gDim=vec2i(textureDimensions(gb0T));let gPx=clamp(fp,vec2i(0),max(gDim-vec2i(1),vec2i(0)));let gb0=textureLoad(gb0T,gPx,0);let gb1=textureLoad(gb1T,gPx,0);let hasGbSsr=u_frame.reserved0.x>0.5&&gb1.a>0.5;if(hasGbSsr||cRaw.a>=-0.5||cRaw.a<=-1.5){let ssrW=clamp(cRaw.a-floor(cRaw.a*0.5)*2.0,0.0,1.0);let sr=textureSampleLevel(ssrT,sL,i.uv*dSc,0.0);ssrConf=clamp(sr.a*clamp(u_frame.postParams.x,0.0,1.0),0.0,1.0);ssrRawRgb=max(sr.rgb,vec3f(0.0));cur=applyGbufSsr(cur,sr,gb0,gb1,d0C,(vec2f(fp)+0.5)*iv,u_frame.postParams.x,ssrW);if(ssrConf>0.0005&&hasGbSsr&&d0C>1e-6){let sp=evalGbufSpecPair(sr,gb0,gb1,d0C,(vec2f(fp)+0.5)*iv);ssrFbSpec=sp[0];ssrNewSpec=sp[1];ssrUseGb=true;}else if(ssrW<0.02){ssrConf=0.0;}}}
 if(u_frame.postParams.y>=0.99||u_frame.modeParams.y!=0u){return vec4f(cur,cRaw.a);}
 var bestD=d0C;var bestP=fp;
 let d00=clamp(fp+vec2i(-1,-1),vec2i(0),mx);let z00=textureLoad(dT,d00,0);if(z00>bestD){bestD=z00;bestP=d00;}
@@ -574,9 +578,13 @@ return vec4f(max(blended,vec3f(0.0)),outA);}
 @fragment fn fs_taa(i:PostOut)->@location(0)vec4f{return evalTaa(i);}
 struct TaaCompOut{@location(0)hist:vec4f,@location(1)out:vec4f};
 @fragment fn fs_taa_composite(i:PostOut)->TaaCompOut{
-let h=evalTaa(i);var col=h.rgb;let isUnlit=h.a<-0.5;let isStrand=h.a>=31.5;
-let indShare=select(select(clamp(h.a,0.0,1.0),clamp(floor(h.a*0.5)/15.0,0.0,1.0),u_frame.postParams.x>0.001),0.35,isStrand);
-if(!isUnlit&&u_frame.ssaoParams.x>0.5){let sa=textureSampleLevel(aT,sL,i.uv,0.0);let hasGi=u_frame.ssaoParams.z>0.001;let aoF=mix(1.0,clamp(select(sa.r,sa.a,u_frame.ssaoParams.x>1.5),0.0,1.0),u_frame.ssaoParams.y);col*=mix(1.0,aoF,indShare);if(hasGi){let hasGb=u_frame.reserved0.x>0.5;let gDim=vec2i(textureDimensions(gb0T));let gPx=clamp(vec2i(i.clip.xy),vec2i(0),max(gDim-vec2i(1),vec2i(0)));let gb0=textureLoad(gb0T,gPx,0);let gb1=textureLoad(gb1T,gPx,0);let giTint=select(vec3f(1.0),clamp(gb0.rgb,vec3f(0.0),vec3f(1.0))*(1.0-clamp(gb0.a,0.0,1.0)),hasGb&&gb1.a>0.5);col+=max(sa.rgb,vec3f(0.0))*giTint*u_frame.ssaoParams.z;}}
+let h=evalTaa(i);var col=h.rgb;let ssrOn=u_frame.postParams.x>0.001;let hasGb=u_frame.reserved0.x>0.5;
+let gDim=vec2i(textureDimensions(gb0T));let gPx=clamp(vec2i(i.clip.xy),vec2i(0),max(gDim-vec2i(1),vec2i(0)));
+let gb0=textureLoad(gb0T,gPx,0);let gb1=textureLoad(gb1T,gPx,0);
+let isBakedGi=select(h.a<-0.05&&h.a>-0.5,h.a<=-1.5,ssrOn);
+let isUnlit=h.a<-0.5&&!isBakedGi&&!(ssrOn&&hasGb&&gb1.a>0.5);let isStrand=h.a>=31.5;
+let indShare=select(select(select(clamp(h.a,0.0,1.0),clamp((-h.a-0.125)*4.0,0.0,1.0),isBakedGi),select(clamp(floor(h.a*0.5)/15.0,0.0,1.0),clamp((-floor(h.a*0.5)-30.0)/15.0,0.0,1.0),isBakedGi),ssrOn),0.35,isStrand);
+if(!isUnlit&&u_frame.ssaoParams.x>0.5){let sa=textureSampleLevel(aT,sL,i.uv,0.0);let hasGi=u_frame.ssaoParams.z>0.001;let aoF=mix(1.0,clamp(select(sa.r,sa.a,u_frame.ssaoParams.x>1.5),0.0,1.0),u_frame.ssaoParams.y);col*=mix(1.0,aoF,indShare);if(hasGi&&!isBakedGi){let giTint=select(vec3f(1.0),clamp(gb0.rgb,vec3f(0.0),vec3f(1.0))*(1.0-clamp(gb0.a,0.0,1.0)),hasGb&&gb1.a>0.5);col+=max(sa.rgb,vec3f(0.0))*giTint*u_frame.ssaoParams.z;}}
 if(u_frame.renderParams.y>0.001){col+=max(textureSampleLevel(bT,sL,i.uv,0.0).rgb,vec3f(0.0))*u_frame.renderParams.y;}
 let v=i.uv*2.0-1.0;let vg=select(clamp(1.0-dot(v,v)*u_frame.renderParams.w,0.72,1.0),1.0,isUnlit);let expS=select(max(u_frame.renderParams.x,0.05),1.0,isUnlit);
 return TaaCompOut(h,vec4f(tonemap(col*expS*vg,(u_frame.modeParams.w>>24u)&3u,i.clip.xy),1.0));}`;

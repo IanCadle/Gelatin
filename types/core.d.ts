@@ -805,6 +805,12 @@ export interface SceneAddOptions extends TransformInput {
   layerMask?: number;
   /** Optional per-object sub-mesh material groups sharing ONE vertex/index slab. */
   groups?: readonly MeshGroup[];
+  /** Exclude moving/animated objects from static `bakeLighting()` occlusion and vertex baking. */
+  dynamic?: boolean;
+  /** Alias for `dynamic`: exclude movable props/doors from static `bakeLighting()`. */
+  movable?: boolean;
+  /** Set `false` to exclude this static object from `bakeLighting()`. */
+  bakeLighting?: boolean;
   /** Tell the scene checker this object may touch others, is the ground, or may float. */
   allowOverlap?: boolean;
   isGround?: boolean;
@@ -825,6 +831,9 @@ export interface SceneObjectEntry {
   renderOrder?: number;
   layerMask?: number;
   groups?: readonly MeshGroup[];
+  dynamic?: boolean;
+  movable?: boolean;
+  bakeLighting?: boolean;
   /**
    * Where it is: `{ pos, rot, scale }`, or `{ matrix }` for a skewed matrix. Nothing else holds the place. Set it, or a part of it, before
    * the scene is shown or give the scene to `viewer.setScene` again; `viewer.updateTransform` moves it on screen and here.
@@ -885,6 +894,9 @@ export interface SceneScatterEntry {
   renderOrder?: number;
   layerMask?: number;
   groups?: readonly MeshGroup[];
+  dynamic?: boolean;
+  movable?: boolean;
+  bakeLighting?: boolean;
   layer: RenderLayer;
   /** 32-byte records from `packCompactScatter`. */
   records: ArrayBuffer;

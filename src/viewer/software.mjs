@@ -12,8 +12,8 @@ import { FallbackRenderer, indicesOf, isFilled, isMirrored, isSolid, isTwoSided,
 import { createLight, toneMap } from './software-light.mjs';
 import { sampleCpuFieldTex, loadCpuFieldTex, wrappedCoord as wrapped } from '../field/cpu-tex.mjs';
 
-// What a vertex carries: clip (4), world pos (3), normal (3), uv (2), image uv (2), curvature, cavity, thickness, colour (4), tangent (4), uv1 (2), localPos (3).
-const STRIDE = 30, IMAGE_U = 12, CURVATURE = 14, CAVITY = 15, THICKNESS = 16, COLOR = 17, TAN = 21, UV1 = 25, LPOS = 27;
+// What a vertex carries: clip (4), world pos (3), normal (3), uv (2), image uv (2), curvature, cavity, thickness, colour (4), tangent (4), uv1 (2), localPos (3), vertexIrradiance (4).
+const STRIDE = 34, IMAGE_U = 12, CURVATURE = 14, CAVITY = 15, THICKNESS = 16, COLOR = 17, TAN = 21, UV1 = 25, LPOS = 27, VIRR = 30;
 const LINEAR = /* @__PURE__ */ Float32Array.from({ length: 256 }, (_, i) => srgbToLinear(i / 255));
 const WHITE = [1, 1, 1, 1], WATER_AOV = [0.03, 0.24, 0.34];
 // Reusable module-level scratch buffers for zero-GC vertex placement, near-plane clipping, and rasterization.
@@ -161,8 +161,9 @@ function placeVertices(item, copy, env, cam, time, height = 240, scene = null) {
       else { out[o + TAN] = out[o + TAN + 1] = out[o + TAN + 2] = out[o + TAN + 3] = 0; }
     } else { out[o + TAN] = out[o + TAN + 1] = out[o + TAN + 2] = out[o + TAN + 3] = 0; }
     out[o + UV1] = uvs1 ? uvs1[i * 2] : 0; out[o + UV1 + 1] = uvs1 ? uvs1[i * 2 + 1] : 0;
-    let curvature = attr ? attr[i * 4] : 0;
-    const bends = (attr ? attr[i * 4 + 2] : 0), weight = (copy ? Math.max(bends, copy.bend * clamp(py * 0.25, 0, 1)) : bends) * windy;
+    const hasVI = Boolean(look.vertexIrradiance && !look.wind && !look.scatterCollapse && attr && attr[i * 4 + 3] < -0.5);
+    let curvature = attr && !hasVI ? attr[i * 4] : 0;
+    const bends = (attr && !hasVI ? attr[i * 4 + 2] : 0), weight = (copy ? Math.max(bends, copy.bend * clamp(py * 0.25, 0, 1)) : bends) * windy;
     if (sea) {
       const ws = clamp(env.windSpeed / 8, 0.15, 2.2), high = ws ** 0.85 * (1 - clampStep(140, 420, Math.hypot(x - cam.eye[0], z - cam.eye[2])) * 0.72), x0 = x, z0 = z;
       let hx = 0, hz = 0;
@@ -187,7 +188,9 @@ function placeVertices(item, copy, env, cam, time, height = 240, scene = null) {
       out[o + IMAGE_U] = u * c + v * s + look.uvOffset[0];
       out[o + IMAGE_U + 1] = v * c - u * s + look.uvOffset[1];
     } else { out[o + IMAGE_U] = 0; out[o + IMAGE_U + 1] = 0; }
-    out[o + CURVATURE] = curvature; out[o + CAVITY] = attr ? attr[i * 4 + 1] : 1; out[o + THICKNESS] = attr ? attr[i * 4 + 3] : 1;
+    out[o + CURVATURE] = curvature; out[o + CAVITY] = attr && !hasVI ? attr[i * 4 + 1] : 1; out[o + THICKNESS] = attr && !hasVI ? attr[i * 4 + 3] : 1;
+    if (hasVI) { out[o + VIRR] = attr[i * 4]; out[o + VIRR + 1] = attr[i * 4 + 1]; out[o + VIRR + 2] = attr[i * 4 + 2]; out[o + VIRR + 3] = attr[i * 4 + 3]; }
+    else { out[o + VIRR] = 0; out[o + VIRR + 1] = 0; out[o + VIRR + 2] = 0; out[o + VIRR + 3] = 0; }
     for (let k = 0; k < 4; k++) { const base = k < channels && !copy ? colors[i * channels + k] * colScale : 1; out[o + COLOR + k] = k < 3 && tintLin ? base * tintLin[k] : base; }
   }
   return { data: out, count };
@@ -316,8 +319,9 @@ export function renderSoftware(input, camera = null, opts = {}) {
     time, curvature: 0, cavity: 1, thickness: 1, viewDir: [0, 0, 1], cameraPos: cam.eye, uniforms: null, sampleTexture: null, loadTexture: null,
   };
   const pomD = new Float64Array(16);
-  const fieldExt = { coatRough: 0.05, coatIor: 1.5, coatNormal: null, thickness: null, specular: 1, sss: 0, sheenColor: null, sheenRough: 0.5, pomShadow: 1 };
-  const plainExt = { coatNormal: null };
+  const fieldExt = { coatRough: 0.05, coatIor: 1.5, coatNormal: null, thickness: null, specular: 1, sss: 0, sheenColor: null, sheenRough: 0.5, pomShadow: 1, vertexIrr: null };
+  const plainExt = { coatNormal: null, vertexIrr: null };
+  const vIrrScratch = [0, 0, 0, 0];
   const sampleCcNorm = (item, m, g0, tV, bV, out) => {
     const slot = m.clearcoatNormalTexture;
     const rawU = slot?.texCoord === 1 ? P[UV1] : P[10], rawV = slot?.texCoord === 1 ? P[UV1 + 1] : P[11];
@@ -555,6 +559,7 @@ export function renderSoftware(input, camera = null, opts = {}) {
       fieldExt.sss = f.sss != null ? clamp(f.sss, 0, 1) : m.sss;
       fieldExt.sheenColor = f.sheenColor ?? m.sheenColor;
       fieldExt.sheenRough = f.sheenRoughness ?? m.sheenRoughness;
+      fieldExt.vertexIrr = null;
       ext = fieldExt;
     } else {
       const worn = clamp(curvature * 1.65, 0, 1) * m.edgeWear, dirt = 1 + (0.45 + 0.55 * cavity - 1) * clamp(m.cavityDarken * 0.55, 0, 0.85), seed = copy ? Math.max(copy.seed, 0.01) : 0;
@@ -563,12 +568,19 @@ export function renderSoftware(input, camera = null, opts = {}) {
       for (let i = 0; i < 3; i++) { albedo[i] = (albedo[i] + (m.edgeWearColor[i] - albedo[i]) * wMix) * dirt; glowing[i] = m.emissive[i]; }
       if (worn > 0.002) rough = clamp(rough + m.edgeWearRoughDelta * worn, 0.04, 0.98);
       ao = clamp(1 + (cavity - 1) * m.cavityDarken, 0.1, 1);
+      plainExt.coatNormal = null;
+      plainExt.vertexIrr = null;
       if (item.ccNormImg) {
         const g0 = [gx, gy, gz], [tV, bV] = getTbn(g0);
         sampleCcNorm(item, m, g0, tV, bV, coatNorm);
         plainExt.coatNormal = coatNorm;
         ext = plainExt;
       }
+    }
+    if (m.vertexIrradiance && P[VIRR + 3] < -0.5) {
+      vIrrScratch[0] = P[VIRR]; vIrrScratch[1] = P[VIRR + 1]; vIrrScratch[2] = P[VIRR + 2]; vIrrScratch[3] = P[VIRR + 3];
+      if (!ext) ext = plainExt;
+      ext.vertexIrr = vIrrScratch;
     }
     if (mode === 0 || mode === AOV_MODES.diffuse || mode === AOV_MODES.specular) light.surface(px, py, pz, nx, ny, nz, m, albedo, rough, metal, coat, ao, glowing, c, ext, mode);
     else ingredient(mode, albedo, nx, ny, nz, rough, curvature, ao, distance, item.pickId, c);

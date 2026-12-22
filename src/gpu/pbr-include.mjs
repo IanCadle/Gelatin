@@ -547,9 +547,10 @@ let ap=max(u_frame.sunColorAmb.w,0.05);let hA=u_frame.hdriParams.w>0.75;let uE=h
 var di=vec3f(0.0);if(uE){di=textureSampleLevel(hdriIrrTex,hdriSampler,hdriUv(N,u_frame.hdriParams.y),0.0).rgb*u_frame.hdriParams.x;}
 else if(!G4_SKY||(G4_STUDIO&&u_frame.modeParams.x==5u)){di=mix(vec3f(0.07,0.08,0.1),vec3f(0.28,0.3,0.34),clamp(N.y*0.5+0.5,0.0,1.0));}
 else{let su=evalAtmosphereBase(vec3f(N.x*0.5,max(N.y*0.7+0.3,0.08),N.z*0.5),u_frame);di=mix(u_frame.groundFog.rgb*(0.28+0.35*max(sd.y,0.05)),mix(u_frame.skyHorizon.rgb*0.72,su,0.55),smoothstep(-0.35,0.85,N.y));}
-if(G4_DDGI&&u_ddgi.globalParams.x>0.5){di=ddgiSample2(wp,N,V,di);}
+let hasVI=(xF0&8388608u)!=0u&&i.attr.w< -0.5;
+if(!hasVI&&G4_DDGI&&u_ddgi.globalParams.x>0.5){di=ddgiSample2(wp,N,V,di);}
 let aS=select(ap,1.0,hA);let FssEss=(F0*bp.ab.x+vec3f(f90*bp.ab.y))*bp.ms;let fE=select(FssEss,mix(FssEss,irF*clamp(1.0-0.55*rg,0.25,1.0),irK),G4_KHR_EXT&&irK>0.001);
-if((xF0&8388608u)!=0u&&i.attr.w< -0.5){
+if(hasVI){
 let skyVis=clamp(-i.attr.w-1.0,0.0,1.0);
 let room=max(i.attr.xyz,vec3f(0.0))*(INV_PI/aS);
 di=di*skyVis+room;
@@ -562,7 +563,7 @@ indRd+=envSp(R,rg,clamp(rg*rg*1.15,0.0,1.0),uE)*(fE*aSo*g4_m.z);
 if(G4_KHR_EXT&&shM>0.001){let ev=eSh(nv,shR);indRd=indRd*(1.0-shM*ev)+shC*(ev*aSo*g4_m.z)*envSp(R,max(shR,0.5),0.85,uE);}
 if(G4_COAT&&cc>0.005){let ccF=bp.cE*g4_m.x;indRd*=(1.0-ccF);indRd+=envSp(reflect(-V,Nc),cr,cr*cr,uE)*(bp.cE*aSo*g4_m.z);}
 if(G4_VIEWS&&u_frame.modeParams.y>=8u){return vec4f(max(dR+indRd,vec3f(0.0)),1.0);}
-let tp=max(dR+indRd+em,vec3f(0.0));let lm=vec3f(0.2126,0.7152,0.0722);let indShare=clamp(dot(max(indRd,vec3f(0.0)),lm)/max(dot(tp,lm),1e-5),0.0,1.0);
+let tp=max(dR+indRd+em,vec3f(0.0));let lm=vec3f(0.2126,0.7152,0.0722);var indShare=clamp(dot(max(indRd,vec3f(0.0)),lm)/max(dot(tp,lm),1e-5),0.0,1.0);if(hasVI&&u_frame.ssaoParams.z>0.001){indShare=select(-0.125-indShare*0.25,-(indShare+2.0),u_frame.postParams.x>0.001);}
 var rd=applyAerialFog(tp,wp,u_frame);
 if(G4_FOG&&u_frame.modeParams.x!=5u&&u_frame.skyHorizon.w>1e-5){let tf=wp-u_frame.camPosTime.xyz;let ds=length(tf);let rdF=tf/max(ds,1e-4);let fStart=select(0.0,u_frame.hazeParams0.x/max(dot(rdF,safeNormalize(u_frame.camFwdFov.xyz,rdF)),0.15),u_frame.hazeParams0.x>0.0);let dsE=max(ds-fStart,0.0);let hRef=clamp(0.85/max(u_frame.skyHorizon.w,1e-4),180.0,u_frame.camUpFar.w*0.92);let ht=smoothstep(select(min(u_frame.camUpFar.w*0.42,hRef*0.45),min(u_frame.camUpFar.w*0.45,1800.0),wO),select(min(u_frame.camUpFar.w*0.92,hRef),min(u_frame.camUpFar.w*0.92,7600.0),wO),dsE);if(ht>1e-4){rd=mix(rd,evalSkyRadiance(rdF,u_frame,false),ht);}}
 let sW=clamp((1.0-smoothstep(0.04,0.48,rg))*max(mix(0.32*f90,1.0,mt),cc*0.85),0.0,1.0);

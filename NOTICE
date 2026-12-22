@@ -109,7 +109,7 @@ implementations in two distinct categories:
               `src/viewer/webgl2.mjs`
    - PCG32 RXS-M-XS hash (`747796405`, `2891336453`, `277803737`; Apache-2.0 / MIT):
      Melissa O'Neill / Mark Jarzynski & Marc Olano (JCGT 2020)
-     Used in: `src/fx/index.mjs`, `src/gpu/pathtrace.mjs`, `src/gpu/pbr-include.mjs`,
+     Used in: `src/bake/lighting.mjs`, `src/fx/index.mjs`, `src/gpu/pathtrace.mjs`, `src/gpu/pbr-include.mjs`,
               `src/gpu/rt-shaders.mjs`, `src/meshlet/index.mjs`, `src/meshlet/visbuffer.mjs`,
               `src/viewer/software.mjs`, `src/viewer/webgl2.mjs`
 

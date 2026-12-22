@@ -378,7 +378,7 @@ ${TERRAIN_PBR_VS_WGSL}
   j.vCol = vec4f(1.0);
   let r = evalPbrCore(j, ff, false, false);
   if (i.vCol.a < 0.5) { discard; }
-  let ul = r.a < -0.5;
+  let ul = r.a < -0.5 && r.a > -1.5;
   return vec4f(directTm(r.rgb, i.clip.xy, u_frame.viewport.zw, select(u_frame.renderParams.x, 1.0, ul), select(u_frame.renderParams.w, 0.0, ul), (u_frame.modeParams.w >> 24u) & 3u), 1.0);
 }
 `;

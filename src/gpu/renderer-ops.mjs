@@ -4142,6 +4142,7 @@ export async function runInitOp(r, canvas, opts) {
 
 export function runSetSceneOp(r, input, { asScene, normalizeEnvironment, loadHdrFrame, DIRECT_PIPE_RE, DIRECT_SCATTER_RE, ZPRE_MAP, MAX_UNIFORM_LIGHTS }) {
   const scene = asScene(input), envInput = scene.environment ?? r.opts.environment, env = normalizeEnvironment(envInput);
+  r._sourceScene = scene;
   r._authorSetSun = hasExplicitSun(envInput);
   if (!r.initialized) {
     r._pendingScene = scene;

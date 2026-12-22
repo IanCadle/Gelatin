@@ -1780,6 +1780,49 @@ export async function mountViewerImpl(host, sceneOrFactory, opts, loaders) {
     },
     setEnvironment(env) { checkEnvironment(env); call('setEnvironment')(env); },
     setTimeOfDay(hour, todOpts = null) { return disposed ? null : setViewerTimeOfDay(handle, renderer, hour, todOpts); },
+    async bakeLighting(bakeOpts = {}) {
+      if (disposed || !scene) return null;
+      if (backend === 'webgpu' && typeof renderer.bakeLighting === 'function') {
+        const res = await renderer.bakeLighting({ ...bakeOpts, scene: bakeOpts?.scene ?? scene });
+        touch();
+        return res;
+      }
+      const mod = await import('../bake/lighting.mjs');
+      const targetScene = bakeOpts?.scene ?? scene;
+      const res = await mod.bakeLighting(targetScene, { backend: 'cpu', ...bakeOpts });
+      if (bakeOpts?.apply !== false && !disposed) {
+        await renderer.setScene(targetScene);
+        touch();
+      }
+      return res;
+    },
+    async setBakedSunLayer(layerOpts = {}) {
+      if (disposed || !scene) return null;
+      if (backend === 'webgpu' && typeof renderer.setBakedSunLayer === 'function') {
+        const res = await renderer.setBakedSunLayer({ ...layerOpts, scene: layerOpts?.scene ?? scene });
+        touch();
+        return res;
+      }
+      const mod = await import('../bake/baked-light-codec.mjs');
+      const targetScene = layerOpts?.scene ?? scene;
+      const res = mod.setBakedSunLayerSync(targetScene, layerOpts?.baked ?? targetScene.bakedLighting, layerOpts);
+      if (!disposed && res.updatedObjects.length > 0) {
+        let needReload = false;
+        if (typeof renderer.updateMeshVertices === 'function') {
+          for (let i = 0; i < res.updatedObjects.length; i++) {
+            const obj = res.updatedObjects[i];
+            if (obj?.id && obj.mesh?.attributes) {
+              if (!renderer.updateMeshVertices(obj.id, { attributes: obj.mesh.attributes })) { needReload = true; break; }
+            }
+          }
+        } else {
+          needReload = true;
+        }
+        if (needReload) await renderer.setScene(targetScene);
+        touch();
+      }
+      return res;
+    },
     setAOVMode(mode) {
       const found = disposed ? null : readAov(mode);
       if (!found) return false;

@@ -16,4 +16,9 @@ export {
   octahedralUvToDir,
   computeOctahedralBlendWeights,
   sampleOctahedralImpostorCpu,
+  bakeLighting,
+  applyBakedLighting,
+  setBakedSunLayer,
+  packRgb9e5,
+  unpackRgb9e5,
 } from './index.mjs';

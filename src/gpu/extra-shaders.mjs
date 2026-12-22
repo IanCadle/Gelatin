@@ -467,7 +467,7 @@ export function buildCustomFieldPbrWgsl(fieldWgsl, mode = 'mesh', opts = {}) {
   const ccNrmCode = hCcNrm ? (worldNrm ? 'g4_cc=vec4f(safeNormalize(fo.clearcoatNormal,Ng),g4_cc.w);' : 'let fCN0=safeNormalize(fo.clearcoatNormal,vec3f(0.0,0.0,1.0));g4_cc=vec4f(safeNormalize(fTbn*vec3f(fCN0.xy*mt.texMapping.w,max(fCN0.z,0.05)),Ng),g4_cc.w);') : '';
   const fsEntries = m === 'terrain'
     ? `@fragment fn fs_pbr(i:MeshVsOut,@builtin(front_facing)ff:bool)->@location(0)vec4f{var j=i;j.vCol=vec4f(1.0);let r=evalCfCore(j,ff,false);if(i.vCol.a<0.5){discard;}return r;}
-@fragment fn fs_pbr_direct(i:MeshVsOut,@builtin(front_facing)ff:bool)->@location(0)vec4f{var j=i;j.vCol=vec4f(1.0);let r=evalCfCore(j,ff,false);if(i.vCol.a<0.5){discard;}let ul=r.a<-0.5;return vec4f(directTm(r.rgb,i.clip.xy,u_frame.viewport.zw,select(u_frame.renderParams.x,1.0,ul),select(u_frame.renderParams.w,0.0,ul),(u_frame.modeParams.w>>24u)&3u),1.0);}`
+@fragment fn fs_pbr_direct(i:MeshVsOut,@builtin(front_facing)ff:bool)->@location(0)vec4f{var j=i;j.vCol=vec4f(1.0);let r=evalCfCore(j,ff,false);if(i.vCol.a<0.5){discard;}let ul=r.a<-0.5&&r.a>-1.5;return vec4f(directTm(r.rgb,i.clip.xy,u_frame.viewport.zw,select(u_frame.renderParams.x,1.0,ul),select(u_frame.renderParams.w,0.0,ul),(u_frame.modeParams.w>>24u)&3u),1.0);}`
     : `struct WboitOut{@location(0)accum:vec4f,@location(1)reveal:vec4f};
 struct G4CutOut{@location(0)c:vec4f,@builtin(sample_mask)mask:u32};
 @fragment fn fs_pbr(i:MeshVsOut,@builtin(front_facing)ff:bool)->@location(0)vec4f{return evalCfCore(i,ff,false);}
@@ -493,7 +493,7 @@ let ao=clamp(mix(1.0,select(clamp(i.attr.y,0.05,1.0),1.0,(xF&8388608u)!=0u&&i.at
 ${matMods.join('')}${ccNrmCode}
 let pv=PbrVsOut(i.clip,i.worldPos,i.worldNorm,i.uv,${hTh ? 'vec4f(i.attr.xyz,clamp(fo.thickness,0.0,1.0))' : 'i.attr'},i.worldRad,i.materialId,i.pickId,i.instSeed);
 let rg0=clamp(fo.roughness,0.03,0.98);let cr0=${hCcr ? 'clamp(fo.clearcoatRoughness,0.02,0.95)' : 'clamp(mt.metalClearcoat.z,0.02,0.95)'};let res=${needTan || hShC || hShR ? 'shadePbrSurfaceEx' : 'shadePbrSurface'}(pv,mt,Ng,N,dx,dy,ux,uy,max(fo.color,vec3f(0.0))*i.vCol.rgb,sqrt(clamp(rg0*rg0+gAa,0.0009,0.9604)),clamp(fo.metallic,0.0,1.0),${hCo ? 'clamp(fo.clearcoat,0.0,1.0)' : 'mt.metalClearcoat.y'},sqrt(clamp(cr0*cr0+gAa,0.0004,0.9025)),ao,${hEm ? 'max(fo.emissive,vec3f(0.0))*mt.emissiveStrength.w' : '(mt.emissiveStrength.rgb*mt.emissiveStrength.w)'}${needTan || hShC || hShR ? ',vT,vB,hasVT,vec3f(1.0,0.5,1.0)' : ''});
-if(isBlend){return vec4f(select(res.rgb,res.rgb/max(u_frame.renderParams.x,0.05),res.a<-0.5),select(cfOp*i.vCol.a,1.0,u_frame.modeParams.y!=0u));}
+if(isBlend){return vec4f(select(res.rgb,res.rgb/max(u_frame.renderParams.x,0.05),res.a<-0.5&&res.a>-1.5),select(cfOp*i.vCol.a,1.0,u_frame.modeParams.y!=0u));}
 return res;}
 ${fsEntries}${vs}`;
 }

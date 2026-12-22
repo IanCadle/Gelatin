@@ -774,6 +774,10 @@ export interface ViewerHandle extends SceneEdits {
   getLastSubmissionPromise(): Promise<void>;
   /** Lightweight GPU/CPU timing snapshot without computing a VRAM breakdown or `vramLedger.snapshot()`. Pass `{ drain: true }` to consume queued completed timestamp samples. */
   getTimings(opts?: { drain?: boolean }): GpuTimingsSnapshot;
+  /** Lazy-loaded static multi-bounce vertex radiosity baker (GPU compute on WebGPU, CPU on WebGL 2 / Software). */
+  bakeLighting(opts?: import('./bake.js').BakeLightingOptions): Promise<import('./bake.js').BakedLightingResult | null>;
+  /** Switch or blend baked sun-bounce layers without re-baking. */
+  setBakedSunLayer(opts?: import('./bake.js').BakedSunLayerOptions): Promise<import('./bake.js').AppliedBakedLightingResult | null>;
   dispose(): void;
 }
 
