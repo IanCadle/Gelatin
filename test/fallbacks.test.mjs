@@ -307,7 +307,7 @@ test('webgl2: receiveShadow: false and maxDistance reach the shaders that use th
   assert.equal(drawn('right').at(-1).shaded, 1);
   const passes = drawn('grass');
   assert.equal(passes.length, 2, 'the shadow pass and the picture');
-  for (const pass of passes) { assert.equal(pass.far[0], 12); assert.match(pass.program.text, /distance\(o,E\[0\]\.xyz\)>far\.x/); }
+  for (const pass of passes) { assert.equal(pass.far[0], 12); assert.match(pass.program.text, /distance\(o-scatterOrigin,E\[0\]\.xyz\)/); assert.match(pass.program.text, /reach>far\.x/); }
 });
 
 test('webgl2: a skin may have any number of joints', async () => {

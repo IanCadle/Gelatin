@@ -15,6 +15,48 @@ const UNITS = { bt: 0, sm: 1, jt: 2, bg: 3, uCcNormMap: 3, uNormMap: 4, uOrmMap:
 const SUNITS = [0, 4, 5, 6, 7, 10, 11, 3];
 const TOPO = { 'point-list': 0, 'line-list': 1, 'line-strip': 3 };
 
+// Static draws can omit empty slots. Once a layer streams, its original
+// indices must stay addressable even when patches leave holes.
+function scatterData(instances, capacity = 0) {
+  const d = new Float32Array((capacity || instances.length) * 14);
+  instances.forEach(({ matrix: m, seed, bend, tint, slot }, i) => {
+    const base = 14 * (capacity ? slot : i);
+    for (let r = 0; r < 3; r++) for (let c = 0; c < 4; c++) d[base + r * 4 + c] = m[c * 4 + r];
+    // Negative integers -1..-32768 hold every RGB555 tint exactly.
+    d[base + 12] = seed;
+    d[base + 13] = tint ? -1 - Math.round((tint[0] * 1024 + tint[1] * 32 + tint[2]) * 31) : bend;
+  });
+  return d;
+}
+
+// A vertex discard still launches every vertex of every remote copy.
+// For heavy draws compact only when the eye leaves a guarded region.
+// Keep the original order, and leave the exact cuts and fades to GLSL.
+function gatherScatter(gl, state, item, eye) {
+  const window = item.rangeWindow, { data, pad } = window;
+  const dx = eye[0] - window.x, dy = eye[1] - window.y, dz = eye[2] - window.z;
+  if (dx * dx + dy * dy + dz * dz < pad * pad) return;
+  window.x = eye[0]; window.y = eye[1]; window.z = eye[2];
+  const near = Math.max(0, item.minDistance - pad - 0.01), far = item.maxDistance + pad + 0.01;
+  if (!state.gathered || state.gathered.length < data.length) state.gathered = new Float32Array(data.length);
+  const dst = state.gathered;
+  let end = 0;
+  for (let k = 0; k < data.length; k += 14) {
+    const a = data[k], b = data[k + 4], c = data[k + 8];
+    const size2 = a * a + b * b + c * c;
+    if (!size2) continue;
+    const x = data[k + 3] - window.x, y = data[k + 7] - window.y, z = data[k + 11] - window.z;
+    const d2 = x * x + y * y + z * z;
+    const edge = item.rangeFromOrigin ? far : far + Math.max(0.25, item.radius * Math.sqrt(size2));
+    if (d2 < near * near || d2 > edge * edge) continue;
+    for (let j = 0; j < 14; j++) dst[end++] = data[k + j];
+  }
+  item.count = end / 14;
+  if (!end) return;
+  gl.bindBuffer(gl.ARRAY_BUFFER, item.instanceBuffer);
+  gl.bufferSubData(gl.ARRAY_BUFFER, 0, dst.subarray(0, end));
+}
+
 const head = (ubo, lt) => `#version 300 es
 precision highp float;precision highp int;precision highp sampler2DShadow;precision highp sampler2DArray;precision highp sampler3D;
 ${ubo ? `layout(std140) uniform FrameBlock{vec4 E[16];vec4 H[10];};${lt ? `layout(std140) uniform LightBlock{vec4 LC;vec4 LT[${MAX_LT * 4}];};` : ''}`
@@ -30,6 +72,20 @@ const TEX = `uniform sampler2D bt,uNormMap,uOrmMap,uAoMap,uEmisMap,uAnisoMap,uTh
 vec2 muvS(int s,bool tc){vec4 a=s==0?M[8]:M[11+s*2];vec2 r=s==0?M[9].xy:M[12+s*2].xy,p=(tc?uv1:uv0)*a.zw;return vec2(p.x*r.x+p.y*r.y,p.y*r.x-p.x*r.y)+a.xy;}
 vec2 muv(bool s){return muvS(0,s);}
 vec4 tex(){return M[10].x<.5?vec4(1.):texture(bt,muvS(0,M[10].y>.5));}
+#ifdef G4_SCATTER
+in float scFade;
+void scClip(float alpha){
+if(scFade<=0.)return;
+float limit=fract(52.982919*fract(dot(floor(gl_FragCoord.xy),vec2(.06711056,.00583715))));
+if(M[10].x>=.5&&M[6].w>.01){
+float density=clamp((alpha-M[6].w)/max(.001,1.-M[6].w),0.,1.);
+limit=mix(limit,density,.61);
+}
+if(limit<=scFade)discard;
+}
+#else
+void scClip(float alpha){}
+#endif
 `;
 
 const SKY = `uniform sampler2D uHdriMap;
@@ -181,9 +237,22 @@ return max(A==0?horizon(air(o+em)):o,vec3(0.));}
 `;
 
 const FS_PLAIN = `uniform vec4 PT;
+#ifdef G4_SCATTER
+uniform bool leafLighting;
+#endif
 void main(){vec3 G0=normalize(wn);float fs=!gl_FrontFacing&&M[5].w>.5?-1.:1.;vec3 G=G0*fs;vec4 t=PT.z>.5&&M[10].x>=.5?texture(bt,gl_PointCoord):tex();float op=clamp(t.a*M[6].z*vc.a,0.,1.);
 if(PT.z>.5){float d=length(gl_PointCoord*2.-1.);int sh=int(PT.y+.5);float cov=sh==2?1.:sh==1?pow(clamp(1.-smoothstep(.15,1.,d),0.,1.),2.):sh==3?(1.-smoothstep(.92,1.,d))*smoothstep(.55,.65,d):(1.-smoothstep(.9,1.,d));if(cov<.02)discard;op*=cov;}
 if(M[6].w>.001&&op<M[6].w)discard;
+scClip(t.a);
+#ifdef G4_SCATTER
+if(leafLighting&&A==0){
+float cosine=dot(G0,SUN);
+vec3 indirect=mix(E[4].rgb*.60,E[3].rgb,clamp(.46+G0.y*.44,0.,1.))*E[2].w;
+vec3 direct=E[2].rgb*(E[1].w/PI*shadow(G0)*(.115+.84*max(0.,cosine)+.29*max(0.,-cosine)));
+vec3 lit=vc.rgb*M[0].rgb*t.rgb*(indirect+direct)+M[2].rgb;
+fc=show(horizon(air(lit)),op);return;
+}
+#endif
 uint tm=uint(M[9].z+.5),um=uint(M[9].w+.5);vec3 N=G,vT=vec3(1.,0.,0.),vB=vec3(0.,0.,1.);bool hasVT=dot(wt.xyz,wt.xyz)>.25;
 if(hasVT){vT=normalize(wt.xyz-G0*dot(wt.xyz,G0))*fs;vB=cross(G0,vT)*(wt.w<0.?-1.:1.);}
 if((tm&1u)!=0u){vec2 u=muvS(1,(um&1u)!=0u);vec3 tn=texture(uNormMap,u).xyz*2.-1.;mat3 tbn=hasVT?mat3(vT,vB,G):frame(G,dFdx(wp),dFdy(wp),dFdx(u),dFdy(u));N=normalize(tbn*vec3(tn.xy*M[5].y,max(tn.z,.05)));}
@@ -197,8 +266,9 @@ al*=mix(1.,.45+.55*cv,clamp(M[3].y*.55,0.,.85));
 vec3 em=M[2].rgb;if((tm&8u)!=0u)em*=texture(uEmisMap,muvS(4,(um&8u)!=0u)).rgb;else if((tm&16u)!=0u)em=vec3(0.);
 fc=A!=0&&A!=8&&A!=9?vec4(aov(al,N,rg,at.x,ao),1.):show(surface(G,N,al,rg,mt,M[1].y,ao,em,vT,vB,hasVT),A==0?op:1.);}`;
 
-const FS_SHADOW = `void main(){if(M[6].w>.001&&tex().a*M[6].z<M[6].w)discard;}`;
-const FS_PICK = `layout(location=0)out uvec4 fc;void main(){if(M[6].w>.001&&tex().a*M[6].z<M[6].w)discard;fc=uvec4(pid);}`;
+const SCATTER_TEST = `float a=M[6].w>.001?tex().a:1.;if(M[6].w>.001&&a*M[6].z<M[6].w)discard;scClip(a);`;
+const FS_SHADOW = `void main(){${SCATTER_TEST}}`;
+const FS_PICK = `layout(location=0)out uvec4 fc;void main(){${SCATTER_TEST}fc=uvec4(pid);}`;
 const VS_SKY = `#version 300 es
 out vec2 n;void main(){n=vec2(gl_VertexID==1?3.:-1.,gl_VertexID==2?3.:-1.);gl_Position=vec4(n,1.,1.);}`;
 const FS_SKY = `in vec2 n;out vec4 fc;uniform int A;uniform vec2 px;uniform mat4 LM,IVP;uniform vec3 ST;
@@ -207,9 +277,39 @@ vec4 q=IVP*vec4(n,0.,1.);
 vec3 d=E[14].w>.5?cross(E[15].xyz,E[14].xyz):(q.xyz/max(q.w,1e-12));
 fc=showSky(H[0].w>1.5?max(hSmp(d,0.),vec3(0.)):sky(d,true),1.);}`;
 
+// Same three anchor modes as SCATTER_WGSL. The distance is always to the
+// instance origin. Never interpolate a local position toward a marker.
+const SCATTER_INPUT = `layout(location=4)in vec4 i0;layout(location=5)in vec4 i1;layout(location=6)in vec4 i2;layout(location=7)in vec2 ix;
+uniform bool scatterCollapse;uniform vec3 scatterOrigin;out float scFade;
+vec3 scTint(uint word){
+vec3 c=vec3(float((word>>10u)&31u),float((word>>5u)&31u),float(word&31u))/31.;
+return mix(pow((c+.055)/1.055,vec3(2.4)),c/12.92,lessThanEqual(c,vec3(.04045)));
+}`;
+const SCATTER_VERTEX = `
+mat3 m=transpose(mat3(i0.xyz,i1.xyz,i2.xyz));vec3 o=vec3(i0.w,i1.w,i2.w);float s=length(m[0]);
+float reach=distance(o-scatterOrigin,E[0].xyz);scFade=0.;
+if(s==0.||reach<far.z||(far.x>0.&&(far.y<0.?reach>=far.x:reach>far.x+max(far.y*s,.25)))){gl_Position=vec4(2.,2.,2.,1.);return;}
+bool detail=scatterCollapse&&aa.w<0.;
+float windWeight=aa.z;
+if(detail){
+float endDistance=-aa.w;
+if(aa.x< -32000.){
+bool grass=aa.x> -32766.5;
+scFade=smoothstep((grass?.69:.48)*endDistance,endDistance,reach);
+if(grass&&aa.y>0.)scFade=max(scFade,1.-smoothstep(.69*aa.y,max(.001,aa.y),reach));
+if(reach>=endDistance)p=vec3(0.);
+if(!grass)windWeight=0.;
+}else{
+p=mix(p,aa.xyz,smoothstep(.48*endDistance,endDistance,reach));
+windWeight=0.;
+}
+}
+float bend=max(0.,ix.y);
+wp=sway(m*p+o,max(windWeight,bend*clamp(p.y*.25,0.,1.))*max(M[10].z,.14*bend),far.w,ix.x)-scatterOrigin;`;
+
 const vsShadow = (mode, ubo) => `${head(ubo, false)}uniform mat4 VP;uniform vec4 far;
 layout(location=0)in vec3 ap;layout(location=2)in vec2 au;layout(location=3)in vec4 aa;layout(location=9)in vec2 ab;
-${mode === 'scatter' ? 'layout(location=4)in vec4 i0;layout(location=5)in vec4 i1;layout(location=6)in vec4 i2;layout(location=7)in vec2 ix;'
+${mode === 'scatter' ? SCATTER_INPUT
     : mode === 'batch' ? 'layout(location=4)in mat4 iW;'
     : `layout(location=4)in vec4 aj;layout(location=5)in vec4 aw;uniform mat4 W;uniform int joints;uniform sampler2D jt;
 mat4 joint(float j){int i=clamp(int(j+.5),0,joints-1),x=(i<<2)&1023,y=i>>8;return mat4(texelFetch(jt,ivec2(x,y),0),texelFetch(jt,ivec2(x+1,y),0),texelFetch(jt,ivec2(x+2,y),0),texelFetch(jt,ivec2(x+3,y),0));}`}
@@ -217,8 +317,7 @@ out vec2 uv0,uv1;
 vec3 sway(vec3 p,float w,float fq,float seed){if(w<=1e-5)return p;float t=TIME*max(fq,.4)*(.65+.055*E[6].y);vec3 d=vec3(E[6].z,0.,E[6].w),q=vec3(-d.z,0.,d.x);float s=dot(p.xz,d.xz)*.22+seed*TAU,g=sin(t*1.15+s)*.65+sin(t*2.45+s*1.9+p.y*.5)*.35,m=clamp(E[6].y*.11,.15,2.5);
 vec3 o=(d*(g+.22)+q*(sin(t*5.7+p.x*2.3+p.z*1.7+seed*13.)*.18))*(w*m);return p+vec3(o.x,-abs(g)*w*.12*m,o.z);}
 void main(){vec3 p=ap;uv0=au;uv1=ab;vec3 wp;
-${mode === 'scatter' ? `mat3 m=transpose(mat3(i0.xyz,i1.xyz,i2.xyz));vec3 o=vec3(i0.w,i1.w,i2.w);float s=length(m[0]);wp=sway(m*p+o,max(aa.z,ix.y*clamp(p.y*.25,0.,1.))*max(M[10].z,.14*ix.y),far.w,ix.x);
-if(far.x>0.&&distance(o,E[0].xyz)>far.x+max(far.y*s,.25)){gl_Position=vec4(2.,2.,2.,1.);return;}`
+${mode === 'scatter' ? SCATTER_VERTEX
     : mode === 'batch' ? `wp=(iW*vec4(p,1.)).xyz;if(M[10].z>1e-5)wp=sway(wp,aa.z*M[10].z,far.w,0.);`
     : `if(joints>0){float w=aw.x+aw.y+aw.z+aw.w;if(w>1e-5){mat4 s=(joint(aj.x)*aw.x+joint(aj.y)*aw.y+joint(aj.z)*aw.z+joint(aj.w)*aw.w)/w;p=(s*vec4(p,1.)).xyz;}}
 wp=(W*vec4(p,1.)).xyz;if(M[10].z>1e-5)wp=sway(wp,aa.z*M[10].z,far.w,float(pid&1023u)/1024.);`}
@@ -226,7 +325,7 @@ gl_Position=VP*vec4(wp,1.);}`;
 
 const vs = (mode, water, ubo) => `${head(ubo, false)}uniform mat4 VP;uniform vec4 far;uniform vec4 PT;
 layout(location=0)in vec3 ap;layout(location=1)in vec3 an;layout(location=2)in vec2 au;layout(location=3)in vec4 aa;layout(location=8)in vec4 ac;layout(location=9)in vec2 ab;layout(location=10)in vec4 atg;
-${mode === 'scatter' ? 'layout(location=4)in vec4 i0;layout(location=5)in vec4 i1;layout(location=6)in vec4 i2;layout(location=7)in vec2 ix;'
+${mode === 'scatter' ? SCATTER_INPUT
     : mode === 'batch' ? 'layout(location=4)in mat4 iW;uniform float shaded;'
     : `layout(location=4)in vec4 aj;layout(location=5)in vec4 aw;uniform mat4 W;uniform mat3 NM;uniform int joints;uniform sampler2D jt;uniform float shaded;
 mat4 joint(float j){int i=clamp(int(j+.5),0,joints-1),x=(i<<2)&1023,y=i>>8;return mat4(texelFetch(jt,ivec2(x,y),0),texelFetch(jt,ivec2(x+1,y),0),texelFetch(jt,ivec2(x+2,y),0),texelFetch(jt,ivec2(x+3,y),0));}`}
@@ -234,10 +333,11 @@ out vec3 wp,wn,wr,lpos;out vec2 uv0,uv1;out vec4 at,vc,wt;flat out float sd,rs,w
 vec3 sway(vec3 p,float w,float fq,float seed){if(w<=1e-5)return p;float t=TIME*max(fq,.4)*(.65+.055*E[6].y);vec3 d=vec3(E[6].z,0.,E[6].w),q=vec3(-d.z,0.,d.x);float s=dot(p.xz,d.xz)*.22+seed*TAU,g=sin(t*1.15+s)*.65+sin(t*2.45+s*1.9+p.y*.5)*.35,m=clamp(E[6].y*.11,.15,2.5);
 vec3 o=(d*(g+.22)+q*(sin(t*5.7+p.x*2.3+p.z*1.7+seed*13.)*.18))*(w*m);return p+vec3(o.x,-abs(g)*w*.12*m,o.z);}
 void main(){vec3 p=ap,n=an,tg=atg.xyz;at=aa;uv0=au;uv1=ab;gl_PointSize=1.;
-${mode === 'scatter' ? `mat3 m=transpose(mat3(i0.xyz,i1.xyz,i2.xyz));vec3 o=vec3(i0.w,i1.w,i2.w);float s=length(m[0]);wp=m*p+o;wn=normalize(m*n);wr=m*(p-n*dot(p,n));vc=vec4(1.);sd=max(ix.x,.01);rs=1.;
-wSc=(length(m[0])+length(m[1])+length(m[2]))/3.;vec3 t3=m*tg;wt=vec4(dot(t3,t3)>1e-8?normalize(t3):vec3(0.),atg.w*(dot(m[0],cross(m[1],m[2]))<0.?-1.:1.));
-wp=sway(wp,max(aa.z,ix.y*clamp(p.y*.25,0.,1.))*max(M[10].z,.14*ix.y),far.w,ix.x);
-if(far.x>0.&&distance(o,E[0].xyz)>far.x+max(far.y*s,.25)){gl_Position=vec4(2.,2.,2.,1.);return;}`
+${mode === 'scatter' ? SCATTER_VERTEX + `
+if(detail)at=vec4(0.,1.,0.,1.);
+wn=normalize(m*n);wr=m*(p-n*dot(p,n));vc=ac;sd=max(ix.x,.01);rs=1.;
+if(ix.y<0.){vc.rgb*=scTint(uint(-ix.y-1.));sd=0.;}
+wSc=(length(m[0])+length(m[1])+length(m[2]))/3.;vec3 t3=m*tg;wt=vec4(dot(t3,t3)>1e-8?normalize(t3):vec3(0.),atg.w*(dot(m[0],cross(m[1],m[2]))<0.?-1.:1.));`
     : mode === 'batch' ? `wp=(iW*vec4(p,1.)).xyz;mat3 m3=mat3(iW);vec3 c0=cross(m3[1],m3[2]),c1=cross(m3[2],m3[0]),c2=cross(m3[0],m3[1]);float ds=dot(m3[0],c0)<0.?-1.:1.;
 wn=normalize((c0*n.x+c1*n.y+c2*n.z)*ds);wr=m3*(p-n*dot(p,n));vc=ac;sd=0.;rs=shaded;wSc=(length(m3[0])+length(m3[1])+length(m3[2]))/3.;
 vec3 t3=m3*tg;wt=vec4(dot(t3,t3)>1e-8?normalize(t3):vec3(0.),atg.w*ds);if(M[10].z>1e-5)wp=sway(wp,aa.z*M[10].z,far.w,0.);`
@@ -463,7 +563,7 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
       s.prog.set(key, null); return null;
     }
     const frag = graph ? TEX + SKY + LIGHT + SURFACE + glIoMod.glFieldFs(graph.glsl, fields, extSpecs, { normalSpace: ns }) : FRAGS[name]?.() ?? SKY + FS_SKY;
-    const id = this._mk('Program'), sh = [[gl.VERTEX_SHADER, name === 'sky' ? VS_SKY : name === 'shadow' ? vsShadow(mode, s.ubo) : vs(mode, name === 'water', s.ubo)], [gl.FRAGMENT_SHADER, head(s.ubo, lt) + frag]].map(([t, src]) => {
+    const id = this._mk('Program'), sh = [[gl.VERTEX_SHADER, name === 'sky' ? VS_SKY : name === 'shadow' ? vsShadow(mode, s.ubo) : vs(mode, name === 'water', s.ubo)], [gl.FRAGMENT_SHADER, head(s.ubo, lt) + (mode === 'scatter' ? '#define G4_SCATTER\n' : '') + frag]].map(([t, src]) => {
       const o = gl.createShader(t); gl.shaderSource(o, src); gl.compileShader(o); gl.attachShader(id, o); return o;
     });
     gl.linkProgram(id);
@@ -614,19 +714,74 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     this._s.planDirty = true;
   }
 
-  _addScat(sc) {
-    for (const g of readScatter(this.scene, sc.obj, 0)) {
-      const item = { ...g, id: sc.id, own: [], gm: this._mesh(sc.mesh.source), radius: sc.mesh.bounds.radius, mode: 4, bSlot: -1, inView: true, castVis: true }, d = new Float32Array(g.instances.length * 14);
-      g.instances.forEach(({ matrix: m, seed, bend }, i) => {
-        for (let r = 0; r < 3; r++) for (let c = 0; c < 4; c++) d[i * 14 + r * 4 + c] = m[c * 4 + r];
-        d[i * 14 + 12] = seed; d[i * 14 + 13] = bend;
-      });
-      item.count = g.instances.length; item.instances = true;
+  _addScat(sc, streaming = false) {
+    const groups = readScatter(this.scene, { ...sc.obj, records: sc.words }, 0);
+    sc.glSingle = null;
+    sc.glEmpty = !groups.length;
+    for (const g of groups) {
+      const item = { ...g, entry: sc.obj, id: sc.id, own: [], gm: this._mesh(sc.mesh.source), radius: sc.mesh.bounds.radius, mode: 4, bSlot: -1, inView: true, castVis: true };
+      const single = groups.length === 1 && !g.named;
+      const capacity = single ? sc.count : g.instances.length;
+      const ranged = item.maxDistance > 0 && capacity >= 64 && item.gm.count * capacity >= 65536;
+      const indexed = single && (streaming || ranged);
+      const d = scatterData(g.instances, indexed ? capacity : 0);
+      item.count = indexed ? g.instances.at(-1).slot + 1 : g.instances.length;
+      item.instances = true;
       bindVao(this.gl, this._s.st, null);
-      item.vao = this._vao(item.own, item.gm, item.gm.vbo, this._buf(item.own, this.gl.ARRAY_BUFFER, d));
+      // Stagger the camera thresholds to spread updates across frames.
+      if (ranged) item.rangeWindow = { data: d, pad: 2.5 + (item.pickId & 15) / 16, x: Infinity, y: 0, z: 0 };
+      item.instanceBuffer = this._buf(item.own, this.gl.ARRAY_BUFFER, ranged ? d.byteLength : d,
+        streaming || ranged ? this.gl.DYNAMIC_DRAW : this.gl.STATIC_DRAW);
+      if (single && (indexed || item.count === sc.count)) sc.glSingle = item;
+      item.vao = this._vao(item.own, item.gm, item.gm.vbo, item.instanceBuffer);
       this._dress(item); this._s.items.push(item);
       this._s.planDirty = true;
     }
+  }
+
+  updateScatter(id, data, recordOffset = 0) {
+    if (!this._live || !this._world) return false;
+    const w = this._world, gl = this.gl;
+    const sc = typeof id === 'number' ? w.scatter[id] : w.scatter.find((s) => s.id === id || s.name === id);
+    const reject = (why) => { warnOnce(`updateScatter("${id}"): ${why}`); return false; };
+    if (!sc) return reject('unknown scatter layer.');
+    if (!(data instanceof ArrayBuffer || ArrayBuffer.isView(data))) return reject('expected packed ArrayBuffer or TypedArray.');
+    const off = Math.max(0, recordOffset | 0), count = Math.floor(data.byteLength / 32);
+    if (!count || off + count > sc.count) return reject(`sub-range [${off}, ${off + count}) out of bounds for count ${sc.count}.`);
+    const bytes = new Uint8Array(data.buffer ?? data, data.byteOffset ?? 0, count * 32);
+    const groups = readScatter(this.scene, { ...sc.obj, records: bytes }, 0);
+    new Uint8Array(sc.words.buffer).set(bytes, off * 32);
+    const f = new Float32Array(sc.words.buffer);
+    for (let k = off * 8; k < (off + count) * 8; k += 8) {
+      sc.size = Math.max(sc.size, Math.abs(f[k + 3]));
+      for (let c = 0; c < 3; c++) {
+        sc.low[c] = Math.min(sc.low[c], f[k + c]);
+        sc.high[c] = Math.max(sc.high[c], f[k + c]);
+      }
+    }
+    const item = sc.glSingle;
+    if (item && groups.every((g) => !g.named)) {
+      const patch = scatterData(groups[0]?.instances ?? [], count);
+      if (item.rangeWindow) {
+        item.rangeWindow.data.set(patch, off * 14);
+        item.rangeWindow.x = Infinity;
+      } else {
+        gl.bindBuffer(gl.ARRAY_BUFFER, item.instanceBuffer);
+        gl.bufferSubData(gl.ARRAY_BUFFER, off * 56, patch);
+        item.count = Math.max(item.count, off + count);
+        while (item.count && !f[item.count * 8 - 5]) item.count--;
+      }
+    } else if (!sc.glEmpty || groups.length) {
+      // A change of material can split or merge draws. Rebuild only
+      // this layer, including the first activation of an empty pool.
+      const drop = !sc.glEmpty;
+      this._s.items = this._s.items.filter((i) => !i.instances || i.entry !== sc.obj || this._free(i.own));
+      this._addScat(sc, true);
+      if (drop) this._dropUnused();
+      this._s.planDirty = true;
+    }
+    if (sc.castShadow) { w.boundsDirty = true; w.shadowVersion++; }
+    return true;
   }
 
   _place(item) {
@@ -946,6 +1101,7 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     p.frame = f;
     const gl = this.gl, at = p.at;
     if (at.VP) gl.uniformMatrix4fv(at.VP, false, f.vp);
+    if (at.scatterOrigin) gl.uniform3f(at.scatterOrigin, f.rte?.[0] ?? 0, f.rte?.[1] ?? 0, f.rte?.[2] ?? 0);
     if (!p.uf) { if (at.E) gl.uniform4fv(at.E, f.e); if (at.H) gl.uniform4fv(at.H, f.h); }
     if (!p.ul) { if (at.LC) gl.uniform4fv(at.LC, f.lc); if (at.LT) gl.uniform4fv(at.LT, f.lt); }
     if (at.LLM && f.lsh?.mode) gl.uniformMatrix4fv(at.LLM, false, f.lsh.m);
@@ -958,7 +1114,9 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     const gl = this.gl, s = this._s, at = p.at, m = item.material, im = item.maps;
     if (!item.look) item.look = glIoMod.packGlMat(m, im ? im.map((x) => (x?.ready ? x : null)) : []);
     gl.uniform4fv(at.M, item.look);
-    if (at.far) gl.uniform4f(at.far, item.maxDistance ?? 0, item.radius, 0, m.windFreq);
+    if (at.far) gl.uniform4f(at.far, item.maxDistance ?? 0, item.rangeFromOrigin ? -1 : item.radius, item.minDistance ?? 0, m.windFreq);
+    if (at.scatterCollapse) gl.uniform1i(at.scatterCollapse, Number(m.scatterCollapse));
+    if (at.leafLighting) gl.uniform1i(at.leafLighting, Number(!!item.entry.leafLighting));
     if (at.back) gl.uniform1i(at.back, Number(back));
     if (p.fields.length) gl.uniform4fv(at.U, packUniforms(p.fields, m.uniforms));
     let samp = null;
@@ -1237,8 +1395,12 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     }
 
     const testItem = (it) => {
-      if (it.entry.visible === false || (((it.entry.layerMask ?? 1) & cm) === 0)) { it.inView = false; it.castVis = false; return; }
-      it.castVis = Boolean(it.castShadow);
+      if (it.rangeWindow) gatherScatter(gl, s, it, eye);
+      const visible = it.entry.visible !== false && (!it.instances || it.count > 0);
+      const mask = it.entry.layerMask ?? 1;
+      const shadowMask = it.instances ? it.entry.shadowLayerMask ?? mask : mask;
+      it.castVis = visible && Boolean(it.castShadow && (shadowMask & cm));
+      if (!visible || !(mask & cm)) { it.inView = false; return; }
       if (it.instances || it.layer === 'water' || !it.rec) {
         it.inView = true;
         if (it.mode === 4) totalTris += ((it.sliceCount ?? it.gm.count) / 3) * (it.count ?? 1);
@@ -1399,7 +1561,10 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     glIoMod.packGlFrame(this.environment, camera, this._time ?? 0, 0, rte, B.fb);
     if (s.ubo) { gl.bindBuffer(gl.UNIFORM_BUFFER, s.fUbo); gl.bufferSubData(gl.UNIFORM_BUFFER, 0, B.fb); gl.bindBufferBase(gl.UNIFORM_BUFFER, 0, s.fUbo); }
     const f = { vp, e: B.fb.subarray(0, 64), h: B.fb.subarray(64, 104), lc: B.lb.subarray(0, 4), lt: B.lb.subarray(4, 20), nl: 0, rte, cam: camera, vh: this.height }, out = new Uint32Array(4);
-    for (const it of s.items) if (it.entry.visible !== false && ((it.entry.layerMask ?? 1) & cm)) this._draw(it, 'pick', f);
+    for (const it of s.items) if (it.entry.visible !== false && ((it.entry.layerMask ?? 1) & cm)) {
+      if (it.rangeWindow) gatherScatter(gl, s, it, eye);
+      if (!it.instances || it.count) this._draw(it, 'pick', f);
+    }
     gl.readPixels(0, 0, 1, 1, gl.RGBA_INTEGER, gl.UNSIGNED_INT, out);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null); bindVao(gl, s.st, null);
     return out[0] ? this._hit(px, py, out[0], s.groupPick.get(out[0]) ?? this._world.picked(out[0])) : this._miss(px, py);

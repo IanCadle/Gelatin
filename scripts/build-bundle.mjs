@@ -64,7 +64,7 @@ const r = new ${renderer}(); document.body.append(r.domElement); r.render(s, new
 console.log('\n=== A page with one ball ===');
 const first = await measure(gelatinBall), drawing = {};
 row('gelatin, first download', first, 32);
-for (const [backend, files, limit] of [['WebGPU', /gpu/, 95], ['WebGL 2', /webgl2|software/, 80]]) { // Hygiene guardrails: dramatically lighter than Three.js without throttling quality/perf
+for (const [backend, files, limit] of [['WebGPU', /gpu/, 95], ['WebGL 2', /webgl2|software/, 83]]) { // Hygiene guardrails; 0.4i raised WebGL 2 80 -> 83 KB (measured 80.74 KB + ~2.26 KB) for scatter parity
   const all = drawing[backend] = await measure(gelatinBall, files);
   console.log(`      then, to draw with ${backend.padEnd(40)} brotli=${(all.kb - first.kb).toFixed(2).padStart(6)} KB`);
   row(`gelatin, all of it until the ${backend} picture`, all, limit);
