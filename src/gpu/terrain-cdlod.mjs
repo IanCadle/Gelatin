@@ -696,6 +696,7 @@ export class CdlodTerrainGpuPass {
         frontFace: 'ccw',
         depthWrite: true,
         depthCompare: 'greater-equal',
+        traits: () => 0,
         createResources: ({ device, bindGroupLayout }) => {
           this._bg = device.createBindGroup({
             layout: bindGroupLayout,
@@ -710,8 +711,14 @@ export class CdlodTerrainGpuPass {
         updateUniforms: () => {
           this._onBeforeRender?.(this.getActiveOrigin64());
         },
-        draw: (pass) => {
+        draw: (pass, ctx) => {
           if (this._disposed || this.patchCount <= 0 || !this._bg) return;
+          const activePipes = this.renderer?._pipes;
+          const activeBg = this.renderer?._bg;
+          if (activePipes && ctx?.pipeline) {
+            const ok = bindPipelineGroups23(pass, activePipes, ctx.pipeline, null, activeBg?.empty ?? null, (layout) => this.renderer._getGroup3ForLayout(layout));
+            if (!ok) return;
+          }
           pass.setBindGroup(1, this._bg);
           pass.setVertexBuffer(0, this._vb);
           pass.setIndexBuffer(this._ib, this._grid.indexFormat);
@@ -733,6 +740,7 @@ export class CdlodTerrainGpuPass {
     let group2Layout = null;
     let fieldHash = null;
     let fieldBroken = false;
+    let fieldExtTexCount = 0;
 
     if (mode === 'field' && this._worldMat?.look?.fieldGraph?.wgsl) {
       const graph = this._worldMat.look.fieldGraph;
@@ -755,6 +763,7 @@ export class CdlodTerrainGpuPass {
         group2Layout = this._resolveFieldGroup2Layout(w, graph);
         const hu = this._worldMat.look.heightUnits ?? graph.heightUnits;
         fieldHash = `${graph.hash ?? graph.wgsl}|${hu ?? ''}`;
+        fieldExtTexCount = extSpecs.length;
         wgsl = buildCdlodTerrainFieldWgsl(graph, { extTextures: extSpecs, lightExtActive, sunVisActive, heightUnits: hu });
       }
     }
@@ -775,6 +784,7 @@ export class CdlodTerrainGpuPass {
       includeMainSceneBindGroup: true,
       bindGroupLayoutEntries: fullBglEntries,
       ...(group2Layout ? { extraBindGroupLayouts: [group2Layout] } : null),
+      ...(fieldExtTexCount > 0 ? { extTexCount: fieldExtTexCount } : null),
       vertexBuffers: vbLayout,
       cullMode: doubleSided ? 'none' : 'back',
       frontFace: 'ccw',

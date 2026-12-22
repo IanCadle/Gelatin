@@ -190,12 +190,13 @@ test('Phase 1.5: PreSkinSystem compute pre-skinning + MotionVectorPass (rg16floa
   assert.equal(targets.motionTexture.usage & GPUTextureUsage.STORAGE_BINDING, 0, 'rg16float MUST NOT have STORAGE_BINDING');
   assert.ok((targets.motionTexture.usage & GPUTextureUsage.RENDER_ATTACHMENT) !== 0, 'rg16float uses RENDER_ATTACHMENT');
 
-  // Verify contact shadow target is r8unorm fragment RENDER_ATTACHMENT with ZERO STORAGE_BINDING
-  const csTex = r._rt.cs;
-  assert.ok(csTex, 'contactShadows allocates r8unorm target');
-  assert.equal(csTex.format, 'r8unorm');
-  assert.equal(csTex.usage & GPUTextureUsage.STORAGE_BINDING, 0, 'r8unorm MUST NOT have STORAGE_BINDING');
-  assert.ok((csTex.usage & GPUTextureUsage.RENDER_ATTACHMENT) !== 0, 'r8unorm uses RENDER_ATTACHMENT');
+  // Verify contactShadows uses single-sample depth32float early-depth target (rt.od) with ZERO STORAGE_BINDING and no rt.cs without VSM
+  assert.equal(r._rt.cs ?? null, null, 'contactShadows no longer allocates r8unorm rt.cs without VSM');
+  const odTex = r._rt.od;
+  assert.ok(odTex, 'contactShadows allocates depth32float single-sample depth target rt.od');
+  assert.equal(odTex.format, 'depth32float');
+  assert.equal(odTex.usage & GPUTextureUsage.STORAGE_BINDING, 0, 'depth32float MUST NOT have STORAGE_BINDING');
+  assert.ok((odTex.usage & GPUTextureUsage.RENDER_ATTACHMENT) !== 0, 'depth32float uses RENDER_ATTACHMENT');
 
   preSkin.destroy(); mvPass.destroy();
   r.dispose();

@@ -392,7 +392,7 @@ export class SsssPass {
     let p = this._msaaMaskPipes.get(key);
     if (p) return p;
 
-    const base = pipes._desc ? pipes._desc(fn, eff, pipes._sunVisActive, false) : fn();
+    const base = pipes._desc ? pipes._desc(fn, eff, pipes._sunVisActive, false, false) : fn();
     const ep = base.fragment?.entryPoint;
     const isCutout = ep === 'fs_pbr_cutout';
     const vertConst = /^vs_pbr/.test(base.vertex?.entryPoint) && eff >= 0
@@ -440,11 +440,11 @@ export class SsssPass {
     const fn = pipes.described[baseKey];
     if (!fn) { pipes.start([baseKey]); return null; }
     const eff = pipes._effTraits ? pipes._effTraits(baseKey, pipes.traits) : pipes.traits;
-    const key = `${baseKey}:${eff}:${+usePreSkin}:${depthCmp}:${+stencilTestOnly}:${+Boolean(pipes._sunVisActive)}`;
+    const key = `${baseKey}:${eff}:${+usePreSkin}:${depthCmp}:${+stencilTestOnly}:${+Boolean(pipes._sunVisActive)}:${+Boolean(pipes._contactShadowActive)}`;
     let p = this._diffPipes.get(key);
     if (p) return p;
 
-    const base = pipes._desc ? pipes._desc(fn, eff, pipes._sunVisActive, false) : fn();
+    const base = pipes._desc ? pipes._desc(fn, eff, pipes._sunVisActive, pipes._contactShadowActive, false) : fn();
     const rawCode = base._code ?? base.fragment?.module?.code ?? fn.code;
     if (!rawCode) return null;
     const vsPatched = usePreSkin ? patchPreSkinVertexScalarWgsl(rawCode) : null;

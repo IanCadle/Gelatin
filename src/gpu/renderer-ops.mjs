@@ -34,21 +34,22 @@ export function planBootPipesOp(r, direct, lists, directPipeRe, directScatterRe,
     }
     if (s.msaa > 1 && customNeedsDepth) plainNeed.push('dRes');
   } else {
+    const contactSun = Boolean(s.contactShadows && s.aov === 0 && e.sunIntensity > 1e-4);
     plainNeed.push('comp');
-    if (s.msaa > 1 && (s.ssao || s.ssgi || s.ssr || s.taa || customNeedsDepth || lists.water.length + lists.glass.length + lists.blend.length + (lists.wboit?.length ?? 0) > 0)) plainNeed.push('dRes');
+    if (s.msaa > 1 && (s.ssao || s.ssgi || s.ssr || s.taa || contactSun || customNeedsDepth || lists.water.length + lists.glass.length + lists.blend.length + (lists.wboit?.length ?? 0) > 0)) plainNeed.push('dRes');
     if (s.msaa > 1 && r._wantSurfaceGbuf?.()) plainNeed.push('gbufRes');
+    if (s.msaa <= 1 && r._stencilActive && contactSun) plainNeed.push('dCopy1x');
     if (lists.wboit?.length > 0) plainNeed.push('wboitRes');
-    if (s.contactShadows) plainNeed.push('ssContact');
     if (s.ssao || s.ssgi) plainNeed.push(...(s.ssgi ? ['sGen', 'sBlr'] : ['sGenR8', 'sBlrR8']));
     if (s.ssr && !r._wantSsrVndf?.()) plainNeed.push('ssr', 'ssrBlr');
     if (s.taa) plainNeed.push('taa', 'taaComp');
     if (e.bloomStrength > 0.001) plainNeed.push('bCsDn', 'bCsUp');
-    if (s.lights.length > maxUniformLights || (s.msaa <= 1 && lists.main.length >= 24 && r._world.triangles >= 40000)) {
+    if (contactSun || s.lights.length > maxUniformLights || (s.msaa <= 1 && lists.main.length >= 24 && r._world.triangles >= 40000)) {
       const hasGlobalClip = (r._clipPlanes?.length ?? 0) > 0;
       for (const it of lists.main) {
         if (it.sk || (it.uniforms && !it.zPre) || it.back) continue;
         const look = it.r?.material?.look;
-        if (look?.depthWrite === false || look?.depthTest === false || look?.relief === 'pom' || look?.fieldGraph?.relief === 'pom') continue;
+        if (look?.depthWrite === false || look?.depthTest === false || look?.polygonOffset || look?.hashedAlpha || look?.relief === 'pom' || look?.fieldGraph?.relief === 'pom') continue;
         const zk = it.zPre || zpreMap[it.pipe];
         if (!zk) continue;
         const clip = hasGlobalClip || Boolean(look?.clipPlanes?.length > 0 || (it.n > 1 && it.r?.group?.records?.some((rec) => rec.material?.look?.clipPlanes?.length > 0)));
@@ -1095,9 +1096,12 @@ export function runAddPass(r, kind, idOrDesc, opts, BLEND, shaderProblem) {
       const passTraits = kind === 'render' && desc.traits && r._pipes && r._pipes.traits >= 0 ? (r._pipes.traits | (typeof desc.traits === 'function' ? (desc.traits() || 0) : 0)) : -1;
       const baseConsts = passTraits >= 0 ? traitConstants(passTraits) : null;
       const fc = fragment && baseConsts ? filterStageConstants(module, fragment, baseConsts) : undefined;
-      const mkDescFn = (baseDesc, codeStr) => Object.assign((overrideMod = null) => (overrideMod
+      const ownFragTex = Array.isArray(desc.bindGroupLayoutEntries)
+        ? desc.bindGroupLayoutEntries.filter((e) => e?.texture && (((e.visibility ?? GPUShaderStage.FRAGMENT) & GPUShaderStage.FRAGMENT) !== 0)).length
+        : 0;
+      const mkDescFn = (baseDesc, codeStr, noCs = Boolean(desc.noContactShadows)) => Object.assign((overrideMod = null) => (overrideMod
         ? { ...baseDesc, vertex: { ...baseDesc.vertex, module: overrideMod }, ...(baseDesc.fragment ? { fragment: { ...baseDesc.fragment, module: overrideMod } } : null) }
-        : baseDesc), { fs: baseDesc.fragment?.entryPoint ?? null, code: codeStr });
+        : baseDesc), { fs: baseDesc.fragment?.entryPoint ?? null, code: codeStr, extTexCount: (desc.extTexCount ?? 0) + ownFragTex, noContactShadows: noCs, label: desc.id ?? 'custom' });
       described = {
         layout, vertex: { module, entryPoint: desc.vertexEntry ?? entry[0], buffers: desc.vertexBuffers ?? [] },
         ...(fragment ? { fragment: { module, entryPoint: fragment, ...(fc ? { constants: fc } : null), targets: kind === 'shadow' ? [] : [{ format: kind === 'pick' ? 'r32uint' : 'rgba16float', ...targetExtra }] } } : {}),
@@ -1121,8 +1125,8 @@ export function runAddPass(r, kind, idOrDesc, opts, BLEND, shaderProblem) {
           vertex: { ...described.vertex, module: dMod },
           fragment: { module: dMod, entryPoint: dEp, ...(dfc ? { constants: dfc } : null), targets: [{ format: r.swapFormat, ...targetExtra }] },
         };
-        if (kind === 'render' && desc.traits) directDescribedFn = mkDescFn(directDescribed, dCode);
-        const initDirect = directDescribedFn && passTraits >= 0 ? r._pipes._desc(directDescribedFn, passTraits) : directDescribed;
+        if (kind === 'render' && desc.traits) directDescribedFn = mkDescFn(directDescribed, dCode, true);
+        const initDirect = directDescribedFn && passTraits >= 0 ? r._pipes._desc(directDescribedFn, passTraits, r._pipes._sunVisActive, false, false) : directDescribed;
         const initDFc = initDirect !== directDescribed && initDirect.fragment && baseConsts ? filterStageConstants(initDirect.fragment.module, initDirect.fragment.entryPoint, baseConsts) : undefined;
         const dPipeDesc = initDFc ? { ...initDirect, fragment: { ...initDirect.fragment, constants: initDFc } } : initDirect;
         directPipeline = d.createRenderPipeline(dPipeDesc);
@@ -2124,7 +2128,7 @@ export function getCustomGbufPipeOp(r, c) {
   if (!c._gbufPipeline) {
     if (c.describedFn) {
       const useTraits = Boolean(c.desc?.traits);
-      const gDesc = pipes._desc(c.describedFn, useTraits ? pipes.traits : -1, pipes._sunVisActive, true);
+      const gDesc = pipes._desc(c.describedFn, useTraits ? pipes.traits : -1, pipes._sunVisActive, pipes._contactShadowActive, true);
       const baseConsts = useTraits && pipes.traits >= 0 ? traitConstants(pipes.traits) : null;
       const fc = baseConsts && gDesc.fragment ? filterStageConstants(gDesc.fragment.module, gDesc.fragment.entryPoint, baseConsts) : undefined;
       const pipeDesc = fc ? { ...gDesc, fragment: { ...gDesc.fragment, constants: fc } } : gDesc;
@@ -3188,17 +3192,46 @@ function ensureDomLayoutsOp(r) {
   return l;
 }
 
-/** Unified `@group(3)` bind group combining `lightExt` (0..3) and/or 4-layer DOM `domVis` (4..7). */
+function getContactDepthViewOp(r) {
+  if (r._rt?.odv) return r._rt.odv;
+  if (!r._plain) return null;
+  if (!r._plain.depth && r.device) {
+    const texture = r.device.createTexture({
+      label: 'plain-contact-depth',
+      size: [1, 1, 1],
+      format: 'depth32float',
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+    });
+    r._plain.depth = { texture, view: texture.createView() };
+  }
+  return r._plain.depth?.view ?? null;
+}
+
+/** Synchronize surface-shader contact-shadow active flag with `contactShadows` option and sun elevation (`sunIntensity > 0`). */
+export function syncContactShadowStateOp(r) {
+  const pipes = r?._pipes;
+  if (!pipes) return false;
+  const s = r._settings;
+  const want = Boolean(s.contactShadows && s.aov === 0 && s.environment.sunIntensity > 1e-4);
+  if (Boolean(pipes._contactShadowActive) === want) return false;
+  pipes.setContactShadowActive(want);
+  if (r._world) r._world._contactShadowActive = want;
+  r._invalidateBundles();
+  return true;
+}
+
+/** Unified `@group(3)` bind group combining `lightExt` (0..3), 4-layer DOM `domVis` (4..7), and contact-shadow depth (8). */
 export function getGroup3BgOp(r, lightExtBit) {
   const bg = r._bg, pipes = r._pipes;
   if (!bg || !pipes || !r.device) return null;
   const useLx = Boolean(bg.lightExt && r._lightCookies && !r._lightCookies.disposed && (pipes.traits & lightExtBit));
   const useSv = Boolean(pipes._sunVisActive && r._strands && !r._strands.disposed);
-  if (!useLx && !useSv) return null;
-  if (useLx && !useSv) return getGroup3ForLayoutOp(r, pipes.layouts.lightExt);
-  const l = ensureDomLayoutsOp(r);
-  if (!useLx) return getGroup3ForLayoutOp(r, l.domVis);
-  return getGroup3ForLayoutOp(r, l.lxDomVis) ?? getGroup3ForLayoutOp(r, l.lightExt);
+  const useCs = Boolean(pipes._contactShadowActive);
+  const mode = (useLx ? 1 : 0) | (useSv ? 2 : 0) | (useCs ? 4 : 0);
+  if (!mode) return null;
+  if (useSv) ensureDomLayoutsOp(r);
+  const layout = pipes._ensureGroup3Layout(mode);
+  return layout ? getGroup3ForLayoutOp(r, layout) : null;
 }
 
 /** Resolve a live `@group(3)` bind group matching exact `layout`, keeping the last valid group per layout until its pipelines or resources are gone. */
@@ -3212,38 +3245,51 @@ export function getGroup3ForLayoutOp(r, layout) {
     if (cur) { bg.lightExt = cur; return pipes.rememberGroup3(layout, cur); }
     return pipes.getCachedGroup3(layout);
   }
-  if (layout === l.domVis) {
-    if (!r._strands || r._strands.disposed) { bg.domVis = null; return pipes.rememberGroup3(layout, null); }
-    const domEntries = r._strands.getDomEntries();
-    if (!domEntries) return pipes.getCachedGroup3(layout);
-    if (!bg.domVis || bg._domRef !== r._strands) {
-      bg.domVis = r.device.createBindGroup({ label: 'dom-vis-group3', layout, entries: domEntries });
-      bg._domRef = r._strands;
+  const modeByLayout = [
+    [l.domVis, 2, 'domVis'],
+    [l.lxDomVis, 3, 'lxDomVis'],
+    [l.csVis, 4, 'csVis'],
+    [l.lxCsVis, 5, 'lxCsVis'],
+    [l.domCsVis, 6, 'domCsVis'],
+    [l.lxDomCsVis, 7, 'lxDomCsVis'],
+  ];
+  for (const [known, mode, slot] of modeByLayout) {
+    if (layout !== known) continue;
+    const needLx = (mode & 1) !== 0, needSv = (mode & 2) !== 0, needCs = (mode & 4) !== 0;
+    let lcBg = null, lc = null, domEntries = null, csView = null;
+    if (needLx) {
+      if (!r._lightCookies || r._lightCookies.disposed) { bg[slot] = null; return pipes.rememberGroup3(layout, null); }
+      lc = r._lightCookies; lcBg = lc.getBindGroup?.() ?? bg.lightExt ?? null;
+      if (!lcBg || !lc._lightExtBuf || !lc._pickMaskBuf || !lc._atlasView || !lc._sampler) return pipes.getCachedGroup3(layout);
+      bg.lightExt = lcBg;
     }
-    return pipes.rememberGroup3(layout, bg.domVis);
-  }
-  if (layout === l.lxDomVis) {
-    if (!r._lightCookies || r._lightCookies.disposed || !r._strands || r._strands.disposed) { bg.lxDomVis = null; return pipes.rememberGroup3(layout, null); }
-    const lc = r._lightCookies, lcBg = lc.getBindGroup?.() ?? bg.lightExt ?? null;
-    const domEntries = r._strands.getDomEntries();
-    if (!lcBg || !domEntries || !lc._lightExtBuf || !lc._pickMaskBuf || !lc._atlasView || !lc._sampler) return pipes.getCachedGroup3(layout);
-    bg.lightExt = lcBg;
-    if (!bg.lxDomVis || bg._lxDomRef !== lcBg || bg._domRef !== r._strands) {
-      bg.lxDomVis = r.device.createBindGroup({
-        label: 'lx-dom-vis-group3',
-        layout,
-        entries: [
+    if (needSv) {
+      if (!r._strands || r._strands.disposed) { bg[slot] = null; return pipes.rememberGroup3(layout, null); }
+      domEntries = r._strands.getDomEntries();
+      if (!domEntries) return pipes.getCachedGroup3(layout);
+    }
+    if (needCs) {
+      csView = getContactDepthViewOp(r);
+      if (!csView) return pipes.getCachedGroup3(layout);
+    }
+    const cache = (bg._g3Refs ??= {});
+    const prev = cache[slot];
+    if (!bg[slot] || prev?.lc !== lcBg || prev?.sv !== (needSv ? r._strands : null) || prev?.cs !== csView) {
+      const entries = [];
+      if (needLx) {
+        entries.push(
           { binding: 0, resource: { buffer: lc._lightExtBuf } },
           { binding: 1, resource: { buffer: lc._pickMaskBuf } },
           { binding: 2, resource: lc._atlasView },
           { binding: 3, resource: lc._sampler },
-          ...domEntries,
-        ],
-      });
-      bg._lxDomRef = lcBg;
-      bg._domRef = r._strands;
+        );
+      }
+      if (needSv) entries.push(...domEntries);
+      if (needCs) entries.push({ binding: 8, resource: csView });
+      bg[slot] = r.device.createBindGroup({ label: `${slot}-group3`, layout, entries });
+      cache[slot] = { lc: lcBg, sv: needSv ? r._strands : null, cs: csView };
     }
-    return pipes.rememberGroup3(layout, bg.lxDomVis);
+    return pipes.rememberGroup3(layout, bg[slot]);
   }
   return pipes.getCachedGroup3(layout);
 }
@@ -3279,9 +3325,8 @@ async function syncSunVisStateOp(r) {
   if (wantDom) ensureDomLayoutsOp(r);
   r._pipes.setSunVisActive(wantDom);
   if (r._bg && (!r._strands || r._strands.disposed)) {
-    r._bg.domVis = r._bg.lxDomVis = null;
-    r._pipes.rememberGroup3(r._pipes.layouts.domVis, null);
-    r._pipes.rememberGroup3(r._pipes.layouts.lxDomVis, null);
+    r._bg.domVis = r._bg.lxDomVis = r._bg.domCsVis = r._bg.lxDomCsVis = null;
+    for (const ln of ['domVis', 'lxDomVis', 'domCsVis', 'lxDomCsVis']) r._pipes.rememberGroup3(r._pipes.layouts[ln], null);
   }
   syncFieldExtGroupsOp(r);
   r._invalidateBundles();
@@ -3450,6 +3495,7 @@ export function bindSceneOp(r, hdrFrameMod) {
     hdrFrameMod.bindHdrGroups(r, { g, part, frame, materials, ext, main, xA, xN, xO, lights, matrices, envSrc, sun, local, bg });
   }
   r._bg = bg;
+  for (const ln of ['csVis', 'lxCsVis', 'domCsVis', 'lxDomCsVis']) r._pipes.rememberGroup3(r._pipes.layouts[ln], null);
   if (bg.lightExt) r._pipes.rememberGroup3(r._pipes.layouts.lightExt, bg.lightExt);
   r._invalidateBundles();
 }
@@ -3526,7 +3572,7 @@ export async function bootRendererOp(r, loadHdrFrame, textureSlots) {
   const pipes = r._makePipes();
   pipes.setGbufActive(Boolean(r._wantSurfaceGbuf?.()));
   const prewarm = (r.opts.prewarmPipelines ?? []).filter((k) => pipes.hasKnownName(k));
-  const eagerHdr = Boolean(s.ssao || s.ssgi || s.ssr || r._wantSsrVndf?.() || s.taa || s.contactShadows || r.opts?.edgeSmoothing || s.aov !== 0 || (r.opts.environment != null && s.environment.bloomStrength > 0.001));
+  const eagerHdr = Boolean(s.ssao || s.ssgi || s.ssr || r._wantSsrVndf?.() || s.taa || (s.contactShadows && s.environment.sunIntensity > 1e-4) || r.opts?.edgeSmoothing || s.aov !== 0 || (r.opts.environment != null && s.environment.bloomStrength > 0.001));
   const [baker] = await Promise.all([
     baking,
     eagerHdr ? loadHdrFrame() : null,
@@ -3910,8 +3956,10 @@ export function runSetSceneOp(r, input, { asScene, normalizeEnvironment, loadHdr
     return Promise.resolve(r._recovery);
   }
   r._world?.dispose(); r._strands?.destroy?.(); r._strands = r._strandsLoading = null; r._pipes?.setSunVisActive?.(false);
-  if (r._bg) r._bg.domVis = r._bg.lxDomVis = null;
-  if (r._pipes) { r._pipes.rememberGroup3(r._pipes.layouts.domVis, null); r._pipes.rememberGroup3(r._pipes.layouts.lxDomVis, null); }
+  if (r._bg) r._bg.domVis = r._bg.lxDomVis = r._bg.domCsVis = r._bg.lxDomCsVis = null;
+  if (r._pipes) {
+    for (const ln of ['domVis', 'lxDomVis', 'domCsVis', 'lxDomCsVis']) r._pipes.rememberGroup3(r._pipes.layouts[ln], null);
+  }
   r._textures.restart(); r._invalidateBundles();
   r._resetOrigin(r.opts.floatingOrigin?.update ? r.opts.floatingOrigin : { sectorSize: r._floatingOrigin.sectorSize });
   r._prevViewProj64 = null;
@@ -3921,6 +3969,7 @@ export function runSetSceneOp(r, input, { asScene, normalizeEnvironment, loadHdr
   const wantStencil = r._worldNeedsStencil();
   r._ensureStencilFormat(wantStencil);
   r._applyEnvironment(env); r.setLights(scene.lights);
+  syncContactShadowStateOp(r);
   const lxWait = prepLightExtOp(r);
   r._world.traits = r._computeSceneTraits(r._world);
   r._pipes.traits = r._world.traits;
@@ -4097,7 +4146,9 @@ export function writeFrameOp(r, cam, time, viewport, rttTarget) {
   ], 48);
   const wetH = r._oceanIfft?.shoreWetness ?? 0;
   const wetBits = wetH > 0.001 ? ((1 << 27) | ((clamp(Math.round(wetH / 0.2), 1, 15) & 15) << 28)) : 0;
-  u[96] = ENV_MODES[e.preset]; u[97] = s.aov; u[98] = s.lights.length; u[99] = ((r._frame & 0x003fffff) | (r._hdrCanvas ? (1 << 22) : 0) | (bgCol ? (1 << 23) : 0) | ((r._toneMode & 3) << 24) | ((s.contactShadows || vsmOn) && smooth ? (1 << 26) : 0) | wetBits) >>> 0;
+  const csSurfBit = r._contactShadowBitReady ? (1 << 21) : 0;
+  const vsmCompBit = vsmOn && smooth && !r._aside ? (1 << 26) : 0;
+  u[96] = ENV_MODES[e.preset]; u[97] = s.aov; u[98] = s.lights.length; u[99] = ((r._frame & 0x001fffff) | csSurfBit | (r._hdrCanvas ? (1 << 22) : 0) | (bgCol ? (1 << 23) : 0) | ((r._toneMode & 3) << 24) | vsmCompBit | wetBits) >>> 0;
   for (let k = 0; k < 3; k++) {
     const b = e.softboxes[k], o = 100 + k * 8;
     f.set(b ? [...b.dir, b.intensity, ...b.color, b.width] : [0, 1, 0, 0, 0, 0, 0, 0.28], o);

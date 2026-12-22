@@ -521,6 +521,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     if (opsMod?.injectLightmapWgsl) p.setLightmapInjector(opsMod.injectLightmapWgsl);
     if (this._lightCookiesMod?.injectLightExtWgsl) p.setLightExtInjector(this._lightCookiesMod.injectLightExtWgsl);
     if (this._strandsMod?.injectSunVisWgsl) { p.setSunVisInjector(this._strandsMod.injectSunVisWgsl); if (this._strands?.hasDomCasters) p.setSunVisActive(true); }
+    if (this._settings.contactShadows && this._settings.aov === 0 && this._settings.environment.sunIntensity > 1e-4) p.setContactShadowActive(true);
     return p;
   }
 
@@ -570,6 +571,11 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     if (name === 'ssr') {
       this._syncGbufState();
       if (!enabled && this._pipes) { this._ensureOptionalTargets(); this._bind(); }
+    }
+    if (name === 'contactShadows' && !enabled && this._pipes) {
+      this._pipes.setContactShadowActive?.(false);
+      if (this._world) this._world._contactShadowActive = false;
+      this._invalidateBundles();
     }
     const post = !enabled || !this._pipes ? Promise.resolve() : this._hdr('runSetPost', name);
     return this._rebuildReady ? this._rebuildReady.then(() => post) : post;
@@ -621,7 +627,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     const s = this._settings, e = s.environment;
     const visNeedsHdr = this._visProviders.size > 0 && (s.msaa > 1 || this._activeVisProviders().some((p) => !p.supportsDirectSwapchain));
     return Boolean(
-      s.ssao || s.ssgi || s.ssr || this._wantSsrVndf() || s.taa || s.contactShadows || this.opts?.edgeSmoothing || (checkBloom && e.bloomStrength > 0.001)
+      s.ssao || s.ssgi || s.ssr || this._wantSsrVndf() || s.taa || (s.contactShadows && e.sunIntensity > 1e-4) || this.opts?.edgeSmoothing || (checkBloom && e.bloomStrength > 0.001)
       || s.aov !== 0 || this._hasHdrRenderPass() || visNeedsHdr || this._drsScale < 0.999
       || this._preLightingHook || this._motionRequests > 0 || this._ext?.needsHdr || this._oceanIfft || this._worldPasses?.vsmActive || this._worldPasses?.rvtActive || Boolean(this._selectionIds?.size) || this._worldHasSsss() || Boolean(this._strands?.hasActive) || (this._preSkinActive && Boolean(this._world?.skinned?.length))
     );
@@ -737,6 +743,13 @@ export class WebGpuCinemaRenderer extends SceneEdits {
   }
 
   _freeTargets() {
+    if (this._pipes) {
+      for (const ln of ['csVis', 'lxCsVis', 'domCsVis', 'lxDomCsVis']) {
+        this._pipes.rememberGroup3?.(this._pipes.layouts?.[ln], null);
+        if (this._bg) this._bg[ln] = null;
+      }
+      if (this._bg?._g3Refs) for (const ln of ['csVis', 'lxCsVis', 'domCsVis', 'lxDomCsVis']) delete this._bg._g3Refs[ln];
+    }
     destroyAll(Object.values(this._rt)); this._rt = {};
     for (const entry of this._rttDepths) entry.texture.destroy();
     this._rttDepths.length = 0;
@@ -914,7 +927,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     const rttTex = opts.targetTexture && typeof opts.targetTexture.createView === 'function' ? opts.targetTexture : null;
     const opaqueHdr = this._aside && opts.opaqueOnly === true && rttTex?.format === 'rgba16float' && !msaa && !this._stencilActive;
     const useDirectRtt = Boolean(rttTex && (
-      opaqueHdr || (!seeThrough && !custom.length && w.scatter.every((sc) => !sc.uniformGroup && DIRECT_SCATTER_RE.test(sc.pipe)) && !s.ssao && !s.ssgi && !s.ssr && !s.taa && !s.contactShadows && !this.opts?.edgeSmoothing && e.bloomStrength <= 0.001 && s.aov === 0
+      opaqueHdr || (!seeThrough && !custom.length && w.scatter.every((sc) => !sc.uniformGroup && DIRECT_SCATTER_RE.test(sc.pipe)) && !s.ssao && !s.ssgi && !s.ssr && !s.taa && !(s.contactShadows && e.sunIntensity > 1e-4) && !this.opts?.edgeSmoothing && e.bloomStrength <= 0.001 && s.aov === 0
         && lists.main.every((it) => !it.sk && !it.uniforms && !it.back && DIRECT_PIPE_RE.test(it.pipe)))
       || !hdrFrameMod || !this._rt.h || !lists.main.every((it) => !PBR_BASE_RE.test(it.pipe) || this._pipes.use(it.pipe))
     ));
@@ -948,6 +961,13 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     if (wantGpuCull) this._ensureCuller();
 
     const prevPart = this._part;
+    opsMod?.syncContactShadowStateOp(this);
+    this._contactShadowBitReady = Boolean(
+      !direct && !useDirectRtt && !this._aside && !viewport && !prevPart
+      && s.contactShadows && smooth && e.sunIntensity > 1e-4
+      && this._pipes?._contactShadowActive
+      && hdrFrameMod?.isContactEarlyDepthReady?.(this, lists, ZPRE_MAP),
+    );
     const eye = this._writeFrame(camera, time, viewport, useDirectRtt ? null : (rttTex ?? viewport));
     if (this._hasLightExt && this._lightCookies) {
       const prevLx = this._bg.lightExt;

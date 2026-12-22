@@ -374,23 +374,36 @@ test('5. GE-026 & GE-054: device sampled-texture limit request, unified extTexSp
   await settle(r, 2);
   assert.deepEqual(log.errors, [], `zero fake-gpu errors when toggling LightExt + DOM with 1 ext field texture: ${log.errors.join('; ')}`);
 
-  // Now verify 2-texture material reports overflow clearly via resolveExtTexSpecs AND fails buildFieldPipelines cleanly instead of compiling broken clamped WGSL!
+  // Plan §1.4 rule 2: 2-texture material + LightExt + DOM (12+2+1+2 = 17 > 16) sheds optional lamp patterns instead of dropping the material's shader!
   const twoTexMat = defineMaterial((f) => ({
     color: f.sampleTexture(f.uv, { texture: 'a' }).xyz.add(f.sampleTexture(f.uv, { texture: 'b' }).xyz),
     roughness: 0.5,
   }), { id: 'two-ext-tex', textures: { a: { dimension: '2d' }, b: { dimension: '2d' } } });
-  const resolved = resolveExtTexSpecs(r._world, twoTexMat.fieldGraph, 'two-ext-tex');
-  assert.equal(resolved.length, 1);
-  assert.deepEqual(resolved._overflow?.dropped, ['b']);
+  const resolvedTwo = resolveExtTexSpecs(r._world, twoTexMat.fieldGraph, 'two-ext-tex');
+  assert.equal(resolvedTwo.length, 2, 'sheds optional lamp patterns to keep all 2 material textures on a 16-slot card');
+  assert.deepEqual(resolvedTwo._droppedFeatures, ['lamp patterns']);
+
+  // Now verify a 5-texture material (> 16 - 12 = 4, impossible even after shedding all optional features) reports overflow clearly via resolveExtTexSpecs AND fails buildFieldPipelines cleanly instead of compiling broken clamped WGSL!
+  const fiveTexMat = defineMaterial((f) => ({
+    color: f.sampleTexture(f.uv, { texture: 'a' }).xyz
+      .add(f.sampleTexture(f.uv, { texture: 'b' }).xyz)
+      .add(f.sampleTexture(f.uv, { texture: 'c' }).xyz)
+      .add(f.sampleTexture(f.uv, { texture: 'd' }).xyz)
+      .add(f.sampleTexture(f.uv, { texture: 'e' }).xyz),
+    roughness: 0.5,
+  }), { id: 'five-ext-tex', textures: { a: { dimension: '2d' }, b: { dimension: '2d' }, c: { dimension: '2d' }, d: { dimension: '2d' }, e: { dimension: '2d' } } });
+  const resolved = resolveExtTexSpecs(r._world, fiveTexMat.fieldGraph, 'five-ext-tex');
+  assert.equal(resolved.length, 4);
+  assert.deepEqual(resolved._overflow?.dropped, ['e']);
 
   const errs = [];
   const origErr = console.error;
   console.error = (...a) => errs.push(a.join(' '));
   try {
-    const made = r._pipes.field(twoTexMat.fieldGraph, 'mesh', 'two-ext-tex', () => {});
+    const made = r._pipes.field(fiveTexMat.fieldGraph, 'mesh', 'five-ext-tex', () => {});
     await made.ready;
     assert.equal(made.broken, true, 'GE-026: buildFieldPipelines fails cleanly instead of compiling clamped WGSL referencing dropped texture');
-    assert.ok(errs.some((e) => e.includes('b') && e.includes('12 core PBR')), 'overflow failure names dropped texture & reserving features');
+    assert.ok(errs.some((e) => e.includes('e') && e.includes('12 core PBR')), 'overflow failure names dropped texture & reserving features');
   } finally {
     console.error = origErr;
   }
