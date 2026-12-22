@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Scene snapshots retain scatter visibility masks independently of shadow masks (`layerMask` and `shadowLayerMask`).
+- React now forwards `shadowRefreshMs` directly to the viewer without leaking it onto HTML.
+- Animated skins now preserve cached sun and local shadow passes when their visible meshes cast no shadows. Shared palettes refresh only the layers of visible casters.
+- Single-cascade WebGPU shadows accept an optional moving `shadowBounds.focus` tuple of ground X, ground Z and fade radius, plus a static `shadowBounds.landscape` outer cascade that reuses cached depth across camera motion, near caster edits and focus changes.
+- WebGPU spot and point lights now retain their depth maps when only objects outside their shadow layers move. Changing a caster's layer membership also refreshes the affected depth maps.
+- WebGPU reuses fixed sun and lamp shadow maps between matching opaque reflection captures (`opaqueOnly: true`, linear HDR `rgba16float`, 1x MSAA, no stencil) and the main view, caches alternating RTT depth attachments, amortizes moving casters with `shadowRefreshMs`, and skips repeated frustum tests on unchanged static lamps.
 - Corrected WebGPU sun shadow receiver depth gradients for inverted texture Y and clip-to-UV scaling, and retained a minimum filter footprint on close blockers.
 - WebGPU opaque depth prepass and selection-mask passes now apply the dynamic render scale viewport, and TAAU/SGSR2 copy complete `depth32float` subresources (expiring invalid depth history cleanly).
 - WebGPU scatter layers now follow floating-origin changes alongside ordinary meshes. Culling, shadows, picking and partial updates use the same rebased positions.

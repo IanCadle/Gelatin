@@ -73,6 +73,8 @@ export interface GelatinCanvasProps {
   grid?: boolean | Record<string, unknown>;
   forceBaseline?: boolean;
   gpuCull?: boolean;
+  /** Minimum interval for fixed sun map updates from moving objects. Default 0. */
+  shadowRefreshMs?: number;
   recoveryBackoffMs?: number;
   maxFieldPipelines?: number;
   onDeviceLostPermanent?: (info: { reason?: string; message?: string; attempts?: number }) => void;

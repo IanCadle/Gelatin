@@ -533,6 +533,8 @@ export async function loadSceneSnapshot(arrayBufferOrUint8, opts = {}) {
       count: sl.count | 0,
       boundsRadius: sl.boundsRadius ?? 1,
       maxDistance: sl.maxDistance ?? 0,
+      ...(sl.layerMask != null ? { layerMask: sl.layerMask } : {}),
+      ...(sl.shadowLayerMask != null ? { shadowLayerMask: sl.shadowLayerMask } : {}),
       castShadow: sl.castShadow !== false,
       visible: sl.visible !== false,
     });

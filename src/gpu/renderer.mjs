@@ -7,7 +7,7 @@ import { asScene, SceneEdits } from './live-scene.mjs';
 import { homeOf } from './scene-records.mjs';
 import { MAX_LOCAL_SHADOWS, MAX_UNIFORM_LIGHTS } from './light-pack.mjs';
 import { bindPipelineGroups23, BLEND, hasCustomRenderState, Pipelines, shaderProblem } from './pipelines.mjs';
-import { traitBits, traitConstants } from './pbr-include.mjs';
+import { FIXED_SUN_BIT, traitBits, traitConstants } from './pbr-include.mjs';
 import { AOV_MODES, CLUSTER_COUNT, CLUSTER_MAX_LIGHTS, CULL_UNIFORM_BYTES, FRAME_UNIFORM_BYTES } from './shaders-core.mjs';
 
 let hdrFrameMod = null, hdrFrameProm = null, opsMod = null, opsProm = null;
@@ -29,7 +29,7 @@ const EMPTY_ARR = Object.freeze([]);
 const ZPRE_MAP = { pO: 'zPreO', pOCW: 'zPreOCW', pD: 'zPreD', pDCW: 'zPreD' };
 
 const TONE_MODES = { agx: 0, 'pbr-neutral': 1, pbrNeutral: 1, none: 2, extended: 2 };
-const KNOWN_OPTIONS = /* @__PURE__ */ new Set('shadowSize environment antialias powerPreference extraFieldMaterials msaa ssao ssgi ssr taa shadows pbrTexSize pbrLayers preserveDrawingBuffer prewarmPipelines gpu alphaMode width height onDeviceLost onDeviceRestored onDeviceLostPermanent onNeedsFrame onWarning forceBaseline gpuCull recoveryBackoffMs maxFieldPipelines toneMapping autoExposure taau xegtao froxelFog gi pathTrace decals areaLights dof reflectionProbes ssrVndf preSkin style oceanIfft wboit preLightingHook localShadowAtlas cameraExposure contactShadows rvt atmosphere floatingOrigin swRaster timestampQueries trackVram stencil'.split(' '));
+const KNOWN_OPTIONS = /* @__PURE__ */ new Set('shadowSize environment antialias powerPreference extraFieldMaterials msaa ssao ssgi ssr taa shadows pbrTexSize pbrLayers preserveDrawingBuffer prewarmPipelines gpu alphaMode width height onDeviceLost onDeviceRestored onDeviceLostPermanent onNeedsFrame onWarning forceBaseline gpuCull recoveryBackoffMs maxFieldPipelines toneMapping autoExposure taau xegtao froxelFog gi pathTrace decals areaLights dof reflectionProbes ssrVndf preSkin style oceanIfft wboit preLightingHook localShadowAtlas cameraExposure contactShadows rvt atmosphere floatingOrigin swRaster timestampQueries shadowRefreshMs trackVram stencil'.split(' '));
 
 const destroyAll = (list) => { for (const x of list) x?.destroy?.(); };
 const hasBlend = (l) => Boolean(l && ((l.blending && l.blending !== 'normal') || l.blend));
@@ -121,7 +121,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     this._sunShadowDirty = true; this._sunShadowInvalid = true; this._localShadowInvalid = true; this._staticSunCount = 0;
     this._lastSunMat0 = new Float32Array(16); this._lastSunMat1 = new Float32Array(16); this._lastSunDir = new Float32Array(3);
     this._lastShadowVer = -1; this._lastShadowSize = 0; this._depthInDv = false;
-    this._rttDepth = null; this._rttDepthView = null;
+    this._rttDepths = [];
     this._enabledFeatures = [];
     this._depthRequests = 0; this._hasDepth = false; this._lastDepthW = 0; this._lastDepthH = 0; this._taaReset = true; this._taaIndex = 0;
     this._time = this._prevTime = this._inFlight = 0; this._benchmarking = false; this._camera = this._lastPose = this._lastSubmitDone = null;
@@ -150,7 +150,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     this._sunMatrices = [new Float32Array(16), new Float32Array(16)]; this._sunPlanes = [new Float32Array(24), new Float32Array(24)];
     this._activeSunCascades = 2;
     this._frustum = new Float32Array(24);
-    this._times = new FrameTimes(); this._readingBack = this._aside = false; this._asideExclude = null;
+    this._times = new FrameTimes(); this._readingBack = this._aside = this._shareRttShadows = false; this._asideExclude = null;
     this._vramLedger = null;
     this._counts = { cpuSubmitMs: 0, drawCalls: 0, triangles: 0, culledInstances: 0 };
     this._cacheRegistry = new Set();
@@ -514,7 +514,8 @@ export class WebGpuCinemaRenderer extends SceneEdits {
 
   _computeSceneTraits(w, e = this._settings.environment, s = this._settings, hdri = Boolean(this._hdri?.isActive || e.hdri), shadow = s.shadows ? e.shadowStrength : 0, clip = this._hasClip(w)) {
     const st = e.preset === 'studio';
-    return ((w?.traits ?? 0) & ~(CLIP_BIT | LIGHT_EXT_BIT)) | (clip ? CLIP_BIT : 0) | (this._hasLightExt && this._lightCookies?.hasActive ? LIGHT_EXT_BIT : 0) | (st ? 1 : 2) | (st && e.softboxes.some((b) => b?.intensity > 0) ? 4 : 0)
+    const fixedSun = Boolean(e.shadowBounds && (e.shadowBounds.focus?.[2] > 0 || e.shadowBounds.landscape));
+    return ((w?.traits ?? 0) & ~(CLIP_BIT | LIGHT_EXT_BIT | FIXED_SUN_BIT)) | (clip ? CLIP_BIT : 0) | (this._hasLightExt && this._lightCookies?.hasActive ? LIGHT_EXT_BIT : 0) | (fixedSun ? FIXED_SUN_BIT : 0) | (st ? 1 : 2) | (st && e.softboxes.some((b) => b?.intensity > 0) ? 4 : 0)
       | (hdri ? 8 : 0) | (e.cloudCoverage > 0 ? 16 : 0) | (e.fogDensity > 0 ? 32 : 0) | (shadow > 0 ? 64 : 0) | (s.lights.length > 0 ? 128 : 0)
       | (s.lights.length > MAX_UNIFORM_LIGHTS ? 256 : 0) | (this._localShadows > 0 || s.lights.some((l) => l?.castShadow) ? 512 : 0) | (s.aov !== 0 ? 1024 : 0) | (this._worldPasses?.ddgiActive ? DDGI_TRAIT_BIT : 0);
   }
@@ -641,7 +642,8 @@ export class WebGpuCinemaRenderer extends SceneEdits {
 
   _freeTargets() {
     destroyAll(Object.values(this._rt)); this._rt = {};
-    this._rttDepth?.destroy(); this._rttDepth = this._rttDepthView = null;
+    for (const entry of this._rttDepths) entry.texture.destroy();
+    this._rttDepths.length = 0;
     this._lastDepthW = this._lastDepthH = 0;
   }
 
@@ -804,8 +806,9 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     const transWritesDepth = lists.water.length > 0 || custom.some((c) => c.stage === 'transparent' && c.depthWrite) || (seeThrough && this._pipes?.depthOnlyBundles === false);
     const direct = this._canUseDirectPath(lists, custom, opts, viewport);
     const rttTex = opts.targetTexture && typeof opts.targetTexture.createView === 'function' ? opts.targetTexture : null;
+    const opaqueHdr = this._aside && opts.opaqueOnly === true && rttTex?.format === 'rgba16float' && !msaa && !this._stencilActive;
     const useDirectRtt = Boolean(rttTex && (
-      (!seeThrough && !custom.length && !w.scatter.length && !s.ssao && !s.ssgi && !s.ssr && !s.taa && e.bloomStrength <= 0.001 && s.aov === 0
+      opaqueHdr || (!seeThrough && !custom.length && !w.scatter.length && !s.ssao && !s.ssgi && !s.ssr && !s.taa && e.bloomStrength <= 0.001 && s.aov === 0
         && lists.main.every((it) => !it.sk && !it.uniforms && !it.back && DIRECT_PIPE_RE.test(it.pipe)))
       || !hdrFrameMod || !this._rt.h || !lists.main.every((it) => !PBR_BASE_RE.test(it.pipe) || this._pipes.use(it.pipe))
     ));
@@ -881,11 +884,11 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     if (this._preSkinActive && this._preSkin && !this._aside) this._preSkin.syncNewSlots(enc);
     opsMod?.runScatterAndClusterOp(this, enc, eye, w, s, pipes, bg, MAX_UNIFORM_LIGHTS, CLUSTER_COUNT);
 
-    const wantZPrepass = Boolean(!direct && hdrFrameMod?.prepZPrepass(this, lists, MAX_UNIFORM_LIGHTS, ZPRE_MAP));
+    const wantZPrepass = Boolean(!direct && !opaqueHdr && hdrFrameMod?.prepZPrepass(this, lists, MAX_UNIFORM_LIGHTS, ZPRE_MAP));
 
     // Automatic GPU frustum + Hi-Z culling for large instance counts (>= 512) or heavy scenes (>= 250k tris) — async pipeline warm prevents sync stalls!
     let useGpuCull = false;
-    if (wantGpuCull && this._culler && lists.main.length > 0) {
+    if (!opaqueHdr && wantGpuCull && this._culler && lists.main.length > 0) {
       if (w.cullDirty) { this._culler.syncBatches(lists.main, w.instances.buffer); w.cullDirty = false; }
       const cConsts = pipes.traits >= 0 ? traitConstants(pipes.traits) : null;
       if (this._culler.batches.length > 0 && this._culler.warmAndReady(direct, cConsts, pipes.traits, !wantZPrepass)) {
@@ -901,9 +904,16 @@ export class WebGpuCinemaRenderer extends SceneEdits {
 
     if (this._hasSunCasters && this._sunShadowDirty && !this._worldPasses?.vsmActive) {
       const sunCount = Math.min(this._sunSlices.length, Math.max(1, this._activeSunCascades));
-      for (let k = 0; k < sunCount; k++) calls += this._drawShadow(enc, k, this._sunSlices[k], ctx);
-      const allReady = lists.shadow.every((it) => Boolean((this._preSkinActive && it.sk && this._preSkin?.outCur) || pipes.use(this.hasClipPlanes && CLIP_SH_RE.test(it.pipe) ? `${it.pipe}Clip` : it.pipe))) && w.scatter.every((sc) => sc.hidden || !sc.shadow || Boolean(pipes.use(sc.shadow)));
-      if (allReady && !this._aside) {
+      for (let k = 0; k < sunCount; k++) {
+        if (k === 1 && this._reuseLandscape) continue;
+        if (k === 1) this._bakedLandscape = null;
+        calls += this._drawShadow(enc, k, this._sunSlices[k], ctx);
+      }
+      const clipShadows = this.hasClipPlanes;
+      const allReady = lists.shadow.every((it) => Boolean((this._preSkinActive && it.sk && this._preSkin?.outCur) || pipes.use(clipShadows && CLIP_SH_RE.test(it.pipe) ? `${it.pipe}Clip` : it.pipe))) && w.scatter.every((sc) => sc.hidden || !sc.shadow || Boolean(pipes.use(sc.shadow)));
+      if (allReady && (!this._aside || this._shareRttShadows)) {
+        this._bakedLandscape = sunCount === 2 ? e.shadowBounds?.landscape : null;
+        this._bakedLandscapeView = this._sunSlices[1];
         this._lastSunMat0.set(this._sunMatrices[0]);
         this._lastSunMat1.set(this._sunMatrices[1]);
         this._lastSunDir.set(e.sunDir);
@@ -950,7 +960,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
 
     const clearValue = { r: 0, g: 0, b: 0, a: 0 };
     if (useDirectRtt) {
-      calls += opsMod.drawToRtt(this, enc, rttTex, lists, opts, clearValue);
+      calls += opsMod.drawToRtt(this, enc, rttTex, lists, opts, clearValue, opaqueHdr);
     } else if (direct || !hdrFrameMod || !rt.h || !pipes.described.comp) {
       // Direct-to-swapchain fast path: skips rgba16float HDR target + composite pass (supports VisBuffer #102 & direct scatter P-12)!
       if (!direct && (!hdrFrameMod || !pipes.described.comp)) this._kickHdr(seeThrough);

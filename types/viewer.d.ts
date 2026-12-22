@@ -427,6 +427,8 @@ export interface MountViewerOptions {
   forceBaseline?: boolean;
   /** Force GPU compute frustum/Hi-Z culling + `drawIndexedIndirect`. */
   gpuCull?: boolean;
+  /** Minimum interval for fixed sun map updates from moving objects. Default 0. */
+  shadowRefreshMs?: number;
   /** Exponential-backoff delays (ms) for TDR device-loss recovery. */
   recoveryBackoffMs?: readonly number[];
   /** Maximum cached custom field pipelines before LRU eviction. */

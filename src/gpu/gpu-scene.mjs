@@ -751,7 +751,7 @@ export class GpuScene extends LiveScene {
       const inst = this.instances, f = inst.f32, slot = r.slot, off = slot * INST, rte = this.rteOrigin;
       f[off + 3] = x - rte[0]; f[off + 7] = y - rte[1]; f[off + 11] = z - rte[2];
       inst.dirtyWords[slot >> 11] |= 1 << ((slot >> 6) & 31); inst.dirtyAny = true;
-      if (r.visible && r.castShadow) { const o = r.center, q = r.radius; this.growShadowBox(o[0] - q, o[1] - q, o[2] - q, o[0] + q, o[1] + q, o[2] + q); }
+      if (r.visible && r.castShadow) { const o = r.center, q = r.radius; this.growShadowBox(o[0] - q, o[1] - q, o[2] - q, o[0] + q, o[1] + q, o[2] + q, r.layerMask); }
       return true;
     }
     return super.movePosOnly(r, x, y, z);
@@ -766,7 +766,7 @@ export class GpuScene extends LiveScene {
       const byId = this.records.byId;
       const slots = new Int32Array(n), p64s = new Array(n), tPos = new Array(n), mats = new Array(n);
       const pageSet = new Set();
-      let allFast = true, hasShadow = false, maxRadius = 0;
+      let allFast = true, hasShadow = false, shadowMask = 0, maxRadius = 0;
       for (let i = 0; i < n; i++) {
         const id = ids[i];
         const r = typeof id === 'string' ? byId.get(id) : null;
@@ -778,8 +778,10 @@ export class GpuScene extends LiveScene {
           r._posOwned = true;
         }
         if (r._idRS && !r.castShadow) r._fastBit = 1;
-        if (r.visible && r.castShadow) {
+        // The cached plan may outlive visibility changes.
+        if (r.castShadow) {
           hasShadow = true;
+          shadowMask |= r.layerMask ?? 1;
           if (r.radius > maxRadius) maxRadius = r.radius;
         }
         slots[i] = r.slot * INST;
@@ -789,7 +791,7 @@ export class GpuScene extends LiveScene {
         pageSet.add(r.slot >> PAGE_SHIFT);
       }
       const dirtyPages = Int32Array.from(pageSet);
-      plan = { ver: this._layoutVer, n, slots, p64s, tPos, mats, dirtyPages, allFast, hasShadow, maxRadius };
+      plan = { ver: this._layoutVer, n, slots, p64s, tPos, mats, dirtyPages, allFast, hasShadow, shadowMask, maxRadius };
       this._posPlans.set(ids, plan);
     }
     if (plan.allFast) {
@@ -846,7 +848,7 @@ export class GpuScene extends LiveScene {
         const dw = inst.dirtyWords, dp = plan.dirtyPages;
         for (let i = 0; i < dp.length; i++) { const p = dp[i]; dw[p >> 5] |= 1 << (p & 31); }
         inst.dirtyAny = true;
-        if (hasShadow) { const q = plan.maxRadius; this.growShadowBox(mnX - q, mnY - q, mnZ - q, mxX + q, mxY + q, mxZ + q); }
+        if (hasShadow) { const q = plan.maxRadius; this.growShadowBox(mnX - q, mnY - q, mnZ - q, mxX + q, mxY + q, mxZ + q, plan.shadowMask); }
       }
       return moved;
     }
