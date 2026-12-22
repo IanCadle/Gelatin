@@ -36,9 +36,9 @@ function row(name, { raw, kb }, limit) {
 // Hygiene guardrails (never override visual quality or runtime speed — keep Gelatin dramatically lighter than Three.js while avoiding byte-golfing).
 console.log('\n=== Whole entries, every export in use, without what they load later ===');
 for (const [name, entry, limit] of [
-  ['@gelatin/engine', 'index', 204], // v4.0 + 5.1 + 5.4: raised 190 -> 200 -> 204 KB (measured 201.02 KB + ~3 KB) for opt-in bandLimit + POM relief (sliced height emitter, pre-shift texture/deriv gradients, Software POM); first download 13.65 KB, WebGPU ball 83.37 KB, WebGL 2 ball 82.20 KB
+  ['@gelatin/engine', 'index', 206], // Stage 4 combined budget (4.2-4.7, measured 204.22 KB + ~1.8 KB per Section 1.6)
   ['@gelatin/engine/viewer', 'viewer/index', 24],
-  ['@gelatin/engine/gpu', 'gpu/index', 87], // Stage 6 combined GPU budget (6.1-6.7, measured ~84.66 KB + ~2.3 KB per Section 1.6)
+  ['@gelatin/engine/gpu', 'gpu/index', 89], // Stage 4 combined GPU budget (4.2-4.7, measured 87.28 KB + ~1.7 KB per Section 1.6)
   ['@gelatin/engine/gltf', 'gltf/index', 55], // v4.0: HDR KTX2, meshopt COLOR, variants, animation_pointer, node_visibility (BasisU/Zstd lazy)
   ['@gelatin/engine/anim', 'anim/index', 28], // v4.0: inertialization, additive layers, bone masks, root motion, DQS, FABRIK
   ['@gelatin/engine/fx', 'fx/index', 24], // v4.0: analytical curl + compaction + depth fade + Sabine/Eyring room reverb + HRTF budget + occlusion
@@ -64,7 +64,7 @@ const r = new ${renderer}(); document.body.append(r.domElement); r.render(s, new
 console.log('\n=== A page with one ball ===');
 const first = await measure(gelatinBall), drawing = {};
 row('gelatin, first download', first, 32);
-for (const [backend, files, limit] of [['WebGPU', /gpu/, 95], ['WebGL 2', /webgl2|software/, 87]]) { // Hygiene guardrails; raised WebGL 2 85 -> 87 KB (measured ~85.18 KB + ~1.8 KB) for Software vertexIrradiance parity (matches 4.7 headroom)
+for (const [backend, files, limit] of [['WebGPU', /gpu/, 95], ['WebGL 2', /webgl2|software/, 87]]) { // Hygiene guardrails; Stage 5 raised WebGL 2 83 -> 85 KB, Stage 7 + 4.7 raised 85 -> 87 KB per §1.6 (Stage 7 baseline sat at 84.83/85 KB; measured 85.47 KB + ~1.5 KB for lazy WebGL 2 + bilinear Software scatterSkyMap parity)
   const all = drawing[backend] = await measure(gelatinBall, files);
   console.log(`      then, to draw with ${backend.padEnd(40)} brotli=${(all.kb - first.kb).toFixed(2).padStart(6)} KB`);
   row(`gelatin, all of it until the ${backend} picture`, all, limit);

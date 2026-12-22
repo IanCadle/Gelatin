@@ -639,6 +639,7 @@ export class LiveScene {
         minDistance: Number.isFinite(ly.minDistance) && ly.minDistance > 0 ? ly.minDistance : 0,
         rangeFromOrigin: !!ly.rangeFromOrigin,
         leafLighting: !!ly.leafLighting,
+        receiveSkyMap: ly.receiveSkyMap !== false,
         /** Where its copies stand, and the scale of the largest. */
         low: [Infinity, Infinity, Infinity], high: [-Infinity, -Infinity, -Infinity], size: 0,
         /** The materials its records name, by place in `scene.materials`. 0 is the layer's own. */

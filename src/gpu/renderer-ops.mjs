@@ -860,10 +860,9 @@ export function drawToRtt(r, enc, to, lists, opts, clearValue, opaqueHdr = false
     if (prevGb) r._pipes._gbufActive = false;
     try {
       calls += r._draw(solid, lists.main, false, null, false, { layerMask: mask });
-      const getG3 = (l) => r._getGroup3ForLayout(l);
       solid.setBindGroup(0, r._bg.mainScene);
       calls += r._drawScatter(solid, (sc) => ((sc.layerMask ?? 1) & mask) ? sc.pipe : null, (sc, p) => {
-        if (!bindPipelineGroups23(solid, r._pipes, p, sc.uniformGroup, r._bg.empty, getG3)) return false;
+        if (!bindPipelineGroups23(solid, r._pipes, p, sc.uniformGroup, r._bg.empty, (l) => r._getGroup3ForLayout(l, sc.receiveSkyMap === false ? { scatterSky: false } : null))) return false;
         solid.setBindGroup(1, sc.drawGroup);
         solid.drawIndexedIndirect(sc.draw, 0);
       });
@@ -875,13 +874,13 @@ export function drawToRtt(r, enc, to, lists, opts, clearValue, opaqueHdr = false
   } else {
     calls += r._draw(solid, lists.main, false, to.format, false, { layerMask: mask });
     if (r._world.scatter.length) {
-      const getG3 = (l) => r._getGroup3ForLayout(l), ex = r._asideExclude;
+      const ex = r._asideExclude;
       solid.setBindGroup(0, r._bg.mainScene);
       let scCalls = 0, curIdxFmt = null;
       for (const sc of r._world.scatter) {
         if (sc.hidden || (ex && ex.has(sc.id)) || (sc.layerMask != null && ((sc.layerMask & mask) === 0))) continue;
         const p = sc.pipe && r._pipes.rtt(sc.pipe, to.format);
-        if (!p || !bindPipelineGroups23(solid, r._pipes, p, sc.uniformGroup, r._bg.empty, getG3)) continue;
+        if (!p || !bindPipelineGroups23(solid, r._pipes, p, sc.uniformGroup, r._bg.empty, (l) => r._getGroup3ForLayout(l, sc.receiveSkyMap === false ? { scatterSky: false } : null))) continue;
         if (!scCalls) { solid.setVertexBuffer(0, r._world.vertexBuffer); solid.setVertexBuffer(1, r._world.extraBuffer); }
         const idxFmt = sc.mesh.indexFormat ?? 'uint32';
         if (idxFmt !== curIdxFmt) { curIdxFmt = idxFmt; solid.setIndexBuffer(idxFmt === 'uint16' ? r._world.indexBuffer16 : r._world.indexBuffer, idxFmt); }
@@ -1278,6 +1277,7 @@ async function replayLiveState(r, { sameDevice = false } = {}) {
   if (r._wantSsrVndf?.()) jobs.push(loadSsrVndfOp(r));
   if (live.clipPlanes) runSetClipPlanes(r, live.clipPlanes);
   if (live.selection?.ids?.length) jobs.push(runSetSelection(r, live.selection.ids, live.selection.opts));
+  if (live.scatterSkyMap && (!sameDevice || !r._scatterSkyGpu)) jobs.push(runSetScatterSkyMap(r, live.scatterSkyMap));
   if (!sameDevice && r._liveTex?.recover) r._liveTex.recover(r.device);
   if (r._planarMirrors) {
     if (!sameDevice || r._planarMirrors.disposed) r._planarMirrors.rebuild();
@@ -1914,7 +1914,7 @@ export function buildTelemetryOp(r, AOV_NAMES, KINDS) {
   const textureB = arraySetBytes(r.pbrBaker) + arraySetBytes(r._textures?.arrays) + arraySetBytes(r._textures?.smallArrays)
     + texBytes(r._hdri?.envTex) + texBytes(r._hdri?.irrTex)
     + texBytes(r._skyBaker?.envTex) + texBytes(r._skyBaker?.irrTex)
-    + texBytes(r._shoreMap?.texture);
+    + texBytes(r._shoreMap?.texture) + texBytes(r._scatterSkyGpu?.texture);
   const geomB = (w?.vertexBuffer?.size ?? 0) + (w?.extraBuffer?.size ?? 0) + (w?.indexBuffer16?.size ?? 0)
     + (w?.indexBuffer?.size ?? 0) + (w?.skinBuffer?.size ?? 0) + (w?.morphBuffer?.size ?? 0);
   let instB = (w?.instances?.buffer?.size ?? 0) + (w?.materials?.buffer?.size ?? 0) + (w?.materialExt?.buffer?.size ?? 0)
@@ -2202,6 +2202,7 @@ export function applyInitOptions(r) {
   if (st && st !== 'pbr') r.setStyle(o.style);
   if (o.cameraExposure) r._extOp('cameraExposure', o.cameraExposure);
   if (o.autoExposure) r.setAutoExposure(o.autoExposure);
+  if (o.scatterSkyMap) r.setScatterSkyMap(o.scatterSkyMap);
   if (r._motionRequests > 0) r._loadOp('_motionPass', '_motionPassLoading', 'loadMotionPassOp');
   if (r._resetPrevInstAll) runResetHistory(r, null);
   else if (r._resetHistoryIds?.size) for (const id of [...r._resetHistoryIds]) runResetHistory(r, id);
@@ -3250,7 +3251,7 @@ export function syncContactShadowStateOp(r) {
   return true;
 }
 
-/** Unified `@group(3)` bind group combining `lightExt` (0..3), 4-layer DOM `domVis` (4..7), contact-shadow depth (8), surface area lights (9..10), `u_decals` (11), and local reflection probes (12..13). */
+/** Unified `@group(3)` bind group combining `lightExt` (0..3), 4-layer DOM `domVis` (4..7), contact-shadow depth (8), surface area lights (9..10), `u_decals` (11), local reflection probes (12..13), and scatter sky map (14..15). */
 export function getGroup3BgOp(r, lightExtBit) {
   const bg = r._bg, pipes = r._pipes;
   if (!bg || !pipes || !r.device) return null;
@@ -3270,11 +3271,11 @@ export function getGroup3BgOp(r, lightExtBit) {
 }
 
 /** Resolve a live `@group(3)` bind group matching exact `layout`, keeping the last valid group per layout until its pipelines or resources are gone. */
-export function getGroup3ForLayoutOp(r, layout) {
+export function getGroup3ForLayoutOp(r, layout, opts = null) {
   const bg = r._bg, pipes = r._pipes;
   if (!layout || !bg || !pipes || !r.device) return null;
   const l = pipes.layouts;
-  const mask = pipes._g3MaskOf?.get(layout) ?? (layout === l.lightExt ? 1 : layout === l.domVis ? 2 : layout === l.lxDomVis ? 3 : layout === l.csVis ? 4 : layout === l.decals ? 32 : layout === l.localProbes ? 64 : 0);
+  const mask = pipes._g3MaskOf?.get(layout) ?? (layout === l.lightExt ? 1 : layout === l.domVis ? 2 : layout === l.lxDomVis ? 3 : layout === l.csVis ? 4 : layout === l.decals ? 32 : layout === l.localProbes ? 64 : layout === l.scatterSky ? 128 : 0);
   if (!mask) return pipes.getCachedGroup3(layout);
   if (mask === 1) {
     if (!r._lightCookies || r._lightCookies.disposed) return pipes.rememberGroup3(layout, null);
@@ -3282,8 +3283,8 @@ export function getGroup3ForLayoutOp(r, layout) {
     if (cur) { bg.lightExt = cur; return pipes.rememberGroup3(layout, cur); }
     return pipes.getCachedGroup3(layout);
   }
-  const needLx = (mask & 1) !== 0, needSv = (mask & 2) !== 0, needCs = (mask & 4) !== 0, needAl = (mask & 8) !== 0, needAlLut = (mask & 16) !== 0, needDc = (mask & 32) !== 0, needLp = (mask & 64) !== 0;
-  let lcBg = null, lc = null, domEntries = null, csView = null, alMgr = null, alEntries = null, dcBuf = null, lpEntries = null, lpView = null, lpBuf = null;
+  const needLx = (mask & 1) !== 0, needSv = (mask & 2) !== 0, needCs = (mask & 4) !== 0, needAl = (mask & 8) !== 0, needAlLut = (mask & 16) !== 0, needDc = (mask & 32) !== 0, needLp = (mask & 64) !== 0, needSsm = (mask & 128) !== 0;
+  let lcBg = null, lc = null, domEntries = null, csView = null, alMgr = null, alEntries = null, dcBuf = null, lpEntries = null, lpView = null, lpBuf = null, ssmView = null, ssmBuf = null;
   if (needLx) {
     if (!r._lightCookies || r._lightCookies.disposed) return pipes.rememberGroup3(layout, null);
     lc = r._lightCookies; lcBg = lc.getBindGroup?.() ?? bg.lightExt ?? null;
@@ -3317,11 +3318,19 @@ export function getGroup3ForLayoutOp(r, layout) {
     lpView = rp.pass.probeEnvView;
     lpBuf = rp.pool.gpuBuffer;
   }
+  const ssmOff = Boolean(needSsm && opts?.scatterSky === false);
+  if (needSsm) {
+    const sg = r._scatterSkyGpu;
+    if (!sg || sg.disposed || !sg.view || !sg.activeUniBuf || !sg.disabledUniBuf) return pipes.rememberGroup3(layout, null);
+    ssmView = sg.view;
+    ssmBuf = ssmOff ? sg.disabledUniBuf : sg.activeUniBuf;
+  }
+  const cacheKey = ssmOff ? (mask | 256) : mask;
   const cache = (bg._g3Map ??= new Map());
-  const prev = cache.get(mask);
+  const prev = cache.get(cacheKey);
   const domRef = needSv ? r._strands : null;
   const alBuf = alMgr?.surfaceBuf ?? null;
-  if (!prev || prev.layout !== layout || prev.lcBg !== lcBg || prev.domRef !== domRef || prev.csView !== csView || prev.alMgr !== alMgr || prev.alBuf !== alBuf || prev.dcBuf !== dcBuf || prev.lpView !== lpView || prev.lpBuf !== lpBuf) {
+  if (!prev || prev.layout !== layout || prev.lcBg !== lcBg || prev.domRef !== domRef || prev.csView !== csView || prev.alMgr !== alMgr || prev.alBuf !== alBuf || prev.dcBuf !== dcBuf || prev.lpView !== lpView || prev.lpBuf !== lpBuf || prev.ssmView !== ssmView || prev.ssmBuf !== ssmBuf) {
     const entries = [];
     if (needLx) {
       entries.push(
@@ -3336,12 +3345,135 @@ export function getGroup3ForLayoutOp(r, layout) {
     if (needAl) entries.push(...alEntries);
     if (needDc) entries.push({ binding: 11, resource: { buffer: dcBuf } });
     if (needLp) entries.push(...lpEntries);
-    const created = r.device.createBindGroup({ label: `g3-bg-m${mask}`, layout, entries });
-    cache.set(mask, { bg: created, layout, lcBg, domRef, csView, alMgr, alBuf, dcBuf, lpView, lpBuf });
+    if (needSsm) {
+      entries.push(
+        { binding: 14, resource: ssmView },
+        { binding: 15, resource: { buffer: ssmBuf } },
+      );
+    }
+    const created = r.device.createBindGroup({ label: `g3-bg-m${mask}${ssmOff ? '-off' : ''}`, layout, entries });
+    cache.set(cacheKey, { bg: created, layout, lcBg, domRef, csView, alMgr, alBuf, dcBuf, lpView, lpBuf, ssmView, ssmBuf });
     if (mask === 2) bg.domVis = created;
     else if (mask === 3) bg.lxDomVis = created;
   }
-  return pipes.rememberGroup3(layout, cache.get(mask).bg);
+  const outBg = cache.get(cacheKey).bg;
+  return ssmOff ? outBg : pipes.rememberGroup3(layout, outBg);
+}
+
+/** Lazy bind/upload/clear for opt-in `@group(3) @binding(14..15)` top-down scatter sky-visibility map. */
+export async function runSetScatterSkyMap(r, map) {
+  if (!r || r.disposed) return null;
+  const clearGpu = () => {
+    if (r._scatterSkyGpu) {
+      r._cacheRegistry?.delete?.(r._scatterSkyGpu);
+      r._scatterSkyGpu.destroy();
+      r._scatterSkyGpu = null;
+    }
+  };
+  if (!map) {
+    clearGpu();
+    r._scatterSkyMap = null;
+    const wasActive = Boolean(r._scatterSkyActive);
+    r._scatterSkyActive = false;
+    if (r._live) r._live.scatterSkyMap = null;
+    if (r._world) r._world._scatterSkyActive = false;
+    if (r._bg?._g3Map) r._bg._g3Map.clear();
+    if (r._pipes) {
+      if (r._pipes._g3Layouts) {
+        for (const [m, lay] of r._pipes._g3Layouts) if (m & 128) r._pipes.rememberGroup3(lay, null);
+      }
+      r._pipes.setScatterSkyActive(false);
+    }
+    if (wasActive && r._world && r._pipes) {
+      syncFieldExtGroupsOp(r);
+      r._invalidateBundles();
+    }
+    r.opts?.onNeedsFrame?.();
+    return null;
+  }
+  const mod = await import('../bake/scatter-sky-map.mjs');
+  if (r.disposed) return null;
+  const norm = mod.normalizeScatterSkyMap(map);
+  if (!norm) {
+    warnOnce('setScatterSkyMap: expected { width, height, bounds: [minX, minZ, maxX, maxZ], data: Uint8Array, strength? }.');
+    return runSetScatterSkyMap(r, null);
+  }
+  r._scatterSkyMap = norm;
+  r._scatterSkyInject = mod.injectScatterSkyMapWgsl;
+  if (r._live) r._live.scatterSkyMap = norm;
+  if (!r.device || r.deviceLost) return norm;
+
+  const d = r.device;
+  clearGpu();
+  const { width: w, height: h, bounds, data, strength } = norm;
+  const texture = d.createTexture({
+    label: 'scatter-sky-map',
+    size: [w, h, 1],
+    format: 'r8unorm',
+    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+  });
+  d.queue.writeTexture({ texture }, data, { bytesPerRow: w, rowsPerImage: h }, [w, h, 1]);
+  const invX = 1 / Math.max(bounds[2] - bounds[0], 1e-6);
+  const invZ = 1 / Math.max(bounds[3] - bounds[1], 1e-6);
+  const activeData = new Float32Array([bounds[0], bounds[1], invX, invZ, strength, 1.0, 0.5 / w, 0.5 / h]);
+  const disabledData = new Float32Array(8);
+  const activeUniBuf = r._buffer(32, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST, activeData, 'scatter-sky-uni-on');
+  const disabledUniBuf = r._buffer(32, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST, disabledData, 'scatter-sky-uni-off');
+  const gpuRes = {
+    texture,
+    view: texture.createView(),
+    activeUniBuf,
+    disabledUniBuf,
+    width: w,
+    height: h,
+    disposed: false,
+    destroy() {
+      if (this.disposed) return;
+      this.disposed = true;
+      try { texture.destroy(); } catch { /* gone with device */ }
+      try { activeUniBuf.destroy(); } catch { /* gone with device */ }
+      try { disabledUniBuf.destroy(); } catch { /* gone with device */ }
+    },
+  };
+  r._scatterSkyGpu = r._registerCache(gpuRes);
+  r._scatterSkyActive = true;
+  if (r._world) r._world._scatterSkyActive = true;
+  if (r._bg?._g3Map) r._bg._g3Map.clear();
+  if (r._pipes) {
+    r._pipes.setScatterSkyInjector(mod.injectScatterSkyMapWgsl);
+    r._pipes.ensureGroup3Layout(128);
+    r._pipes.setScatterSkyActive(true);
+    if (r._world) syncFieldExtGroupsOp(r);
+    r._invalidateBundles();
+    if (r._world?.scatter?.length) {
+      const trim = [], plain = [];
+      const direct = r._canUseDirectPath(r._world.lists, r._working('render'), {}, null);
+      for (const sc of r._world.scatter) {
+        const pk = direct && /^pSc[OCD]$/.test(sc.pipe) ? `${sc.pipe}Direct` : sc.pipe;
+        if (!pk) continue;
+        if (r._pipes.isTrimmable(pk)) trim.push(pk);
+        else plain.push(pk);
+      }
+      const waits = [];
+      if (trim.length) waits.push(r._pipes.ensureTrimmed([...new Set(trim)], r._world.traits));
+      if (plain.length) waits.push(r._pipes.start([...new Set(plain)]));
+      if (waits.length) await Promise.all(waits);
+    }
+  }
+  r.opts?.onNeedsFrame?.();
+  return norm;
+}
+
+/** Lazily bake a top-down sky-visibility map from the active scene and bind it on this renderer. */
+export async function runBakeScatterSkyMap(r, opts = {}) {
+  if (!r || r.disposed) return null;
+  const mod = await import('../bake/scatter-sky-map.mjs');
+  if (r.disposed) return null;
+  const scene = r._world?.scene ?? r._pendingScene ?? { objects: [], scatterLayers: [] };
+  const baked = await mod.bakeScatterSkyMap(scene, opts);
+  if (r.disposed) return baked;
+  await runSetScatterSkyMap(r, baked);
+  return baked;
 }
 
 /** Per-frame sync for surface area lights (re-packs on RTE shift or dirty edits, counts shaded frames). */
@@ -3493,18 +3625,21 @@ export function syncFieldExtGroupsOp(r) {
   const cs = Boolean(pipes._contactShadowActive);
   const al = Boolean(r._areaLightsActive);
   const lp = Boolean(r._localProbesActive && !lx);
-  if (w._lightExtActive === lx && w._sunVisActive === sv && w._contactShadowActive === cs && w._areaLightsActive === al && w._localProbesActive === lp) return false;
+  const ssm = Boolean(r._scatterSkyActive);
+  if (w._lightExtActive === lx && w._sunVisActive === sv && w._contactShadowActive === cs && w._areaLightsActive === al && w._localProbesActive === lp && w._scatterSkyActive === ssm) return false;
   w._lightExtActive = lx;
   w._sunVisActive = sv;
   w._contactShadowActive = cs;
   w._areaLightsActive = al;
   w._localProbesActive = lp;
+  w._scatterSkyActive = ssm;
   pipes.evictFieldExtPipelines();
   const apply = (mod) => {
     if (w.disposed) return;
+    const scMats = new Set(w.scatter.map((s) => s.material));
     for (const m of w.bySource.values()) {
       if (!m?.look?.fieldGraph?.textures) continue;
-      m.extTexSpecs = mod.resolveExtTexSpecs(w, m.look.fieldGraph, m.label);
+      m.extTexSpecs = mod.resolveExtTexSpecs(w, m.look.fieldGraph, m.label, scMats.has(m) ? 'scatter' : 'mesh');
       m.uniformGroup = mod.buildFieldGroup2(w, m);
     }
     for (const s of w.scatter) if (s.material?.look?.fieldGraph?.textures) s.uniformGroup = s.material.uniformGroup;
@@ -3733,6 +3868,7 @@ export async function bootRendererOp(r, loadHdrFrame, textureSlots) {
   r._oceanIfft?.destroy(); r._oceanIfft = null;
   r._shoreMap?.destroy(); r._shoreMap = null;
   r._oceanFallback?.destroy(); r._oceanFallback = null;
+  r._scatterSkyGpu?.destroy?.(); r._scatterSkyGpu = null;
   r._prevInstanceBuf?.destroy?.(); r._prevInstanceBuf = null; r._prevInstanceBytes = 0;
   r._destroyCaches();
   r._liveTex?.destroy?.(); r._liveTex = null;
@@ -3794,10 +3930,10 @@ export function freeRendererOp(r, destroyAll) {
   r._strands?.destroy?.(); r._strands = r._strandsLoading = null;
   r._world?.dispose(); r._textures?.dispose(); r._freeTargets();
   destroyAll([
-    r.pbrBaker, r._hdri, r._hdriFallback, r._oceanIfft, r._shoreMap, r._oceanFallback, r._sunShadow, r._localShadow, r._frameBuffer, r._cascadeBuffer, r._blurBuffer, r._bloomBuffer,
+    r.pbrBaker, r._hdri, r._hdriFallback, r._oceanIfft, r._shoreMap, r._oceanFallback, r._scatterSkyGpu, r._sunShadow, r._localShadow, r._frameBuffer, r._cascadeBuffer, r._blurBuffer, r._bloomBuffer,
     r._lightMatrixBuffer, r._lightBuffer, r._clusterBuffer, r._clusterList, r._pickBuffer, r._ddgiFallbackBuf, r._prevInstanceBuf, ...Object.values(r._plain ?? {}).map((p) => p.texture),
   ]);
-  r._oceanIfft = r._shoreMap = r._oceanFallback = r._prevInstanceBuf = null; r._prevInstanceBytes = 0;
+  r._oceanIfft = r._shoreMap = r._oceanFallback = r._scatterSkyGpu = r._prevInstanceBuf = null; r._prevInstanceBytes = 0;
   r._freeDevice();
 }
 
@@ -4164,6 +4300,7 @@ export function runSetSceneOp(r, input, { asScene, normalizeEnvironment, loadHdr
   try { r._world = r._makeWorld(scene); } catch (e) { r._world = r._makeWorld({ objects: [] }); r._sync(); throw e; }
   r._world._localProbesActive = Boolean(r._localProbesActive);
   r._world._areaLightsActive = Boolean(r._areaLightsActive);
+  r._world._scatterSkyActive = Boolean(r._scatterSkyActive);
   for (const c of [...r._passes.render.values()]) c.desc?.onSceneChanged?.(r._world);
   r._world.motionActive = r._motionRequests > 0 || Boolean(r._settings.taa);
   const wantStencil = r._worldNeedsStencil();
@@ -4201,6 +4338,13 @@ export function runSetSceneOp(r, input, { asScene, normalizeEnvironment, loadHdr
   } else if (owned.has('areaLights')) {
     owned.delete('areaLights');
     sceneWaits.push(r.setAreaLights(r.opts.areaLights ?? null));
+  }
+  if (scene.scatterSkyMap) {
+    sceneWaits.push(runSetScatterSkyMap(r, scene.scatterSkyMap));
+    owned.add('scatterSkyMap');
+  } else if (owned.has('scatterSkyMap')) {
+    owned.delete('scatterSkyMap');
+    sceneWaits.push(runSetScatterSkyMap(r, r.opts.scatterSkyMap ?? null));
   }
   const wantDirectBoot = !r._wantHdr() && !r._working('render').length
     && r._world.scatter.every((sc) => !sc.material.look.fieldGraph?.wgsl)

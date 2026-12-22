@@ -162,7 +162,7 @@ export function createLight(env, cam, time) {
   }
 
   /** p: the point. n: its normal. m: the material. Everything else is what the pixel itself says. */
-  function surface(px, py, pz, nx, ny, nz, m, albedo, rough, metal, coat, ao, glowing, out, ext = null, aov = 0) {
+  function surface(px, py, pz, nx, ny, nz, m, albedo, rough, metal, coat, ao, glowing, out, ext = null, aov = 0, skyVis = 1) {
     const dOn = aov !== 9 ? 1 : 0, sOn = aov !== 8 ? 1 : 0;
     if (m.unlit) { for (let i = 0; i < 3; i++) out[i] = aov === 9 ? 0 : aov === 8 ? albedo[i] : albedo[i] + glowing[i]; return; }
     let vx = isOrtho ? ovx : ex - px, vy = isOrtho ? ovy : ey - py, vz = isOrtho ? ovz : ez - pz;
@@ -302,14 +302,20 @@ export function createLight(env, cam, time) {
     }
     const vi = ext?.vertexIrr;
     if (vi && vi[3] < -0.5) {
-      const skyVis = clamp(-vi[3] - 1, 0, 1);
+      const viSky = clamp(-vi[3] - 1, 0, 1) * skyVis;
       const invPiAmb = 1 / (PI * ambient);
       for (let i = 0; i < 3; i++) {
         const room = max(vi[i], 0) * invPiAmb;
-        e[i] = e[i] * skyVis + room;
-        r0[i] = r0[i] * skyVis + room;
-        if (shM > 0.001) shEnv[i] = shEnv[i] * skyVis + room;
-        if (coat > 0.005) r1[i] = r1[i] * skyVis + room;
+        e[i] = e[i] * viSky + room;
+        r0[i] = r0[i] * viSky + room;
+        if (shM > 0.001) shEnv[i] = shEnv[i] * viSky + room;
+        if (coat > 0.005) r1[i] = r1[i] * viSky + room;
+      }
+    } else if (skyVis !== 1) {
+      for (let i = 0; i < 3; i++) {
+        e[i] *= skyVis; r0[i] *= skyVis;
+        if (shM > 0.001) shEnv[i] *= skyVis;
+        if (coat > 0.005) r1[i] *= skyVis;
       }
     }
     for (let i = 0; i < 3; i++) {

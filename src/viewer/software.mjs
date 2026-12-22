@@ -329,6 +329,15 @@ export function renderSoftware(input, camera = null, opts = {}) {
   const fieldExt = { coatRough: 0.05, coatIor: 1.5, coatNormal: null, thickness: null, specular: 1, sss: 0, sheenColor: null, sheenRough: 0.5, pomShadow: 1, vertexIrr: null };
   const plainExt = { coatNormal: null, vertexIrr: null };
   const vIrrScratch = [0, 0, 0, 0];
+  const sm = opts.scatterSkyMap ?? scene.scatterSkyMap, smB = sm?.data?.length && sm.width > 0 && sm.height > 0 ? sm.bounds : null, smS = smB ? clamp(+(sm.strength ?? 1), 0, 1) : 0;
+  const sampleSky = smS > 1e-4 ? (x, z) => {
+    const w = sm.width | 0, h = sm.height | 0, d = sm.data;
+    const fx = clamp((x - smB[0]) / Math.max(smB[2] - smB[0], 1e-6), 0.5 / w, 1 - 0.5 / w) * w - 0.5;
+    const fy = clamp((z - smB[1]) / Math.max(smB[3] - smB[1], 1e-6), 0.5 / h, 1 - 0.5 / h) * h - 0.5;
+    const x0 = Math.max(0, fx | 0), y0 = Math.max(0, fy | 0), x1 = Math.min(x0 + 1, w - 1), y1 = Math.min(y0 + 1, h - 1), tx = fx - x0, ty = fy - y0;
+    const r0 = d[y0 * w + x0] + (d[y0 * w + x1] - d[y0 * w + x0]) * tx, r1 = d[y1 * w + x0] + (d[y1 * w + x1] - d[y1 * w + x0]) * tx;
+    return 1 + ((r0 + (r1 - r0) * ty) / 255 - 1) * smS;
+  } : null;
   const sampleCcNorm = (item, m, g0, tV, bV, out) => {
     const slot = m.clearcoatNormalTexture;
     const rawU = slot?.texCoord === 1 ? P[UV1] : P[10], rawV = slot?.texCoord === 1 ? P[UV1 + 1] : P[11];
@@ -590,7 +599,8 @@ export function renderSoftware(input, camera = null, opts = {}) {
       if (!ext) ext = plainExt;
       ext.vertexIrr = vIrrScratch;
     }
-    if (mode === 0 || mode === AOV_MODES.diffuse || mode === AOV_MODES.specular) light.surface(px, py, pz, nx, ny, nz, m, albedo, rough, metal, coat, ao, glowing, c, ext, mode);
+    const skyV = copy && sampleSky && item.entry.receiveSkyMap !== false ? sampleSky(px, pz) : 1;
+    if (mode === 0 || mode === AOV_MODES.diffuse || mode === AOV_MODES.specular) light.surface(px, py, pz, nx, ny, nz, m, albedo, rough, metal, coat, ao, glowing, c, ext, mode, skyV);
     else ingredient(mode, albedo, nx, ny, nz, rough, curvature, ao, distance, item.pickId, c);
     return kind === 'blend' ? alpha : 1;
   };
@@ -853,6 +863,7 @@ export class SoftwareRenderer extends FallbackRenderer {
     this.frame = renderSoftware(this.scene, camera, {
       width: this.renderWidth, height: this.renderHeight, aov: this.aovMode, environment: this.environment, time, errors: this._errors, loading,
       toneMapping: this._toneName,
+      scatterSkyMap: this._skyM,
       layerMask: opts?.layerMask ?? camera?.layerMask ?? this._camMask, selectionIds: this._sel, selectionOpts: this._selOpts,
     });
     this._drawn(started, 1, this.frame.stats.trianglesRasterized);

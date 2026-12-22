@@ -19,6 +19,8 @@ export const MULTI_CASCADE_BIT = 4194304;
 export const AREA_LIGHTS_BIT = 8388608;
 /** Extra surface-shader trait bit (not a WGSL override): set when surface local reflection probes are active. */
 export const LOCAL_PROBES_BIT = 16777216;
+/** Extra surface-shader trait bit (not a WGSL override): set when a top-down scatter sky-visibility map is bound. */
+export const SCATTER_SKY_MAP_BIT = 33554432;
 /** The bits of these traits: `traitBits({ FOG: true })`. */
 export function traitBits(used) {
   let bits = 0;

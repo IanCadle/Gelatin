@@ -819,6 +819,7 @@ export async function bakeSceneSnapshot(sceneOrIr, opts = {}) {
       maxDistance: sl.maxDistance ?? 0,
       minDistance: sl.minDistance > 0 ? sl.minDistance : undefined,
       leafLighting: sl.leafLighting ? true : undefined,
+      receiveSkyMap: sl.receiveSkyMap === false ? false : undefined,
       rangeFromOrigin: sl.rangeFromOrigin ? true : undefined,
       origin: sl.origin != null ? cloneJsonSafe(sl.origin, `scatterLayers["${slId}"].origin`, emitWarn) : undefined,
       layerMask: sl.layerMask != null ? (sl.layerMask >>> 0) : undefined,
@@ -898,6 +899,18 @@ export async function bakeSceneSnapshot(sceneOrIr, opts = {}) {
     objects: objectsManifest,
     objectMatrices: objectMatricesSlice,
     scatterLayers: scatterManifest,
+    scatterSkyMap: (() => {
+      const ssm = opts.scatterSkyMap ?? scene.scatterSkyMap ?? null;
+      if (!ssm || !ssm.data?.length || !(ssm.width > 0) || !(ssm.height > 0) || !ssm.bounds || ssm.bounds.length < 4) return undefined;
+      const bytes = ssm.data instanceof Uint8Array ? ssm.data : Uint8Array.from(ssm.data);
+      return {
+        width: ssm.width | 0,
+        height: ssm.height | 0,
+        bounds: [Number(ssm.bounds[0]), Number(ssm.bounds[1]), Number(ssm.bounds[2]), Number(ssm.bounds[3])],
+        strength: Number.isFinite(Number(ssm.strength)) ? Math.max(0, Math.min(1, Number(ssm.strength))) : 1,
+        data: scatterSlab.appendBytes(bytes),
+      };
+    })(),
     clodAssets: clodManifest,
     cwbvhBlas: cwbvhManifest,
     bakedProbes: probesManifest,
@@ -906,6 +919,7 @@ export async function bakeSceneSnapshot(sceneOrIr, opts = {}) {
   };
   if (manifest.style === undefined) delete manifest.style;
   if (manifest.userData === undefined) delete manifest.userData;
+  if (manifest.scatterSkyMap === undefined) delete manifest.scatterSkyMap;
 
   const sections = [];
   let flags = 0;

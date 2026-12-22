@@ -30,7 +30,7 @@ const EMPTY_ARR = Object.freeze([]);
 const ZPRE_MAP = { pO: 'zPreO', pOCW: 'zPreOCW', pD: 'zPreD', pDCW: 'zPreD' };
 
 const TONE_MODES = { agx: 0, 'pbr-neutral': 1, pbrNeutral: 1, none: 2, extended: 2 };
-const KNOWN_OPTIONS = /* @__PURE__ */ new Set('shadowSize sunCascades environment antialias powerPreference extraFieldMaterials msaa anisotropy ssao ssgi ssr taa shadows pbrTexSize maxExternalTextureSize compactTextures pbrLayers preserveDrawingBuffer prewarmPipelines gpu alphaMode width height onDeviceLost onDeviceRestored onDeviceLostPermanent onNeedsFrame onWarning forceBaseline gpuCull deferMaterialVariants recoveryBackoffMs maxFieldPipelines toneMapping autoExposure taau xegtao froxelFog gi pathTrace decals areaLights dof reflectionProbes ssrVndf preSkin style oceanIfft wboit preLightingHook localShadowAtlas cameraExposure contactShadows rvt atmosphere floatingOrigin swRaster timestampQueries taaMotionWeight taaJitterScale edgeSmoothing shadowRefreshMs trackVram stencil'.split(' '));
+const KNOWN_OPTIONS = /* @__PURE__ */ new Set('shadowSize sunCascades environment antialias powerPreference extraFieldMaterials msaa anisotropy ssao ssgi ssr taa shadows pbrTexSize maxExternalTextureSize compactTextures pbrLayers preserveDrawingBuffer prewarmPipelines gpu alphaMode width height onDeviceLost onDeviceRestored onDeviceLostPermanent onNeedsFrame onWarning forceBaseline gpuCull deferMaterialVariants recoveryBackoffMs maxFieldPipelines toneMapping autoExposure taau xegtao froxelFog gi pathTrace decals areaLights dof reflectionProbes ssrVndf preSkin style oceanIfft wboit preLightingHook localShadowAtlas cameraExposure contactShadows rvt atmosphere floatingOrigin swRaster timestampQueries taaMotionWeight taaJitterScale edgeSmoothing shadowRefreshMs trackVram stencil scatterSkyMap'.split(' '));
 
 const destroyAll = (list) => { for (const x of list) x?.destroy?.(); };
 const hasBlend = (l) => Boolean(l && ((l.blending && l.blending !== 'normal') || l.blend));
@@ -399,6 +399,12 @@ export class WebGpuCinemaRenderer extends SceneEdits {
   setOceanIfft(opts) { this._live.oceanIfft = !opts ? null : liveVal(opts); return ops().then((m) => m.runSetOceanIfft(this, opts, loadHdrFrame)); }
   /** Bake a 512x512 rgba16float coastal bathymetry + Euclidean shore SDF texture for iFFT shoaling & surf. */
   bakeShoreBathymetry(source, opts = {}) { this._live.shoreMap = !source ? null : { source, opts: opts ? { ...opts } : {} }; return ops().then((m) => m.runBakeShore(this, source, opts)); }
+  /** Return the currently bound top-down scatter sky-visibility map, or `null`. */
+  getScatterSkyMap() { return this._scatterSkyMap ?? null; }
+  /** Bind, replace, or clear (`null`) the opt-in top-down sky-visibility map for scattered layers. */
+  setScatterSkyMap(map) { this._sceneOwned.delete('scatterSkyMap'); return this._op('runSetScatterSkyMap', map); }
+  /** Lazily bake a top-down sky-visibility map from the current scene's solid occluders and bind it to scattered layers. */
+  bakeScatterSkyMap(opts = {}) { this._sceneOwned.delete('scatterSkyMap'); return this._op('runBakeScatterSkyMap', opts); }
 
   /** Expose live iFFT ocean GPU texture views & zero-stall CPU spectrum preview sampler for debug PiP HUDs. */
   getOceanDebugViews() { return this._oceanDebugFn?.() ?? null; }
@@ -415,11 +421,11 @@ export class WebGpuCinemaRenderer extends SceneEdits {
       = this._pointCloud = this._sprites = this._pointCloudLoading = this._ext = this._extLoading
       = this._worldPasses = this._worldPassesProm = this._preSkin = this._preSkinLoading = this._motionPass = this._motionPassLoading
       = this._ssss = this._ssssLoading = this._ssrVndfPass = this._ssrVndfLoading = this._tsProf
-      = this._lightCookies = this._lightCookiesLoading = this._liveTexLoading = this._selectionPass = null;
+      = this._lightCookies = this._lightCookiesLoading = this._liveTexLoading = this._selectionPass = this._scatterSkyGpu = null;
   }
   _destroyCaches() {
     this._invalidateBundles();
-    this._areaLightsActive = this._hasAreaShadowCasters = this._localProbesActive = false;
+    this._areaLightsActive = this._hasAreaShadowCasters = this._localProbesActive = this._scatterSkyActive = false;
     for (const c of this._cacheRegistry) { try { c?.destroy?.(); } catch { /* gone with device */ } }
     this._cacheRegistry.clear();
     this._nullCaches();
@@ -530,6 +536,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     if (this._strandsMod?.injectSunVisWgsl) { p.setSunVisInjector(this._strandsMod.injectSunVisWgsl); if (this._strands?.hasDomCasters) p.setSunVisActive(true); }
     if (this._settings.contactShadows && this._settings.aov === 0 && this._settings.environment.sunIntensity > 1e-4) p.setContactShadowActive(true);
     if (this._decalsInject) { p.setDecalsInjector(this._decalsInject); if (this._ext?.hasActiveDecals) p.setDecalsActive(true); }
+    if (this._scatterSkyInject) { p.setScatterSkyInjector(this._scatterSkyInject); if (this._scatterSkyActive) p.setScatterSkyActive(true); }
     return p;
   }
 
@@ -704,9 +711,9 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     return true;
   }
   _getGroup3Bg() { return opsMod ? opsMod.getGroup3BgOp(this, LIGHT_EXT_BIT) : (this._bg.lightExt && (this._pipes?.traits & LIGHT_EXT_BIT) ? this._bg.lightExt : null); }
-  _getGroup3ForLayout(layout) {
+  _getGroup3ForLayout(layout, opts = null) {
     if (!layout || !this._pipes) return null;
-    if (opsMod) return opsMod.getGroup3ForLayoutOp(this, layout);
+    if (opsMod) return opsMod.getGroup3ForLayoutOp(this, layout, opts);
     if (layout === this._pipes.layouts.lightExt) {
       if (this._lightCookies?.disposed) return this._pipes.rememberGroup3(layout, null);
       const cur = this._lightCookies?.getBindGroup?.() ?? this._bg?.lightExt ?? null;
@@ -1170,9 +1177,8 @@ export class WebGpuCinemaRenderer extends SceneEdits {
             if (lists.lines?.length) { solid.setBindGroup(0, bg.mainScene); calls += this._draw(solid, lists.lines, true, null, false, { layerMask: activeMask }); }
             if (lists.points?.length) { solid.setBindGroup(0, bg.mainScene); calls += this._draw(solid, lists.points, true, null, false, { layerMask: activeMask }); }
             if (w.scatter.length) {
-              const getG3 = (l) => this._getGroup3ForLayout(l);
               calls += this._drawScatter(solid, (sc) => ((sc.layerMask != null && ((sc.layerMask & activeMask) === 0)) ? null : (DIRECT_SCATTER_RE.test(sc.pipe) ? `${sc.pipe}Direct` : sc.pipe)), (sc, p) => {
-                if (!bindPipelineGroups23(solid, pipes, p, sc.uniformGroup, bg.empty, getG3)) return false;
+                if (!bindPipelineGroups23(solid, pipes, p, sc.uniformGroup, bg.empty, (l) => this._getGroup3ForLayout(l, sc.receiveSkyMap === false ? { scatterSky: false } : null))) return false;
                 solid.setBindGroup(1, sc.drawGroup);
                 solid.drawIndexedIndirect(sc.draw, 0);
               });

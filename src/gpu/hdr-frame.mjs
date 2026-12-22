@@ -748,7 +748,7 @@ export function renderHdrPath(r, c) {
   if (lists.points?.length) { solid.setBindGroup(0, bg.mainScene); calls += r._draw(solid, lists.points, false, null, false, { layerMask }); }
   solid.setBindGroup(0, bg.mainScene);
   calls += r._drawScatter(solid, (sc) => ((sc.layerMask != null && ((sc.layerMask & layerMask) === 0)) ? null : sc.pipe), (sc, p) => {
-    if (!bindPipelineGroups23(solid, pipes, p, sc.uniformGroup, bg.empty, getG3)) return false;
+    if (!bindPipelineGroups23(solid, pipes, p, sc.uniformGroup, bg.empty, (l) => r._getGroup3ForLayout(l, sc.receiveSkyMap === false ? { scatterSky: false } : null))) return false;
     solid.setBindGroup(1, sc.drawGroup);
     solid.drawIndexedIndirect(sc.draw, 0); triangles += Math.round((sc.mesh.count / 3) * sc.visible);
   });

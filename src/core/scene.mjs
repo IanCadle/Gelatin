@@ -265,7 +265,7 @@ const ADD_EXTRA_SET = /* @__PURE__ */ (() => new Set(ADD_EXTRAS))();
 const REMOVED_ADD_KEYS = /* @__PURE__ */ Object.freeze({ tags: 'userData', meta: 'userData', bounds: 'Bounds belong to the mesh: set mesh.bounds.' });
 const ADD_OLD_KEYS = /* @__PURE__ */ Object.freeze({ ...REMOVED_ADD_KEYS, ...OLD_TRANSFORM_KEYS });
 const RENDER_LAYER_SET = /* @__PURE__ */ (() => new Set(RENDER_LAYERS))();
-const SCATTER_KEYS = /* @__PURE__ */ (() => new Set(['pickId', 'name', 'boundsRadius', 'maxDistance', 'minDistance', 'rangeFromOrigin', 'leafLighting', 'castShadow', 'visible', ...SCATTER_EXTRAS]))();
+const SCATTER_KEYS = /* @__PURE__ */ (() => new Set(['pickId', 'name', 'boundsRadius', 'maxDistance', 'minDistance', 'rangeFromOrigin', 'leafLighting', 'receiveSkyMap', 'castShadow', 'visible', ...SCATTER_EXTRAS]))();
 const MATERIAL_SETS_CUTOFF = 'Set alphaCutoff on the material.';
 const REMOVED_SCATTER_KEYS = { maxDrawDist: 'maxDistance', alphaCutoff: MATERIAL_SETS_CUTOFF, alphaCutout: MATERIAL_SETS_CUTOFF };
 
@@ -506,6 +506,7 @@ export function createScene(environment = {}, opts = null) {
       layer: materialLayer(desc), records, count, boundsRadius: o.boundsRadius ?? mesh.bounds?.radius ?? 1, maxDistance: o.maxDistance ?? 0,
       ...(Number.isFinite(o.minDistance) && o.minDistance > 0 ? { minDistance: o.minDistance } : {}),
       ...(o.leafLighting ? { leafLighting: true } : {}),
+      ...(o.receiveSkyMap === false ? { receiveSkyMap: false } : {}),
       ...(o.rangeFromOrigin ? { rangeFromOrigin: true } : {}),
       castShadow: o.castShadow ?? true, visible: o.visible ?? true,
     };

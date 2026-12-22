@@ -10,9 +10,10 @@
 import type {
   AreaLightDesc, AreaLightEntry, ClipPlaneInput, ColorInput, DecalDesc, DecalEntry, EnvironmentInput, GelatinScene, GiVolumeDesc,
   MaterialBlendPreset, MaterialInput, MeshData, NumericArray, PointShapeMode, PresetName, RenderLayer, ResolvedEnvironment,
-  ResolvedMaterial, SceneAddOptions, SceneObjectEntry, SceneScatterEntry, SceneStyleInput, StencilStateInput, SunShadowBounds,
+  ResolvedMaterial, ScatterSkyMap, SceneAddOptions, SceneObjectEntry, SceneScatterEntry, SceneStyleInput, StencilStateInput, SunShadowBounds,
   TextureInput, TransformInput, Vec2Input, Vec3, Vec3Input,
 } from './core.js';
+import type { BakeScatterSkyMapOptions } from './bake.js';
 import type { MaterialDesc } from './field.js';
 import type {
   GPUAdapter, GPUBindGroup, GPUBindGroupLayout, GPUBindGroupLayoutEntry, GPUBlendState, GPUBuffer, GPUCanvasContext, GPUCommandEncoder,
@@ -663,6 +664,8 @@ export interface WebGpuCinemaRendererOptions {
   taaJitterScale?: number;
   /** Opt-in single-frame spatial edge smoothing in composite when TAA and TAAU are off (default `false`). */
   edgeSmoothing?: boolean;
+  /** Optional baked top-down sky-visibility shade map for scattered ground layers (`receiveSkyMap !== false`). */
+  scatterSkyMap?: ScatterSkyMap | null;
   /** Exponential-backoff delays (ms) for TDR device-loss recovery (default `[200, 600, 1500]`). */
   recoveryBackoffMs?: readonly number[];
   /** Maximum cached custom field material pipelines before LRU eviction. */
@@ -921,6 +924,8 @@ export interface RenderSceneInput extends Partial<Pick<GelatinScene, 'environmen
   style?: SceneStyleInput;
   decals?: readonly DecalEntry[];
   areaLights?: readonly AreaLightEntry[];
+  /** Optional baked top-down sky-visibility shade map for scattered ground layers. */
+  scatterSkyMap?: ScatterSkyMap | null;
   textures?: Array<{ index?: number; name?: string; mimeType?: string; bytes?: Uint8Array | null; uri?: string | null }>;
 }
 
@@ -1562,6 +1567,12 @@ export declare class WebGpuCinemaRenderer {
   getSunCascades(): 2 | 3 | 4;
   /** Update the automatic sun shadow cascade count (`2 | 3 | 4`) at runtime, reallocating the 16-bit depth array texture. Four 4096 maps at 16 bits use 128 MiB. */
   setSunCascades(count: 2 | 3 | 4): 2 | 3 | 4;
+  /** Return the active top-down sky-visibility shade map for scattered ground layers, or `null`. */
+  getScatterSkyMap(): ScatterSkyMap | null;
+  /** Bind or clear (`null`) a baked top-down sky-visibility shade map for scattered ground layers (modulates ambient IBL only; leaves direct sun, lamps, emissives, and `receiveSkyMap: false` layers untouched). */
+  setScatterSkyMap(map: ScatterSkyMap | null): Promise<ScatterSkyMap | null>;
+  /** Lazily bake a top-down sky-visibility shade map from the current scene's opaque occluders and bind it to scatter shaders. */
+  bakeScatterSkyMap(opts?: BakeScatterSkyMapOptions): Promise<ScatterSkyMap | null>;
   /** Return the shared `queue.onSubmittedWorkDone()` promise for the most recently submitted frame. */
   getLastSubmissionPromise(): Promise<void>;
 

@@ -887,6 +887,8 @@ export interface SceneScatterOptions {
   instanceTransforms?: { translations: Float32Array; rotations: Float32Array; scales: Float32Array };
   /** Tell the scene checker these instances may float. */
   floatingAllowed?: boolean;
+  /** When `false`, opt this scatter layer out of the top-down sky-visibility shade map (default `true`; best suited for ground cover / grass / low scatter — set `false` on tall tree crowns). */
+  receiveSkyMap?: boolean;
 }
 
 export interface SceneScatterEntry {
@@ -923,6 +925,20 @@ export interface SceneScatterEntry {
   nodeIndex?: number;
   instanceTransforms?: { translations: Float32Array; rotations: Float32Array; scales: Float32Array };
   floatingAllowed?: boolean;
+  /** When `false`, opt this scatter layer out of the top-down sky-visibility shade map (default `true`; set `false` on tall tree crowns). */
+  receiveSkyMap?: boolean;
+}
+
+/** Opt-in top-down sky-visibility shade map (`r8unorm`) for scattered ground layers. */
+export interface ScatterSkyMap {
+  width: number;
+  height: number;
+  /** World-space XZ coverage `[minX, minZ, maxX, maxZ]` in metres. */
+  bounds: [number, number, number, number];
+  /** Row-major `width * height` sky-visibility values (`0` = occluded, `255` = open sky). */
+  data: Uint8Array;
+  /** Blend strength (`0..1`, default `1`). */
+  strength: number;
 }
 
 /** Plain-data room-bounded GI volume description accepted by `scene.addGiVolume()`. */
@@ -1107,6 +1123,8 @@ export interface GelatinScene {
   giVolumes: GiVolume[];
   decals: DecalEntry[];
   areaLights: AreaLightEntry[];
+  /** Optional baked top-down sky-visibility map applied to scattered ground layers (`receiveSkyMap !== false`). */
+  scatterSkyMap?: ScatterSkyMap | null;
   /** Returns the material's index. Colliding ids with differing settings throw unless `{ allowRename: true }`. */
   addMaterial(desc: MaterialInput, opts?: { allowRename?: boolean }): number;
   /** `material` is its settings (or an array for `mesh.groups` multi-material sub-meshes), or the index or id of one that was added. */
@@ -1137,6 +1155,7 @@ export declare function createScene(
     giVolumes?: readonly GiVolumeDesc[];
     decals?: readonly DecalDesc[];
     areaLights?: readonly AreaLightDesc[];
+    scatterSkyMap?: ScatterSkyMap | null;
     [key: string]: unknown;
   },
 ): GelatinScene;

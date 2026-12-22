@@ -3,7 +3,8 @@
  * Cold-boot compiled binary scene snapshot (`.g4pack`) baker, inspector, and zero-copy hydrator.
  */
 
-import type { GelatinScene, MaterialInput, MeshData, Vec2, Vec2Input, Vec3, Vec3Input } from './core.js';
+import type { GelatinScene, MaterialInput, MeshData, ScatterSkyMap, Vec2, Vec2Input, Vec3, Vec3Input } from './core.js';
+export type { ScatterSkyMap } from './core.js';
 import type { GltfAsset } from './gltf.js';
 import type { RenderSceneInput, WebGpuCinemaRenderer } from './gpu.js';
 import type { IRDocument } from './ir.js';
@@ -92,6 +93,8 @@ export interface BakeSnapshotOptions {
   includeIr?: boolean;
   bakedProbes?: unknown;
   bakedLighting?: BakedLightingResult | null;
+  /** Optional baked top-down sky-visibility shade map to embed inside `SCATTER_SLAB` (falls back to `scene.scatterSkyMap`). */
+  scatterSkyMap?: ScatterSkyMap | null;
   clodAssets?: readonly MeshletDagResult[] | Record<string, MeshletDagResult> | null;
   cwbvhBlas?: readonly CwbvhResult[] | Record<string, CwbvhResult> | null;
   meshletOptions?: BuildMeshletDagOptions;
@@ -474,3 +477,56 @@ export declare function applyBakedLighting(scene: GelatinScene | RenderSceneInpu
 export declare function applySurfaceMasks(scene: GelatinScene | RenderSceneInput, baked: BakedSurfaceMasksResult | BakedLightingResult, opts?: BakedSunLayerOptions): AppliedBakedLightingResult;
 /** Switch or blend baked sun-bounce layers on a scene without re-baking. */
 export declare function setBakedSunLayer(scene: GelatinScene | RenderSceneInput, bakedOrOpts?: BakedLightingResult | BakedSunLayerOptions, opts?: BakedSunLayerOptions): AppliedBakedLightingResult;
+
+// ---------------------------------------------------------------------------
+// Opt-in Top-Down Sky-Visibility Shade Map for Scattered Ground Layers
+// ---------------------------------------------------------------------------
+
+export interface BakeScatterSkyMapOptions {
+  /** Square map resolution in texels (`4..1024`, default `128`). */
+  resolution?: number;
+  /** Optional non-square width override (`4..1024`). */
+  width?: number;
+  /** Optional non-square height override (`4..1024`). */
+  height?: number;
+  /** Cosine-weighted upper-hemisphere occlusion rays per texel (`4..256`, default `32`). */
+  samples?: number;
+  /** Explicit world-space XZ bounds `[minX, minZ, maxX, maxZ]` in metres (auto-fitted when omitted). */
+  bounds?: readonly [number, number, number, number];
+  /** Extra margin in metres added around auto-fitted XZ bounds. */
+  padding?: number;
+  /** Vertical offset above detected ground where sky rays start (default `0.15` m). */
+  sampleHeightOffset?: number;
+  /** Explicit ground elevation (metres) or `(x, z) => y` callback; auto-detected when omitted. */
+  groundHeight?: number | ((x: number, z: number) => number) | null;
+  /** Maximum occlusion ray distance in metres. */
+  maxDistance?: number;
+  /** Shade blend strength (`0..1`, default `1`). */
+  strength?: number;
+  /** Deterministic integer seed for per-texel hemisphere rotation (default `1337`). */
+  seed?: number;
+  /** Optional scene object IDs excluded from occluder geometry. */
+  excludeIds?: readonly string[] | Set<string> | null;
+  /** Progress callback receiving a monotonic `0..1` fraction. */
+  progress?: (fraction: number) => void;
+  /** Optional `AbortSignal` to cancel the async bake (rejects with `AbortError`). */
+  signal?: AbortSignal | null;
+}
+
+/**
+ * Bake an opt-in top-down sky-visibility shade map (`r8unorm`) for scattered ground layers.
+ * Casts cosine-weighted upper-hemisphere rays against opaque shadow-casting `scene.objects`
+ * (excluding `scene.scatterLayers` and transparent water/glass). Worker-safe (zero GPU/DOM deps).
+ * Suited for ground cover, grass, and low scatter; opt tall tree crowns out with `receiveSkyMap: false`.
+ */
+export declare function bakeScatterSkyMap(
+  scene: GelatinScene | RenderSceneInput | Record<string, unknown>,
+  options?: BakeScatterSkyMapOptions,
+): Promise<ScatterSkyMap>;
+
+/** Bilinearly sample a baked `ScatterSkyMap` at world `(x, z)` matching GPU half-texel clamping (`1` when unset). */
+export declare function sampleScatterSkyMap(
+  map: ScatterSkyMap | null | undefined,
+  x: number,
+  z: number,
+): number;
