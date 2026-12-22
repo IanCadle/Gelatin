@@ -1,7 +1,7 @@
 // Every bind group layout and pipeline of the WebGPU renderer. Core pipelines live in shaders-core.mjs;
 // optional post-FX, water/glass, skinned/scatter/custom-field shaders are lazily dynamic-imported on demand.
 import { VERTEX_STRIDE_BYTES, warnOnce } from '../core/index.mjs';
-import { AREA_LIGHTS_BIT, traitBits, traitConstants, filterStageConstants, rememberShaderCode, LEAN_DIRECT_FORBIDDEN, LEAN_SKY_FORBIDDEN, buildLeanDirectPbrWgsl, buildLeanSkyDirectWgsl, buildLeanShadowOpaqueWgsl, injectDdgiWgsl, injectClipWgsl, hasFieldVertex } from './pbr-include.mjs';
+import { AREA_LIGHTS_BIT, LOCAL_PROBES_BIT, traitBits, traitConstants, filterStageConstants, rememberShaderCode, LEAN_DIRECT_FORBIDDEN, LEAN_SKY_FORBIDDEN, buildLeanDirectPbrWgsl, buildLeanSkyDirectWgsl, buildLeanShadowOpaqueWgsl, injectDdgiWgsl, injectClipWgsl, hasFieldVertex } from './pbr-include.mjs';
 import { SHADOW_WGSL, SHADOW_OPAQUE_WGSL, SKY_WGSL, PBR_MESH_WGSL, PBR_DIRECT_MESH_WGSL } from './shaders-core.mjs';
 
 const HDRI_TRAIT_BIT = traitBits({ HDRI: true }), KHR_EXT_BIT = traitBits({ KHR_EXT: true }), CLIP_TRAIT_BIT = traitBits({ CLIP: true }), LIGHTMAP_BIT = traitBits({ LIGHTMAP: true }), LIGHT_EXT_BIT = traitBits({ LIGHT_EXT: true });
@@ -34,17 +34,19 @@ export const SHADOW_DEPTH_STENCIL = /* @__PURE__ */ Object.freeze({
 export function resolveOptionalTextureSlots(maxTex, extCount, opts = {}, baseTex = 12) {
   const limit = Math.max(16, maxTex | 0);
   const ext = Math.max(0, extCount | 0);
+  let localProbes = Boolean(opts.localProbes);
   let contactShadows = Boolean(opts.contactShadows);
   let areaLights = Boolean(opts.areaLights);
   let lightCookies = Boolean(opts.lightCookies);
   let strandDom = Boolean(opts.strandDom);
   const droppedFeatures = [];
-  const total = () => baseTex + ext + (contactShadows ? 1 : 0) + (areaLights ? 1 : 0) + (lightCookies ? 1 : 0) + (strandDom ? 2 : 0);
+  const total = () => baseTex + ext + (localProbes ? 1 : 0) + (contactShadows ? 1 : 0) + (areaLights ? 1 : 0) + (lightCookies ? 1 : 0) + (strandDom ? 2 : 0);
+  if (total() > limit && localProbes) { localProbes = false; droppedFeatures.push('surface local probes'); }
   if (total() > limit && contactShadows) { contactShadows = false; droppedFeatures.push('contact shadows'); }
   if (total() > limit && areaLights) { areaLights = false; droppedFeatures.push('area light table'); }
   if (total() > limit && lightCookies) { lightCookies = false; droppedFeatures.push('lamp patterns'); }
   if (total() > limit && strandDom) { strandDom = false; droppedFeatures.push('strand DOM'); }
-  return { contactShadows, areaLights, lightCookies, strandDom, droppedFeatures, total: total() };
+  return { localProbes, contactShadows, areaLights, lightCookies, strandDom, droppedFeatures, total: total() };
 }
 
 const CONTACT_SHADOW_WGSL_DECL = `@group(3)@binding(8)var g4_csDepth:texture_depth_2d;
@@ -346,7 +348,7 @@ export class Pipelines {
     this.device = device; this.onReady = onReady; this.msaa = msaa; this.swapFormat = swapFormat; this.depthFormat = depthFormat;
     this.maxFieldPipelines = Math.max(8, maxFieldPipelines | 0);
     this.layouts = layouts ?? createLayouts(device);
-    this.ddgiWgsl = ''; this._lmInject = null; this._lxInject = null; this._svInject = null; this._alInject = null; this._dcInject = null;
+    this.ddgiWgsl = ''; this._lmInject = null; this._lxInject = null; this._svInject = null; this._alInject = null; this._dcInject = null; this._lpInject = null;
     this._sunVisActive = false; this._contactShadowActive = false; this._decalsActive = false;
     this._gbufInject = null; this._gbufClearInject = null; this._gbufActive = false;
     this._extLayouts = new Map(); this._g3Layouts = new Map(); this._g3MaskOf = new WeakMap(); this._cacheGen = 0;
@@ -379,6 +381,7 @@ export class Pipelines {
   setLightmapInjector(fn) { if (this._lmInject !== fn) { this._lmInject = fn; this._clearCaches(); } }
   setLightExtInjector(fn) { if (this._lxInject !== fn) { this._lxInject = fn; this._clearCaches(); } }
   setAreaLightInjector(fn) { if (this._alInject !== fn) { this._alInject = fn; this._clearCaches(); this._dropSurfaceReady(); } }
+  setLocalProbeInjector(fn) { if (this._lpInject !== fn) { this._lpInject = fn; this._clearCaches(); this._dropSurfaceReady(); } }
   setSunVisInjector(fn) { if (this._svInject !== fn) { this._svInject = fn; if (this._sunVisActive) this._dropSunVisCaches(true); } }
   setSunVisActive(on) { const v = Boolean(on); if (this._sunVisActive !== v) { this._sunVisActive = v; this._dropSunVisCaches(false); } }
   setContactShadowActive(on) { const v = Boolean(on); if (this._contactShadowActive !== v) { this._contactShadowActive = v; this._dropSunVisCaches(false); } }
@@ -415,7 +418,7 @@ export class Pipelines {
     this._dropSurfaceReady();
   }
   ensureGroup3Layout(mask) {
-    const m = mask & 63;
+    const m = mask & 127;
     if (!m) return null;
     const l = this.layouts;
     if (m === 1) { if (l.lightExt) this._g3MaskOf.set(l.lightExt, 1); return l.lightExt; }
@@ -440,6 +443,10 @@ export class Pipelines {
       if (m & 8) entries.push({ binding: 9, visibility: F, buffer: { type: 'uniform' } });
       if (m & 16) entries.push({ binding: 10, visibility: F, texture: { sampleType: 'float', viewDimension: '2d-array' } });
       if (m & 32) entries.push({ binding: 11, visibility: F, buffer: { type: 'uniform' } });
+      if (m & 64) entries.push(
+        { binding: 12, visibility: F, texture: { sampleType: 'float', viewDimension: '2d-array' } },
+        { binding: 13, visibility: F, buffer: { type: 'read-only-storage' } },
+      );
       g3 = this.device.createBindGroupLayout({ label: `g3-bgl-m${m}`, entries });
       this._g3Layouts.set(m, g3);
       this._g3MaskOf.set(g3, m);
@@ -447,13 +454,14 @@ export class Pipelines {
       else if (m === 3) l.lxDomVis = g3;
       else if (m === 4) l.csVis = g3;
       else if (m === 32) l.decals = g3;
+      else if (m === 64) l.localProbes = g3;
     }
     return g3;
   }
   _ensureGroup3Layout(mask) { return this.ensureGroup3Layout(mask); }
   _group3Layout(mask) { return this.ensureGroup3Layout(mask); }
-  _extLayoutFor(base, lx = true, sv = false, cs = false, al = 0, dc = false) {
-    const mode = (lx ? 1 : 0) | (sv ? 2 : 0) | (cs ? 4 : 0) | (al ? (8 | (al > 1 ? 16 : 0)) : 0) | (dc ? 32 : 0);
+  _extLayoutFor(base, lx = true, sv = false, cs = false, al = 0, dc = false, lp = false) {
+    const mode = (lx ? 1 : 0) | (sv ? 2 : 0) | (cs ? 4 : 0) | (al ? (8 | (al > 1 ? 16 : 0)) : 0) | (dc ? 32 : 0) | (lp ? 64 : 0);
     if (!mode) return base;
     let byM = this._extLayouts.get(base);
     if (!byM) this._extLayouts.set(base, (byM = []));
@@ -557,7 +565,7 @@ export class Pipelines {
       return d0;
     }
     const hasTraits = traits >= 0;
-    let code = fn.code, ch = false, lx = false, sv = false, cs = false, al = 0, dc = false, gbTargets = null;
+    let code = fn.code, ch = false, lx = false, sv = false, cs = false, al = 0, dc = false, lp = false, gbTargets = null;
     if (hasTraits && (traits & CLIP_TRAIT_BIT) && code.includes('/*G4_CLIP*/')) { code = injectClipWgsl(code); ch = true; }
     if (hasTraits && (traits & LIGHTMAP_BIT) && this._lmInject && code.includes('/*G4_LIGHTMAP*/')) { code = this._lmInject(code); ch = true; }
     const lxWant = Boolean(hasTraits && (traits & LIGHT_EXT_BIT) && this._lxInject && code.includes('/*G4_LEXT*/'));
@@ -565,12 +573,19 @@ export class Pipelines {
     const csWant = Boolean(csOn && !fn.noContactShadows && !/^(fs_meshlet|.*_direct)$/.test(fn.fs || '') && (code.includes('fn shadePbrSurfaceEx(') || code.includes('fn leafLight(') || code.includes('fn evalTerrainColor(') || code.includes('@fragment fn fs_shadow_catcher(')));
     const alWant = Boolean(hasTraits && (traits & AREA_LIGHTS_BIT) && this._alInject && !/^(fs_meshlet|fs_water)/.test(fn.fs || '') && code.includes('fn shadePbrSurfaceEx('));
     const dcWant = Boolean(dcOn && this._dcInject && (code.includes('fn shadePbrSurfaceEx(') || code.includes('fn evalTerrainColor(')));
+    const lpWant = Boolean(
+      hasTraits && (traits & LOCAL_PROBES_BIT) && this._lpInject && !lxWant
+      && !/^(fs_meshlet|fs_water|.*_direct)$/.test(fn.fs || '')
+      && !code.includes('fn vs_pbr_scatter(')
+      && code.includes('fn shadePbrSurfaceEx(') && code.includes('fn envSp('),
+    );
     const maxTex = this.device?.limits?.maxSampledTexturesPerShaderStage ?? 16;
-    const slotPlan = (lxWant || svWant || csWant || alWant)
-      ? resolveOptionalTextureSlots(maxTex, fn.extTexCount ?? 0, { contactShadows: csWant, areaLights: alWant, lightCookies: lxWant, strandDom: svWant })
+    const slotPlan = (lxWant || svWant || csWant || alWant || lpWant)
+      ? resolveOptionalTextureSlots(maxTex, fn.extTexCount ?? 0, { localProbes: lpWant, contactShadows: csWant, areaLights: alWant, lightCookies: lxWant, strandDom: svWant })
       : null;
-    if (slotPlan?.droppedFeatures?.length) {
-      warnOnce(`Material "${fn.label || 'custom'}" needs ${fn.extTexCount ?? 0} texture slot(s) on a ${maxTex}-slot device; disabled optional ${slotPlan.droppedFeatures.join(', ')} to keep the material's shader.`);
+    const warnDropped = slotPlan?.droppedFeatures?.filter((f) => f !== 'surface local probes');
+    if (warnDropped?.length) {
+      warnOnce(`Material "${fn.label || 'custom'}" needs ${fn.extTexCount ?? 0} texture slot(s) on a ${maxTex}-slot device; disabled optional ${warnDropped.join(', ')} to keep the material's shader.`);
     }
     if (slotPlan?.lightCookies && this._lxInject) { code = this._lxInject(code); ch = true; lx = true; }
     if (slotPlan?.strandDom && this._svInject) {
@@ -590,6 +605,10 @@ export class Pipelines {
       const nxt = this._alInject(code, useLut);
       if (nxt !== code) { code = nxt; ch = true; al = useLut ? 2 : 1; }
     }
+    if (slotPlan?.localProbes && this._lpInject) {
+      const nxt = this._lpInject(code);
+      if (nxt !== code) { code = nxt; ch = true; lp = true; }
+    }
     let gbClearBack = false;
     if (gbufOn) {
       const canEmit = (fn.fs === 'fs_pbr' || fn.fs === 'fs_pbr_cutout' || fn.fs === 'fs_pbr_cutout4' || fn.fs === 'fs_meshlet') && this._gbufInject && code.includes('fn shadePbrSurfaceEx(');
@@ -606,7 +625,7 @@ export class Pipelines {
       }
     }
     const desc = ch ? fn(this._mod(code)) : fn();
-    let out = (lx || sv || cs || al || dc) ? { ...desc, layout: this._extLayoutFor(desc.layout, lx, sv, cs, al, dc) } : desc;
+    let out = (lx || sv || cs || al || dc || lp) ? { ...desc, layout: this._extLayoutFor(desc.layout, lx, sv, cs, al, dc, lp) } : desc;
     if (gbTargets && out.fragment?.targets?.length === 1) {
       const t0 = gbClearBack && out.fragment.targets[0]?.blend
         ? { ...out.fragment.targets[0], blend: { ...out.fragment.targets[0].blend, alpha: ZERO_ALPHA_BLEND } }

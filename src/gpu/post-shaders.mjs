@@ -34,9 +34,10 @@ export function injectGbufWgsl(code) {
     'let wp=i.worldPos;var al=alIn;var rg=clamp(rgIn,0.03,0.98);var cc=ccIn;var cr=crIn;',
     'g4_gb0=vec4f(0.0);g4_gb1=vec4f(0.0);let wp=i.worldPos;var al=alIn;var rg=clamp(rgIn,0.03,0.98);var cc=ccIn;var cr=crIn;',
   );
+  const gb1Alpha = code.includes('g4_lpApplied') ? 'select(1.0,0.6666667,u_frame.reserved1.x>0.5)' : '1.0';
   out = out.replace(
     'return vec4f(max(rd,vec3f(0.0)),select(indShare,floor(indShare*15.0+0.5)*2.0+sW,u_frame.postParams.x>0.001));}',
-    'g4_gb0=vec4f(clamp(al,vec3f(0.0),vec3f(1.0)),clamp(mt,0.0,1.0));g4_gb1=vec4f(g4OctEnc(N),clamp(rg,0.03,0.98),1.0);return vec4f(max(rd,vec3f(0.0)),select(indShare,floor(indShare*15.0+0.5)*2.0+sW,u_frame.postParams.x>0.001));}',
+    `g4_gb0=vec4f(clamp(al,vec3f(0.0),vec3f(1.0)),clamp(mt,0.0,1.0));g4_gb1=vec4f(g4OctEnc(N),clamp(rg,0.03,0.98),${gb1Alpha});return vec4f(max(rd,vec3f(0.0)),select(indShare,floor(indShare*15.0+0.5)*2.0+sW,u_frame.postParams.x>0.001));}`,
   );
   out = out
     .replace(

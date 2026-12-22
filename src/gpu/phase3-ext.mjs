@@ -410,19 +410,23 @@ export class Phase3Extension {
     }
 
     if (name === 'reflectionProbes') {
+      const turn = (this._turns.reflectionProbes = (this._turns.reflectionProbes ?? 0) + 1);
       const list = Array.isArray(arg) ? arg : (Array.isArray(arg?.items) ? arg.items : []);
       if (!list.length) {
         this.state.reflectionProbes?.destroy?.();
         this.state.reflectionProbes = null;
         this._updateNeedsHdr();
         this.host.onExtTargetsChanged?.(false);
+        await this.host.syncLocalProbesState?.(false, null);
         return null;
       }
-      const [{ LocalProbePool, LocalProbeCompositePass }, { bakeReflectionProbesOp }] = await Promise.all([
+      const [{ LocalProbePool, LocalProbeCompositePass, injectLocalProbeWgsl }, { bakeReflectionProbesOp }] = await Promise.all([
         import('./ssr-probes.mjs'),
         import('./cubemap-probes.mjs'),
       ]);
-      if (this.host.getDevice() !== device) return null;
+      if (this.host.getDevice() !== device || this._turns.reflectionProbes !== turn) return null;
+      const renderer = this.host.getRenderer?.();
+      if (renderer?._bg?._g3Map) renderer._bg._g3Map.clear();
       this.state.reflectionProbes?.destroy?.();
       const pool = new LocalProbePool({ maxProbes: Math.max(64, list.length) });
       const descs = new Map();
@@ -455,12 +459,13 @@ export class Phase3Extension {
         destroy() { pool.destroy(); pass.destroy(); descs.clear(); },
       };
       this.state.reflectionProbes = state;
-      const renderer = this.host.getRenderer?.();
       if (renderer?.initialized && !renderer.disposed && !renderer.deviceLost) {
         await bakeReflectionProbesOp(renderer, state, null);
       }
+      if (this.host.getDevice() !== device || this._turns.reflectionProbes !== turn) return null;
       this._updateNeedsHdr();
       this.host.onExtTargetsChanged?.(true);
+      await this.host.syncLocalProbesState?.(true, injectLocalProbeWgsl);
       this.host.onNeedsFrame();
       return state;
     }
@@ -694,7 +699,7 @@ export class Phase3Extension {
     const d = this.host.getDevice();
     if (!d || !depthView || !targetView) return 0;
     const activeRte = r._rteActive ? r._rteOrigin : null;
-    if (this.state.reflectionProbes?.pool?.count && opaqueView) {
+    if (this.state.reflectionProbes?.pool?.count && opaqueView && opaqueView !== targetView) {
       const rp = this.state.reflectionProbes;
       const ox = Number(activeRte?.[0]) || 0, oy = Number(activeRte?.[1]) || 0, oz = Number(activeRte?.[2]) || 0;
       const lr = rp.lastRte ?? (rp.lastRte = [0, 0, 0]);
@@ -702,6 +707,7 @@ export class Phase3Extension {
         rp.pool.upload(d, activeRte);
         lr[0] = ox; lr[1] = oy; lr[2] = oz;
       }
+      const envSrc = r._hdri ?? r._skyBaker ?? r._hdriFallback;
       const n = rp.pass.encode(enc, {
         frameBuf: r._frameBuffer,
         depthView,
@@ -709,6 +715,7 @@ export class Phase3Extension {
         targetView,
         gb0View,
         gb1View,
+        hdriEnvView: envSrc?.envView ?? null,
         probePool: rp.pool,
         width,
         height,

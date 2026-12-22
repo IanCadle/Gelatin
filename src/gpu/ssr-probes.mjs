@@ -839,7 +839,8 @@ export class SsrHybridPass {
   }
 }
 
-// Live post-opaque BPCEM local reflection probe composite pass (0 extra Group 0 textures, energy-conserving alpha replacement).
+// Live post-opaque BPCEM local reflection probe pass for fallback surfaces (lamp-cookie, scatter, meshlet, 4-tex custom):
+// skips pixels already shaded by surface-shader probes (gb1.a in (0.5, 0.85)) and performs energy-conserving specular IBL replacement.
 export const LOCAL_PROBE_COMPOSITE_WGSL = `${COMMON_WGSL}
 ${G0_F}
 struct LocalProbeGpu {
@@ -856,8 +857,14 @@ struct LocalProbeGpu {
 @group(0) @binding(6) var<uniform> u_prInfo: vec4f;
 @group(0) @binding(7) var gb0Tex: texture_2d<f32>;
 @group(0) @binding(8) var gb1Tex: texture_2d<f32>;
+@group(0) @binding(9) var hdriEnvTex: texture_2d<f32>;
 
 ${POST_VS}
+
+fn lpHdriUv(d: vec3f, rot: f32) -> vec2f {
+  let s = safeNormalize(d, vec3f(0.0, 1.0, 0.0));
+  return vec2f(fract((atan2(s.z, s.x) + rot) * (1.0 / TWO_PI) + 0.5), acos(clamp(s.y, -1.0, 1.0)) * INV_PI);
+}
 
 fn lpOctDec(e: vec2f) -> vec3f {
   let f = e * 2.0 - 1.0;
@@ -905,35 +912,45 @@ fn lpUnproject(uv: vec2f, dz: f32) -> vec3f {
 
 @fragment fn fs_local_probes(i: PostOut) -> @location(0) vec4f {
   let cnt = min(u32(round(max(u_prInfo.x, 0.0))), arrayLength(&localProbes));
-  if (cnt == 0u) { return vec4f(0.0); }
-  let dSc = max(u_frame.timeInfo.zw, vec2f(0.5));
-  let mx = vec2i(textureDimensions(depthTex, 0)) - vec2i(1);
-  let fp = clamp(vec2i(i.uv * dSc * vec2f(textureDimensions(depthTex, 0))), vec2i(0), mx);
+  let str = clamp(u_prInfo.w, 0.0, 1.0);
+  if (cnt == 0u || str <= 0.001) { discard; }
+  let dSc = select(vec2f(1.0), clamp(u_frame.timeInfo.zw, vec2f(0.5), vec2f(1.0)), u_frame.timeInfo.zw > vec2f(1e-4));
+  let dDim = vec2i(textureDimensions(depthTex, 0));
+  let mx = max(dDim - vec2i(1), vec2i(0));
+  let fp = clamp(vec2i(i.uv * dSc * vec2f(dDim)), vec2i(0), mx);
   let d0 = textureLoad(depthTex, fp, 0);
-  if (d0 <= 1e-6) { return vec4f(0.0); }
-  let iv = u_frame.viewport.zw;
-  let u0 = (vec2f(fp) + 0.5) * iv;
-  let wp = lpUnproject(u0, d0);
-  let dL = textureLoad(depthTex, max(fp - vec2i(1, 0), vec2i(0)), 0);
-  let dR = textureLoad(depthTex, min(fp + vec2i(1, 0), mx), 0);
-  let dU = textureLoad(depthTex, max(fp - vec2i(0, 1), vec2i(0)), 0);
-  let dD = textureLoad(depthTex, min(fp + vec2i(0, 1), mx), 0);
-  let np = u_frame.camRightNear.w;
-  let fpl = u_frame.camUpFar.w;
-  let z0 = rzLin(d0, np, fpl);
-  let zL = select(fpl, rzLin(dL, np, fpl), dL > 1e-6);
-  let zR = select(fpl, rzLin(dR, np, fpl), dR > 1e-6);
-  let zU = select(fpl, rzLin(dU, np, fpl), dU > 1e-6);
-  let zD = select(fpl, rzLin(dD, np, fpl), dD > 1e-6);
-  let dx = select(wp - lpUnproject(u0 - vec2f(iv.x, 0.0), dL), lpUnproject(u0 + vec2f(iv.x, 0.0), dR) - wp, abs(zR - z0) < abs(zL - z0));
-  let dy = select(wp - lpUnproject(u0 - vec2f(0.0, iv.y), dU), lpUnproject(u0 + vec2f(0.0, iv.y), dD) - wp, abs(zD - z0) < abs(zU - z0));
-  let V = safeNormalize(u_frame.camPosTime.xyz - wp, vec3f(0.0, 0.0, 1.0));
+  if (d0 <= 1e-6) { discard; }
   let gDim = max(vec2i(textureDimensions(gb1Tex)) - vec2i(1), vec2i(0));
   let gPx = clamp(fp, vec2i(0), gDim);
   let gb0 = textureLoad(gb0Tex, gPx, 0);
   let gb1 = textureLoad(gb1Tex, gPx, 0);
-  let useGb = gb1.a > 0.5;
-  var N = select(safeNormalize(cross(dy, dx), V), lpOctDec(gb1.rg), useGb);
+  let hasGbuf = u_frame.reserved0.x > 0.5;
+  // rgb10a2unorm gb1.a codes: 0 = non-PBR/cleared, 2/3 (~0.667) = already shaded by surface probes, 1.0 = fallback PBR surface.
+  if (hasGbuf && gb1.a < 0.85) { discard; }
+  let useGb = gb1.a >= 0.85;
+  let iv = u_frame.viewport.zw;
+  let u0 = (vec2f(fp) + 0.5) * iv;
+  let wp = lpUnproject(u0, d0);
+  let V = safeNormalize(u_frame.camPosTime.xyz - wp, vec3f(0.0, 0.0, 1.0));
+  var N: vec3f;
+  if (useGb) {
+    N = lpOctDec(gb1.rg);
+  } else {
+    let dL = textureLoad(depthTex, max(fp - vec2i(1, 0), vec2i(0)), 0);
+    let dR = textureLoad(depthTex, min(fp + vec2i(1, 0), mx), 0);
+    let dU = textureLoad(depthTex, max(fp - vec2i(0, 1), vec2i(0)), 0);
+    let dD = textureLoad(depthTex, min(fp + vec2i(0, 1), mx), 0);
+    let np = u_frame.camRightNear.w;
+    let fpl = u_frame.camUpFar.w;
+    let z0 = rzLin(d0, np, fpl);
+    let zL = select(fpl, rzLin(dL, np, fpl), dL > 1e-6);
+    let zR = select(fpl, rzLin(dR, np, fpl), dR > 1e-6);
+    let zU = select(fpl, rzLin(dU, np, fpl), dU > 1e-6);
+    let zD = select(fpl, rzLin(dD, np, fpl), dD > 1e-6);
+    let dx = select(wp - lpUnproject(u0 - vec2f(iv.x, 0.0), dL), lpUnproject(u0 + vec2f(iv.x, 0.0), dR) - wp, abs(zR - z0) < abs(zL - z0));
+    let dy = select(wp - lpUnproject(u0 - vec2f(0.0, iv.y), dU), lpUnproject(u0 + vec2f(0.0, iv.y), dD) - wp, abs(zD - z0) < abs(zU - z0));
+    N = safeNormalize(cross(dy, dx), V);
+  }
   if (dot(N, V) < 0.0) { N = -N; }
   let R = reflect(-V, N);
   let surfRough = select(u_prInfo.z, clamp(gb1.b, 0.03, 0.98), useGb);
@@ -954,26 +971,146 @@ fn lpUnproject(uv: vec2f, dz: f32) -> vec3f {
     }
   }
   let totalW = clamp(1.0 - remW, 0.0, 1.0);
-  if (totalW <= 0.001) { return vec4f(0.0); }
+  if (totalW <= 0.001) { discard; }
   let probeRgb = accum / max(totalW, 1e-4);
   let nDotV = clamp(dot(N, V), 1e-4, 1.0);
+  let oDim = max(vec2i(textureDimensions(opaqueTex, 0)) - vec2i(1), vec2i(0));
+  let h = max(textureLoad(opaqueTex, clamp(fp, vec2i(0), oDim), 0).rgb, vec3f(0.0));
+  let blendW = clamp(totalW * str, 0.0, 1.0);
   if (useGb) {
     let al = clamp(gb0.rgb, vec3f(0.0), vec3f(1.0));
     let mt = clamp(gb0.a, 0.0, 1.0);
     let F0 = mix(vec3f(0.04), al, mt);
     let FssEss = specE(F0, envBrdfAB(surfRough, nDotV));
-    let fMax = max(FssEss.r, max(FssEss.g, FssEss.b));
-    let alpha = clamp(totalW * fMax * clamp(u_prInfo.w, 0.0, 1.0), 0.0, 0.98);
-    let tint = select(vec3f(1.0), FssEss / max(fMax, 1e-4), fMax > 1e-4);
-    return vec4f(max(probeRgb * tint, vec3f(0.0)), alpha);
+    let ap = max(u_frame.sunColorAmb.w, 0.05);
+    let hA = u_frame.hdriParams.w > 0.75;
+    let uE = hA || (u_frame.modeParams.x != 5u && u_frame.hdriParams.w > 0.25);
+    let aS = select(ap, 1.0, hA);
+    var fbEnv: vec3f;
+    if (uE) {
+      let hm = u_frame.hdriParams.z;
+      fbEnv = textureSampleLevel(hdriEnvTex, probeSamp, lpHdriUv(R, u_frame.hdriParams.y), clamp(surfRough * hm, 0.0, hm)).rgb * u_frame.hdriParams.x * aS;
+    } else {
+      fbEnv = skyMirror(R, surfRough, clamp(surfRough * surfRough * 1.15, 0.0, 1.0), u_frame) * aS;
+    }
+    let oldSpec = min(max(fbEnv, vec3f(0.0)) * FssEss, h);
+    let newSpec = max(probeRgb, vec3f(0.0)) * FssEss;
+    return vec4f(max(h - oldSpec * blendW + newSpec * blendW, vec3f(0.0)), 1.0);
   }
-  let baseCol = max(textureSampleLevel(opaqueTex, probeSamp, i.uv * dSc, 0.0).rgb, vec3f(0.0));
   let fres = clamp(0.08 + 0.88 * pow(1.0 - nDotV, 4.0), 0.08, 0.92);
-  let alpha = clamp(totalW * fres * u_prInfo.w, 0.0, 0.88);
-  let tint = mix(vec3f(1.0), clamp(baseCol / max(dot(baseCol, vec3f(0.2126, 0.7152, 0.0722)), 0.15), vec3f(0.5), vec3f(1.4)), 0.15);
-  return vec4f(max(probeRgb * tint, vec3f(0.0)), alpha);
+  let alpha = clamp(blendW * fres, 0.0, 0.88);
+  return vec4f(max(mix(h, max(probeRgb, vec3f(0.0)), alpha), vec3f(0.0)), 1.0);
 }
 `;
+
+// Surface-shader local reflection probe injector (@group(3) @binding(12) t_localProbes + @binding(13) b_localProbes, 0 extra samplers via hdriSampler).
+const SURFACE_LOCAL_PROBE_WGSL = `struct G4LocalProbeGpu{centerPriority:vec4f,boxMinBlend:vec4f,boxMaxIntensity:vec4f,layerFlags:vec4u};
+@group(3)@binding(12)var t_localProbes:texture_2d_array<f32>;
+@group(3)@binding(13)var<storage,read>b_localProbes:array<G4LocalProbeGpu>;
+var<private> g4_lpWp:vec3f=vec3f(0.0);var<private> g4_lpInvAs:f32=1.0;var<private> g4_lpApplied:u32=0u;
+fn g4LpOctUv(dIn:vec3f)->vec2f{let d=safeNormalize(dIn,vec3f(0.0,1.0,0.0));let invL1=1.0/max(abs(d.x)+abs(d.y)+abs(d.z),1e-6);var p=d.xz*invL1;if(d.y<0.0){let sgn=vec2f(select(-1.0,1.0,p.x>=0.0),select(-1.0,1.0,p.y>=0.0));p=(vec2f(1.0)-abs(p.yx))*sgn;}return p*0.5+0.5;}
+fn g4LpParallax(wp:vec3f,rd:vec3f,pr:G4LocalProbeGpu)->vec3f{let invD=1.0/select(rd,vec3f(1e-6),abs(rd)<vec3f(1e-6));let t1=(pr.boxMaxIntensity.xyz-wp)*invD;let t2=(pr.boxMinBlend.xyz-wp)*invD;let tm=max(t1,t2);let dist=max(min(min(tm.x,tm.y),tm.z),0.0);return safeNormalize(wp+rd*dist-pr.centerPriority.xyz,rd);}
+fn g4LpObbW(wp:vec3f,pr:G4LocalProbeGpu)->f32{let m0=wp-pr.boxMinBlend.xyz;let m1=pr.boxMaxIntensity.xyz-wp;let mg=min(min(min(m0.x,m1.x),min(m0.y,m1.y)),min(m0.z,m1.z));if(mg<=0.0){return 0.0;}let t=clamp(mg/max(pr.boxMinBlend.w,1e-4),0.0,1.0);return t*t*(3.0-2.0*t);}
+fn evalSurfLocalProbes(wp:vec3f,R:vec3f,rg:f32,fb:vec3f,invAs:f32)->vec3f{let cnt=min(u32(round(max(u_frame.reserved1.x,0.0))),arrayLength(&b_localProbes));let str=clamp(u_frame.reserved1.z,0.0,1.0);if(cnt==0u||str<=0.001){return fb;}var acc=vec3f(0.0);var remW=1.0;let mMip=max(u_frame.reserved1.y,0.0);let mip=clamp(rg*mMip,0.0,mMip);for(var k=0u;k<cnt;k++){if(remW<=0.001){break;}let pr=b_localProbes[k];let w=g4LpObbW(wp,pr);if(w>0.001){let cDir=g4LpParallax(wp,R,pr);let col=textureSampleLevel(t_localProbes,hdriSampler,g4LpOctUv(cDir),i32(pr.layerFlags.x),mip).rgb*pr.boxMaxIntensity.w;let c=w*remW;acc+=col*c;remW-=c;}}let totW=clamp(1.0-remW,0.0,1.0);if(totW<=0.001){return fb;}return mix(fb,(acc/max(totW,1e-4))*invAs,totW*str);}
+`;
+
+/**
+ * Inject surface-shader BPCEM local reflection probes (`@group(3) @binding(12..13)`) into `envSp()` inside
+ * ordinary opaque PBR shaders without disturbing `light-cookies`, `strands`, `contactShadows`, `decals`,
+ * `areaLights`, `gbuf`, or `ssss` patch anchors.
+ */
+export function injectLocalProbeWgsl(code) {
+  if (!code || code.includes('fn evalSurfLocalProbes(') || !code.includes('fn envSp(') || !code.includes('fn shadePbrSurfaceEx(')) return code;
+  if (!code.includes('var R=reflect(-V,N);') || !code.includes('return g4_room.xyz+outside*g4_room.w;}')) return code;
+  let out = code;
+  out = out.replace('fn envSp(', `${SURFACE_LOCAL_PROBE_WGSL}fn envSp(`);
+  out = out.replace(
+    'if(g4_room.w<=0.0){return g4_room.xyz;}',
+    'if(g4_room.w<=0.0){return evalSurfLocalProbes(g4_lpWp,R,rg,g4_room.xyz,g4_lpInvAs);}',
+  );
+  out = out.replace(
+    'return g4_room.xyz+outside*g4_room.w;}',
+    'return evalSurfLocalProbes(g4_lpWp,R,rg,g4_room.xyz+outside*g4_room.w,g4_lpInvAs);}',
+  );
+  out = out.replace(
+    'var R=reflect(-V,N);',
+    'g4_lpWp=wp;g4_lpInvAs=1.0/max(aS,1e-4);g4_lpApplied=1u;var R=reflect(-V,N);',
+  );
+  return out;
+}
+
+function lpEnvBrdfAbCpu(r, nv) {
+  const a = r * r;
+  const a2 = a * a;
+  const t = a / (nv + a);
+  const x = 1 - nv;
+  const x2 = x * x;
+  const E = Math.max(0.05, Math.min(1, 1 - (a2 * (0.4 * nv + 0.2 * a) + 2 * t * (1 - t) * (0.1 + a)) / (1 + 0.5 * a)));
+  const B = Math.min((x2 * x2 * x + 2.6 * a * x2 * x) / (1 + 80 * a2 + 5 * t * r), E);
+  return [E - B, B];
+}
+
+/**
+ * Pure CPU reference matching BOTH surface-shader `evalSurfLocalProbes` and G-buffer `fs_local_probes`
+ * energy-conserving specular IBL replacement.
+ */
+export function evaluateLocalProbeSurface({
+  worldPos = [0, 0, 0],
+  normal = [0, 1, 0],
+  viewDir = [0, 1, 0],
+  albedo = [0.8, 0.8, 0.8],
+  metallic = 0,
+  roughness = 0.5,
+  directLight = [0, 0, 0],
+  diffuseIbl = [0, 0, 0],
+  fallbackSpecEnv = [0, 0, 0],
+  probeSample = () => [0, 0, 0],
+  probe,
+  strength = 1.0,
+  alreadyAppliedInSurface = false,
+} = {}) {
+  const rg = Math.max(0.03, Math.min(0.98, roughness));
+  const mt = Math.max(0, Math.min(1, metallic));
+  const nl = Math.hypot(normal[0], normal[1], normal[2]) || 1;
+  let nx = normal[0] / nl, ny = normal[1] / nl, nz = normal[2] / nl;
+  const vl = Math.hypot(viewDir[0], viewDir[1], viewDir[2]) || 1;
+  const vx = viewDir[0] / vl, vy = viewDir[1] / vl, vz = viewDir[2] / vl;
+  if (nx * vx + ny * vy + nz * vz < 0) { nx = -nx; ny = -ny; nz = -nz; }
+  const nv = Math.max(1e-4, Math.min(1, nx * vx + ny * vy + nz * vz));
+  const dotVN = vx * nx + vy * ny + vz * nz;
+  const rx = 2 * dotVN * nx - vx, ry = 2 * dotVN * ny - vy, rz = 2 * dotVN * nz - vz;
+  const [abX, abY] = lpEnvBrdfAbCpu(rg, nv);
+  const sumAb = Math.max(abX + abY, 0.05);
+  const baseOut = [0, 0, 0];
+  const fss = [0, 0, 0];
+  for (let c = 0; c < 3; c++) {
+    const al = Math.max(0, Math.min(1, albedo[c] ?? 0));
+    const f0 = 0.04 * (1 - mt) + al * mt;
+    const ms = 1 + f0 * (1 / sumAb - 1);
+    fss[c] = Math.max(0, Math.min(1, (f0 * abX + abY) * ms));
+    const diff = Math.max(0, 1 - fss[c]) * (1 - mt) * al * Math.max(0, diffuseIbl[c] ?? 0);
+    baseOut[c] = Math.max(0, (directLight[c] ?? 0) + diff + Math.max(0, fallbackSpecEnv[c] ?? 0) * fss[c]);
+  }
+  if (alreadyAppliedInSurface || !probe) {
+    return { applied: false, out: baseOut, mip: 0, weight: 0, correctedDir: [rx, ry, rz] };
+  }
+  const pc = parallaxCorrectRay(worldPos, [rx, ry, rz], probe);
+  const maxMip = Math.max(0, probe.maxMip ?? 5);
+  const mip = Math.max(0, Math.min(maxMip, rg * maxMip));
+  const blendW = Math.max(0, Math.min(1, pc.weight * Math.max(0, Math.min(1, strength))));
+  if (blendW <= 0.001) {
+    return { applied: false, out: baseOut, mip, weight: 0, correctedDir: pc.direction };
+  }
+  const pCol = probeSample(pc.direction, mip);
+  const inten = probe.intensity ?? 1.0;
+  const out = [0, 0, 0];
+  for (let c = 0; c < 3; c++) {
+    const oldSpec = Math.min(Math.max(0, fallbackSpecEnv[c] ?? 0) * fss[c], baseOut[c]);
+    const newSpec = Math.max(0, (pCol[c] ?? 0) * inten) * fss[c];
+    out[c] = Math.max(0, baseOut[c] - oldSpec * blendW + newSpec * blendW);
+  }
+  return { applied: true, out, mip, weight: blendW, correctedDir: pc.direction, fssEss: fss };
+}
 
 export class LocalProbeCompositePass {
   constructor(device, opts = {}) {
@@ -982,7 +1119,7 @@ export class LocalProbeCompositePass {
     this.octSize = Math.max(32, (opts.octSize ?? 256) | 0);
     this.octMips = Math.max(1, Math.min((opts.octMips ?? 6) | 0, Math.floor(Math.log2(this.octSize)) + 1));
     this.defaultRoughness = opts.defaultRoughness ?? 0.22;
-    this.strength = opts.strength ?? 0.75;
+    this.strength = opts.strength ?? 1.0;
     this.layers = 0;
     this.probeEnvArray = null;
     this.probeEnvView = null;
@@ -999,6 +1136,14 @@ export class LocalProbeCompositePass {
     this._gbFbView = null;
     this._bgl = null;
     this._pipe = null;
+  }
+
+  getSurfaceEntries(probePool) {
+    if (this.disposed || !this.probeEnvView || !probePool?.gpuBuffer) return null;
+    return [
+      { binding: 12, resource: this.probeEnvView },
+      { binding: 13, resource: { buffer: probePool.gpuBuffer } },
+    ];
   }
 
   ensureAtlas(minLayers = 1) {
@@ -1026,6 +1171,7 @@ export class LocalProbeCompositePass {
   _ensurePass() {
     if (this._pipe || this.disposed) return;
     const d = this.device, F = GPUShaderStage.FRAGMENT;
+    const rgbMask = (globalThis.GPUColorWrite?.RED ?? 1) | (globalThis.GPUColorWrite?.GREEN ?? 2) | (globalThis.GPUColorWrite?.BLUE ?? 4);
     this._bgl = d.createBindGroupLayout({
       label: 'local-probe-comp-bgl',
       entries: [
@@ -1038,6 +1184,7 @@ export class LocalProbeCompositePass {
         { binding: 6, visibility: F, buffer: { type: 'uniform' } },
         { binding: 7, visibility: F, texture: { sampleType: 'float', viewDimension: '2d' } },
         { binding: 8, visibility: F, texture: { sampleType: 'float', viewDimension: '2d' } },
+        { binding: 9, visibility: F, texture: { sampleType: 'float', viewDimension: '2d' } },
       ],
     });
     const mod = d.createShaderModule({ label: 'local-probe-comp-wgsl', code: LOCAL_PROBE_COMPOSITE_WGSL });
@@ -1050,23 +1197,20 @@ export class LocalProbeCompositePass {
         entryPoint: 'fs_local_probes',
         targets: [{
           format: 'rgba16float',
-          blend: {
-            color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' },
-            alpha: { srcFactor: 'zero', dstFactor: 'one', operation: 'add' },
-          },
+          writeMask: rgbMask,
         }],
       },
       primitive: { topology: 'triangle-list' },
     });
   }
 
-  encode(encoder, { frameBuf, depthView, opaqueView, targetView, probePool, width, height, drsW = width, drsH = height, rteOrigin = null, gb0View = null, gb1View = null }) {
-    if (this.disposed || !probePool?.count || !this.probeEnvView || !frameBuf || !depthView || !opaqueView || !targetView) return 0;
+  encode(encoder, { frameBuf, depthView, opaqueView, targetView, probePool, width, height, drsW = width, drsH = height, rteOrigin = null, gb0View = null, gb1View = null, hdriEnvView = null }) {
+    if (this.disposed || !probePool?.count || !this.probeEnvView || !frameBuf || !depthView || !opaqueView || !targetView || opaqueView === targetView) return 0;
     if (probePool.dirty || !probePool.gpuBuffer || (rteOrigin && (rteOrigin[0] || rteOrigin[1] || rteOrigin[2]))) {
       probePool.upload(this.device, rteOrigin);
     }
     this._ensurePass();
-    if ((!gb0View || !gb1View) && !this._gbFbTex) {
+    if ((!gb0View || !gb1View || !hdriEnvView) && !this._gbFbTex) {
       this._gbFbTex = this.device.createTexture({ label: 'local-probe-gb-fb', size: [1, 1, 1], format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
       this.device.queue.writeTexture?.({ texture: this._gbFbTex }, new Uint8Array([0, 0, 0, 0]), { bytesPerRow: 4, rowsPerImage: 1 }, [1, 1, 1]);
       this._gbFbView = this._gbFbTex.createView({ dimension: '2d' });
@@ -1088,6 +1232,7 @@ export class LocalProbeCompositePass {
         { binding: 6, resource: { buffer: this.uniBuf, offset: 0, size: 16 } },
         { binding: 7, resource: gb0View ?? this._gbFbView },
         { binding: 8, resource: gb1View ?? this._gbFbView },
+        { binding: 9, resource: hdriEnvView ?? this._gbFbView },
       ],
     });
     const pass = encoder.beginRenderPass({
