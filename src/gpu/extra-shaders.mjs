@@ -290,14 +290,17 @@ fn leafLight(i:MeshVsOut)->vec4f{
 struct LeafSamples { @location(0) color:vec4f, @builtin(sample_mask) coverage:u32 }
 @fragment fn fs_leaf4(i:MeshVsOut)->LeafSamples{
  let color=leafLight(i);
- let masks=array<u32,5>(0u,1u,9u,13u,15u);
- return LeafSamples(color,masks[u32(round(4.*leafCoverage))]);
+ return LeafSamples(color,cutMask4(leafCoverage,i.clip.xy));
 }
 @fragment fn fs_leaf(i:MeshVsOut)->@location(0)vec4f{
  let color=leafLight(i);if(leafCoverage<.5){discard;}return color;
 }
 @fragment fn fs_leaf_direct(i:MeshVsOut)->@location(0)vec4f{
- return vec4f(directTm(leafLight(i).rgb,i.clip.xy,u_frame.viewport.zw,u_frame.renderParams.x,u_frame.renderParams.w,(u_frame.modeParams.w>>24u)&3u),1.);
+ return vec4f(directTm(leafLight(i).rgb,i.clip.xy,u_frame.viewport.zw,u_frame.renderParams.x,u_frame.renderParams.w,(u_frame.modeParams.w>>24u)&3u),leafCoverage);
+}
+@fragment fn fs_leaf_direct1(i:MeshVsOut)->@location(0)vec4f{
+ let color=leafLight(i);if(leafCoverage<.5){discard;}
+ return vec4f(directTm(color.rgb,i.clip.xy,u_frame.viewport.zw,u_frame.renderParams.x,u_frame.renderParams.w,(u_frame.modeParams.w>>24u)&3u),1.);
 }`;
 export const LEAF_SCATTER_WGSL = PBR_SCATTER_WGSL.replace('scSurface(v.attr,m)',
   'scCoverage(r,v.attr,m,u_frame.camPosTime.xyz,scSurface(v.attr,m))') + LEAF_FS;
@@ -465,11 +468,14 @@ export function buildCustomFieldPbrWgsl(fieldWgsl, mode = 'mesh', opts = {}) {
     ? `@fragment fn fs_pbr(i:MeshVsOut,@builtin(front_facing)ff:bool)->@location(0)vec4f{var j=i;j.vCol=vec4f(1.0);let r=evalCfCore(j,ff,false);if(i.vCol.a<0.5){discard;}return r;}
 @fragment fn fs_pbr_direct(i:MeshVsOut,@builtin(front_facing)ff:bool)->@location(0)vec4f{var j=i;j.vCol=vec4f(1.0);let r=evalCfCore(j,ff,false);if(i.vCol.a<0.5){discard;}let ul=r.a<-0.5;return vec4f(directTm(r.rgb,i.clip.xy,u_frame.viewport.zw,select(u_frame.renderParams.x,1.0,ul),select(u_frame.renderParams.w,0.0,ul),(u_frame.modeParams.w>>24u)&3u),1.0);}`
     : `struct WboitOut{@location(0)accum:vec4f,@location(1)reveal:vec4f};
+struct G4CutOut{@location(0)c:vec4f,@builtin(sample_mask)mask:u32};
 @fragment fn fs_pbr(i:MeshVsOut,@builtin(front_facing)ff:bool)->@location(0)vec4f{return evalCfCore(i,ff,false);}
+@fragment fn fs_pbr_cutout4(i:MeshVsOut,@builtin(front_facing)ff:bool)->G4CutOut{g4_cutSmooth=true;let c=evalCfCore(i,ff,false);return G4CutOut(c,cutMask4(g4_cutCov,i.clip.xy));}
 @fragment fn fs_pbr_blend(i:MeshVsOut,@builtin(front_facing)ff:bool)->@location(0)vec4f{return evalCfCore(i,ff,true);}
 @fragment fn fs_wboit_accum(i:MeshVsOut,@builtin(front_facing)ff:bool)->WboitOut{let r=evalCfCore(i,ff,true);let a=clamp(r.a,0.0,1.0);if(a<=0.002){discard;}let lz=rzLin(i.clip.z,u_frame.camRightNear.w,u_frame.camUpFar.w);let w=clamp(pow(a,1.2)*max(1e-2,min(512.0,0.03/(1e-5+pow(lz/200.0,4.0)))),1e-2,512.0);return WboitOut(vec4f(r.rgb*a,a)*w,vec4f(a));}`;
   return `${pbrInclude}${vsOutStruct}${g1}\n${extBindWgsl}${pre}${s}
 fn evalCfCore(i:MeshVsOut,ff:bool,isBlend:bool)->vec4f{
+g4_cutCov=1.0;
 let dx=dpdx(i.worldPos);let dy=dpdy(i.worldPos);let ux=dpdx(i.uv);let uy=dpdy(i.uv);${needDpLocal ? 'let dlx=dpdx(i.localPos);let dly=dpdy(i.localPos);' : ''}var mt=materials[i.materialId];
 let n0=safeNormalize(i.worldNorm,vec3f(0.0,1.0,0.0));let xF=u32(round(max(mt.windFlags.z,0.0)));let fs=select(1.0,-1.0,!ff&&(xF&1u)!=0u);let Ng=n0*fs;${usePom ? 'let dnx=dpdx(Ng);let dny=dpdy(Ng);let gAa=select(clamp(0.25*max(dot(dnx,dnx),dot(dny,dny)),0.0,0.18),0.0,(xF&16u)!=0u);' : ''}
 let Vf=safeNormalize(u_frame.camPosTime.xyz-i.worldPos,vec3f(0.0,0.0,1.0));
@@ -477,7 +483,8 @@ var hasVT=false;var vT=vec3f(1.0,0.0,0.0);var vB=vec3f(0.0,0.0,1.0);var wtF=vec4
 if(dot(i.worldTan.xyz,i.worldTan.xyz)>0.25){hasVT=true;vT=safeNormalize(i.worldTan.xyz-n0*dot(i.worldTan.xyz,n0),vec3f(1.0,0.0,0.0))*fs;vB=cross(n0,vT)*select(1.0,-1.0,i.worldTan.w<0.0);wtF=vec4f(vT,select(1.0,-1.0,i.worldTan.w<0.0));}
 ${fiDecl}
 let mf=u32(round(max(mt.windFlags.w,0.0)));let cfOp=select(1.0,f32((mf>>8u)&4095u)/4095.0,(mf&8u)!=0u)${hOp ? '*clamp(fo.opacity,0.0,1.0)' : ''};
-if(!isBlend){let cfA=cfOp*i.vCol.a;if((xF&2u)!=0u){let hA=fract(52.982919*fract(dot(i.clip.xy,vec2f(0.06711056,0.00583715))+f32(u_frame.modeParams.w&63u)*0.618034));if(cfA<max(hA,0.01)){discard;}}else if(mt.optics.w>0.001&&cfA<mt.optics.w){discard;}}
+let cfA=clamp(cfOp*i.vCol.a,0.0,1.0);${usePom ? '' : 'let cfFw=fwidth(cfA);'}
+if(!isBlend){if((xF&2u)!=0u){if(cfA<max(cutIgn(i.clip.xy),0.01)){discard;}}else if(g4_cutSmooth){g4_cutCov=cutCov(mt.optics.w,cfA,${usePom ? '0.48' : 'cfFw'});if(g4_cutCov<select(0.125,0.001,u_frame.photoParams.x>0.5)){discard;}}else if(mt.optics.w>0.001&&cfA<mt.optics.w){discard;}}
 var N=Ng;${tbnDecl}${nrmCode}${bumpCode}
 ${hNo ? 'N=safeNormalize(N+fo.normalOffset,Ng);' : ''}
 ${usePom ? '' : 'let dnx=dpdx(N);let dny=dpdy(N);let gAa=select(clamp(0.25*max(dot(dnx,dnx),dot(dny,dny)),0.0,0.18),0.0,(xF&16u)!=0u);'}
@@ -862,6 +869,8 @@ export function registerExtraDescribed(described, args) {
   if (described.pSO) return;
   const { rp, pl, b, plSh, plP, vbC, dsSh, dsM, swapT } = args;
   const { cp, vbSC, plShS, plShSc, plPS, plPSc, plCl, plPk, plPkS, plPkSc, dsM32, dsR, dsA, hdrBl, pkT } = makeExtraEnv(args);
+  const cutFs = args.msaa === 4 ? 'fs_pbr_cutout4' : 'fs_pbr_cutout';
+  const cutDirectFs = args.msaa > 1 ? 'fs_pbr_cutout_direct' : 'fs_pbr_cutout_direct1';
   Object.assign(described, {
     pTr: rp(plP, PBR_MESH_WGSL, 'vs_pbr_mesh', 'fs_pbr_blend', { vb: vbC, c: 'back', t: hdrBl, ds: dsR, m: 0 }),
     pTrCW: rp(plP, PBR_MESH_WGSL, 'vs_pbr_mesh', 'fs_pbr_blend', { vb: vbC, c: 'back', ff: 'cw', t: hdrBl, ds: dsR, m: 0 }),
@@ -886,21 +895,21 @@ export function registerExtraDescribed(described, args) {
     shScD: rp(plShSc, SHADOW_SCATTER_RANGE_WGSL, 'vs_shadow_scatter', null, { vb: vbC, ds: dsSh }),
     pSO: rp(plPS, PBR_MESH_SKINNED_WGSL, 'vs_pbr_mesh_skinned', 'fs_pbr', { vb: vbSC, c: 'back', ds: dsM, m: 1 }),
     pSOCW: rp(plPS, PBR_MESH_SKINNED_WGSL, 'vs_pbr_mesh_skinned', 'fs_pbr', { vb: vbSC, c: 'back', ff: 'cw', ds: dsM, m: 1 }),
-    pSC: rp(plPS, PBR_MESH_SKINNED_WGSL, 'vs_pbr_mesh_skinned', 'fs_pbr_cutout', { vb: vbSC, ds: dsM, m: 1 }),
+    pSC: rp(plPS, PBR_MESH_SKINNED_WGSL, 'vs_pbr_mesh_skinned', cutFs, { vb: vbSC, ds: dsM, m: 1 }),
     pSD: rp(plPS, PBR_MESH_SKINNED_WGSL, 'vs_pbr_mesh_skinned', 'fs_pbr', { vb: vbSC, ds: dsM, m: 1 }),
-    pSCCW: rp(plPS, PBR_MESH_SKINNED_WGSL, 'vs_pbr_mesh_skinned', 'fs_pbr_cutout', { vb: vbSC, ff: 'cw', ds: dsM, m: 1 }),
+    pSCCW: rp(plPS, PBR_MESH_SKINNED_WGSL, 'vs_pbr_mesh_skinned', cutFs, { vb: vbSC, ff: 'cw', ds: dsM, m: 1 }),
     pSDCW: rp(plPS, PBR_MESH_SKINNED_WGSL, 'vs_pbr_mesh_skinned', 'fs_pbr', { vb: vbSC, ff: 'cw', ds: dsM, m: 1 }),
     pSTr: rp(plPS, PBR_MESH_SKINNED_WGSL, 'vs_pbr_mesh_skinned', 'fs_pbr_blend', { vb: vbSC, c: 'back', t: hdrBl, ds: dsR, m: 0 }),
     pSTrCW: rp(plPS, PBR_MESH_SKINNED_WGSL, 'vs_pbr_mesh_skinned', 'fs_pbr_blend', { vb: vbSC, c: 'back', ff: 'cw', t: hdrBl, ds: dsR, m: 0 }),
     pSTrDS: rp(plPS, PBR_MESH_SKINNED_WGSL, 'vs_pbr_mesh_skinned', 'fs_pbr_blend', { vb: vbSC, t: hdrBl, ds: dsR, m: 0 }),
     pSTrDSCW: rp(plPS, PBR_MESH_SKINNED_WGSL, 'vs_pbr_mesh_skinned', 'fs_pbr_blend', { vb: vbSC, ff: 'cw', t: hdrBl, ds: dsR, m: 0 }),
     pScLeaf: rp(plPSc, LEAF_SCATTER_WGSL, 'vs_pbr_scatter', args.msaa === 4 ? 'fs_leaf4' : 'fs_leaf', { vb: vbC, ds: dsM, m: 1 }),
-    pScLeafDirect: rp(plPSc, LEAF_SCATTER_WGSL, 'vs_pbr_scatter', 'fs_leaf_direct', { vb: vbC, t: swapT, ds: dsM, m: 1 }),
+    pScLeafDirect: rp(plPSc, LEAF_SCATTER_WGSL, 'vs_pbr_scatter', args.msaa === 4 ? 'fs_leaf_direct' : 'fs_leaf_direct1', { vb: vbC, t: swapT, ds: dsM, m: args.msaa === 4 ? 2 : 1 }),
     pScO: rp(plPSc, PBR_SCATTER_WGSL, 'vs_pbr_scatter', 'fs_pbr', { vb: vbC, c: 'back', ds: dsM, m: 1 }),
-    pScC: rp(plPSc, PBR_SCATTER_WGSL, 'vs_pbr_scatter', 'fs_pbr_cutout', { vb: vbC, ds: dsM, m: 1 }),
+    pScC: rp(plPSc, PBR_SCATTER_WGSL, 'vs_pbr_scatter', cutFs, { vb: vbC, ds: dsM, m: 1 }),
     pScD: rp(plPSc, PBR_SCATTER_WGSL, 'vs_pbr_scatter', 'fs_pbr', { vb: vbC, ds: dsM, m: 1 }),
     pScODirect: rp(plPSc, PBR_SCATTER_DIRECT_WGSL, 'vs_pbr_scatter', 'fs_pbr_direct', { vb: vbC, c: 'back', t: swapT, ds: dsM, m: 1 }),
-    pScCDirect: rp(plPSc, PBR_SCATTER_DIRECT_WGSL, 'vs_pbr_scatter', 'fs_pbr_cutout_direct', { vb: vbC, t: swapT, ds: dsM, m: 2 }),
+    pScCDirect: rp(plPSc, PBR_SCATTER_DIRECT_WGSL, 'vs_pbr_scatter', cutDirectFs, { vb: vbC, t: swapT, ds: dsM, m: 2 }),
     pScDDirect: rp(plPSc, PBR_SCATTER_DIRECT_WGSL, 'vs_pbr_scatter', 'fs_pbr_direct', { vb: vbC, t: swapT, ds: dsM, m: 1 }),
     cull: cp(plCl, CULL_COMPUTE_WGSL, 'cs_cull_scatter'),
     cl: cp(plCl, CLUSTER_LIGHTS_WGSL, 'cs_cluster_lights'),
@@ -945,7 +954,7 @@ export function buildFieldPipelines(pipes, graph, mode, made, BLEND, injectDdgiW
   const revB = { color: { srcFactor: 'zero', dstFactor: 'one-minus-src', operation: 'add' }, alpha: { srcFactor: 'zero', dstFactor: 'one-minus-src-alpha', operation: 'add' } };
   const variants = [
     ['opaque', 'fs_pbr', { format: 'rgba16float' }, true, 'back', pipes.msaa],
-    ['cutout', 'fs_pbr', { format: 'rgba16float' }, true, 'none', pipes.msaa],
+    ['cutout', pipes.msaa === 4 ? 'fs_pbr_cutout4' : 'fs_pbr', { format: 'rgba16float' }, true, 'none', pipes.msaa],
     ['blend', 'fs_pbr_blend', { format: 'rgba16float', blend: BLEND.alpha }, false, 'back', 1],
     ['blendDS', 'fs_pbr_blend', { format: 'rgba16float', blend: BLEND.alpha }, false, 'none', 1],
     ['wboit', 'fs_wboit_accum', [{ format: 'rgba16float', blend: addB }, { format: 'r8unorm', blend: revB }], false, 'none', 1],

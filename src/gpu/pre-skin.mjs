@@ -459,7 +459,10 @@ export class PreSkinSystem {
     const rawCode = baseDesc._code ?? baseDesc.vertex?.module?.code ?? fn.code;
     const vsScalarCode = patchPreSkinVertexScalarWgsl(rawCode);
     const scalarMod = vsScalarCode ? pipes._mod(vsScalarCode) : null;
-    const ep = blend && baseDesc.fragment?.entryPoint === 'fs_pbr' ? 'fs_pbr_blend' : baseDesc.fragment?.entryPoint;
+    let ep = blend && baseDesc.fragment?.entryPoint === 'fs_pbr' ? 'fs_pbr_blend' : baseDesc.fragment?.entryPoint;
+    if (sc <= 1 && ep === 'fs_pbr_cutout4') {
+      ep = (rawCode || '').includes('fn fs_pbr_cutout(') ? 'fs_pbr_cutout' : 'fs_pbr';
+    }
     const canTrim = eff >= 0 && baseDesc.fragment && TRIM_FS_RE.test(ep);
     const stageSrc = vsScalarCode ?? rawCode ?? baseDesc.vertex?.module;
     const vertConst = /^vs_pbr/.test(baseDesc.vertex?.entryPoint) && eff >= 0

@@ -48,6 +48,18 @@ export function injectGbufWgsl(code) {
       '@fragment fn fs_pbr_cutout(i:MeshVsOut,@builtin(front_facing)ff:bool)->G4GbufOut{let c=evalPbrCore(i,ff,false,true);return G4GbufOut(c,g4_gb0,g4_gb1);}',
     )
     .replace(
+      'struct G4CutOut{@location(0)c:vec4f,@builtin(sample_mask)mask:u32};',
+      'struct G4CutOut{@location(0)c:vec4f,@builtin(sample_mask)mask:u32};struct G4GbufCutOut{@location(0)c:vec4f,@location(1)gb0:vec4f,@location(2)gb1:vec4f,@builtin(sample_mask)mask:u32};',
+    )
+    .replace(
+      '@fragment fn fs_pbr_cutout4(i:MeshVsOut,@builtin(front_facing)ff:bool)->G4CutOut{g4_cutSmooth=true;let c=evalPbrCore(i,ff,false,true);return G4CutOut(c,cutMask4(g4_cutCov,i.clip.xy));}',
+      '@fragment fn fs_pbr_cutout4(i:MeshVsOut,@builtin(front_facing)ff:bool)->G4GbufCutOut{g4_cutSmooth=true;let c=evalPbrCore(i,ff,false,true);return G4GbufCutOut(c,g4_gb0,g4_gb1,cutMask4(g4_cutCov,i.clip.xy));}',
+    )
+    .replace(
+      '@fragment fn fs_pbr_cutout4(i:MeshVsOut,@builtin(front_facing)ff:bool)->G4CutOut{g4_cutSmooth=true;let c=evalCfCore(i,ff,false);return G4CutOut(c,cutMask4(g4_cutCov,i.clip.xy));}',
+      '@fragment fn fs_pbr_cutout4(i:MeshVsOut,@builtin(front_facing)ff:bool)->G4GbufCutOut{g4_cutSmooth=true;let c=evalCfCore(i,ff,false);return G4GbufCutOut(c,g4_gb0,g4_gb1,cutMask4(g4_cutCov,i.clip.xy));}',
+    )
+    .replace(
       '@fragment fn fs_pbr(i:MeshVsOut,@builtin(front_facing)ff:bool)->@location(0)vec4f{return evalCfCore(i,ff,false);}',
       '@fragment fn fs_pbr(i:MeshVsOut,@builtin(front_facing)ff:bool)->G4GbufOut{let c=evalCfCore(i,ff,false);return G4GbufOut(c,g4_gb0,g4_gb1);}',
     )

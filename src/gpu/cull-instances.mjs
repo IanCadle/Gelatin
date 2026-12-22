@@ -575,7 +575,9 @@ export class InstanceCuller {
     const modCode = direct ? PBR_MESH_CULLED_DIRECT_WGSL : PBR_MESH_CULLED_WGSL;
     const cw = baseKey.endsWith('CW');
     const twoSided = cutout || baseKey === 'pD' || baseKey === 'pDCW';
-    const entryPoint = direct ? (cutout ? 'fs_pbr_cutout_direct' : 'fs_pbr_direct') : (cutout ? 'fs_pbr_cutout' : 'fs_pbr');
+    const entryPoint = direct
+      ? (cutout ? (this.msaa > 1 ? 'fs_pbr_cutout_direct' : 'fs_pbr_cutout_direct1') : 'fs_pbr_direct')
+      : (cutout ? (this.msaa === 4 ? 'fs_pbr_cutout4' : 'fs_pbr_cutout') : 'fs_pbr');
     const baseLayout = this._getDrawLayout(pipes);
     const multisample = direct && cutout && this.msaa > 1 ? { count: this.msaa, alphaToCoverageEnabled: true } : { count: this.msaa };
     let desc;

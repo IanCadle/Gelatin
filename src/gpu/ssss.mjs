@@ -395,8 +395,12 @@ export class SsssPass {
     if (p) return p;
 
     const base = pipes._desc ? pipes._desc(fn, eff, pipes._sunVisActive, false, false, false) : fn();
-    const ep = base.fragment?.entryPoint;
-    const isCutout = ep === 'fs_pbr_cutout';
+    let ep = base.fragment?.entryPoint;
+    const isCutout = ep === 'fs_pbr_cutout' || ep === 'fs_pbr_cutout4';
+    if (msaa <= 1 && ep === 'fs_pbr_cutout4') {
+      const code = base._code ?? base.fragment?.module?.code ?? fn.code ?? '';
+      ep = code.includes('fn fs_pbr_cutout(') ? 'fs_pbr_cutout' : 'fs_pbr';
+    }
     const vertConst = /^vs_pbr/.test(base.vertex?.entryPoint) && eff >= 0
       ? filterStageConstants(base.vertex.module, base.vertex.entryPoint, { G4_KHR_EXT: (eff & KHR_EXT_BIT) ? 1 : 0 })
       : undefined;
@@ -423,7 +427,7 @@ export class SsssPass {
       multisample: { count: msaa },
     };
     if (isCutout && base.fragment) {
-      desc.fragment = { ...base.fragment, targets: [], ...(fragConst ? { constants: fragConst } : null) };
+      desc.fragment = { ...base.fragment, entryPoint: ep, targets: [], ...(fragConst ? { constants: fragConst } : null) };
     } else {
       delete desc.fragment;
     }
@@ -452,7 +456,8 @@ export class SsssPass {
     const vsPatched = usePreSkin ? patchPreSkinVertexScalarWgsl(rawCode) : null;
     const diffCode = injectSsssDiffWgsl(vsPatched ?? rawCode);
     const mod = pipes._mod(diffCode);
-    const ep = base.fragment?.entryPoint;
+    let ep = base.fragment?.entryPoint;
+    if (ep === 'fs_pbr_cutout4') ep = diffCode.includes('fn fs_pbr_cutout(') ? 'fs_pbr_cutout' : 'fs_pbr';
     const canTrim = eff >= 0 && ep && TRIM_FS_RE.test(ep);
     const vertConst = /^vs_pbr/.test(base.vertex?.entryPoint) && eff >= 0
       ? filterStageConstants(diffCode, base.vertex.entryPoint, { G4_KHR_EXT: (eff & KHR_EXT_BIT) ? 1 : 0 })
@@ -485,6 +490,7 @@ export class SsssPass {
       fragment: {
         ...base.fragment,
         module: mod,
+        entryPoint: ep,
         targets,
         ...(fragConst ? { constants: fragConst } : null),
       },

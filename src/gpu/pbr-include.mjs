@@ -502,6 +502,10 @@ var outside:vec3f;
 if(uE){let m=u_frame.hdriParams.z;outside=textureSampleLevel(hdriEnvTex,hdriSampler,hdriUv(R,u_frame.hdriParams.y),clamp(rg*m,0.0,m)).rgb*u_frame.hdriParams.x;}
 else{outside=skyMirror(R,rg,bl,u_frame);}
 return g4_room.xyz+outside*g4_room.w;}
+var<private> g4_cutSmooth:bool=false;var<private> g4_cutCov:f32=1.0;
+fn cutIgn(fc:vec2f)->f32{return fract(52.982919*fract(dot(fc,vec2f(0.06711056,0.00583715))+f32(u_frame.modeParams.w&63u)*0.618034));}
+fn cutCov(cut:f32,alpha:f32,fw:f32)->f32{if(cut<=0.001){return 1.0;}let s=clamp(fw,1e-4,max(2.0*min(cut,1.0-cut),1e-4));return clamp((alpha-cut)/s+0.5,0.0,1.0);}
+fn cutMask4(cov:f32,fc:vec2f)->u32{var masks=array<u32,5>(0u,1u,9u,13u,15u);if(u_frame.photoParams.x>0.5){let h=cutIgn(fc);let m0=masks[u32(clamp(floor(cov*4.0+h),0.0,4.0))];let r=u32(h*4.0)&3u;return ((m0<<r)|(m0>>(4u-r)))&15u;}return masks[u32(clamp(floor(cov*4.0+0.5),0.0,4.0))];}
 /*G4_CLIP_FN*/
 fn shadePbrSurfaceEx(i:PbrVsOut,m:MaterialGpu,Ng:vec3f,N:vec3f,dx:vec3f,dy:vec3f,ux:vec2f,uy:vec2f,alIn:vec3f,rgIn:f32,mt:f32,ccIn:f32,crIn:f32,ao:f32,em:vec3f,vT:vec3f,vB:vec3f,hasVT:bool,anMap:vec3f)->vec4f{
 /*G4_CLIP*/
