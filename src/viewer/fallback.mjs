@@ -25,6 +25,14 @@ export const BACKEND_SUPPORT = /* @__PURE__ */ Object.freeze({
   sheenRoughnessTexture: [false, false, 'the plain sheenRoughness is used'],
   iridescenceTexture: [false, false, 'the plain iridescence is used'],
   iridescenceThicknessTexture: [false, false, 'the maximum iridescence thickness is used'],
+  lightmapTexture: [false, false, 'baked lightmaps are not applied'],
+  shadowCatcher: [false, false, 'the surface is drawn normally instead of catching shadows only'],
+  clipPlanes: [false, false, 'the geometry is not clipped'],
+  polygonOffset: [false, false, 'coplanar surfaces are not depth-biased'],
+  positionOffset: [false, false, 'vertices keep their rest positions'],
+  deriveRoughness: [false, false, 'roughness is not derived from texture micro-relief'],
+  surfaceMicro: [false, false, 'micro-normal detail is omitted'],
+  terrainClip: [false, false, 'terrain clip-map blending is omitted'],
   triplanar: [false, false, 'the texture follows the UVs'],
   dispersion: [true, false, 'colours do not split'],
   anisotropy: [true, false, 'highlights stay round'],
@@ -48,6 +56,19 @@ export const BACKEND_SUPPORT = /* @__PURE__ */ Object.freeze({
   views: [true, false, 'only the main view is drawn'],
   ortho: [true, true, 'perspective projection is used'],
   taa: [false, false, 'frames are not blended'],
+  compactTextures: [false, false, 'textures are uploaded individually rather than packed into WebGPU arrays'],
+  maxExternalTextureSize: [false, false, 'external textures keep their native size'],
+  shadowRefreshMs: [false, false, 'shadows are redrawn every frame'],
+  opaqueOnly: [false, false, 'offscreen captures draw all layers'],
+  gpuCull: [false, false, 'frustum culling runs on the CPU instead of GPU compute'],
+  edgeSmoothing: [false, false, 'post-process edge smoothing is omitted'],
+  contactShadows: [false, false, 'screen-space contact shadows are omitted'],
+  taaMotionWeight: [false, false, 'frames are not blended'],
+  taaJitterScale: [false, false, 'frames are not blended'],
+  sunCascades: [false, false, 'a single sun shadow map is used'],
+  froxelFog: [false, false, 'volumetric fog shafts are omitted'],
+  ssrVndf: [false, false, 'only the sky is reflected'],
+  gi: [false, false, 'real-time diffuse GI probes are omitted'],
 });
 
 const BACKENDS = ['webgl2', 'software'], TITLES = { webgl2: 'WebGL 2', software: 'software' };
@@ -55,7 +76,8 @@ const BACKENDS = ['webgl2', 'software'], TITLES = { webgl2: 'WebGL 2', software:
 /** Whether a backend draws one of the BACKEND_SUPPORT inputs. */
 export const supports = (backend, name) => BACKEND_SUPPORT[name]?.[BACKENDS.indexOf(backend)] ?? true;
 
-const isSet = (v) => v != null && v !== false && v !== 0 && v !== 'none' && v !== 'solid' && v.length !== 0;
+const isSet = (v) => v != null && v !== false && v !== 0 && v !== 'none' && v !== 'solid' && v !== 'off' && v.length !== 0
+  && !(typeof v === 'object' && !Array.isArray(v) && (v.enabled === false || v.mode === 'off'));
 
 /** Warn, once for each, about what `input` asks for and `backend` leaves out. `usual` holds values nobody needs to hear about. */
 export function warnDropped(backend, input, usual = {}) {
@@ -69,6 +91,45 @@ const warnEnvironment = (backend, env) => {
   if (env && typeof env === 'object') warnDropped(backend, env, { ...normalizeEnvironment(), ...ENVIRONMENT_PRESETS[env.preset] });
 };
 
+function materialFeatures(m) {
+  if (!m || typeof m !== 'object') return m;
+  const fg = m.fieldGraph, h = fg?.ast?.height;
+  const posOff = Boolean(fg && (fg.hasVertexStage || fg.wgslVertex || fg.ast?.positionOffset));
+  const sc = Boolean(m.shadowCatcher || m.layer === 'shadow-catcher');
+  if (!h && !posOff && !sc) return m;
+  return {
+    ...m,
+    ...(h ? { height: h.op !== 'const' } : null),
+    ...(posOff ? { positionOffset: true } : null),
+    ...(sc ? { shadowCatcher: true } : null),
+  };
+}
+
+function optFeatures(opts) {
+  if (!opts || typeof opts !== 'object') return null;
+  return {
+    hdri: opts.hdri,
+    taa: opts.taa,
+    ssrStrength: opts.ssr,
+    shadows: opts.shadows,
+    views: opts.views?.length > 1,
+    ortho: opts.ortho ?? opts.camera?.ortho,
+    compactTextures: opts.compactTextures,
+    maxExternalTextureSize: opts.maxExternalTextureSize,
+    shadowRefreshMs: Number(opts.shadowRefreshMs) > 0 ? opts.shadowRefreshMs : false,
+    opaqueOnly: opts.opaqueOnly,
+    gpuCull: opts.gpuCull,
+    edgeSmoothing: opts.edgeSmoothing,
+    contactShadows: opts.contactShadows,
+    taaMotionWeight: opts.taaMotionWeight,
+    taaJitterScale: opts.taaJitterScale,
+    sunCascades: Number(opts.sunCascades) > 2 ? opts.sunCascades : false,
+    froxelFog: opts.froxelFog,
+    ssrVndf: opts.ssrVndf,
+    gi: opts.gi,
+  };
+}
+
 /** Whether a `topology` is one of triangles. Lines and points have no area. */
 export const isFilled = (topology) => !topology || topology.startsWith('triangle');
 
@@ -78,24 +139,32 @@ const scanScene = (backend, scene, opts, hit) => {
   hit({
     lights: opts?.lights ?? scene?.lights,
     skinning: scene?.skins?.length ? true : scene?.objects?.some((o) => o?.mesh?.joints || o?.mesh?.skinOffsets),
-    ...(opts ? { hdri: opts.hdri, taa: opts.taa, ssrStrength: opts.ssr, shadows: opts.shadows, views: opts.views?.length > 1, ortho: opts.ortho ?? opts.camera?.ortho } : {}),
+    ...(optFeatures(opts) ?? {}),
   });
   for (const { mesh, morphWeights: w, topology = mesh?.topology } of (scene?.objects ?? []).filter(Boolean)) {
     if (mesh?.morphTargets?.length || mesh?.morphOffsets?.length) hit({ morphWeights: w?.some?.((v) => v !== 0) });
     if (!isFilled(topology)) hit({ topology });
   }
-  for (const m of new Set([...(scene?.materials ?? []), ...(scene?.objects ?? []).flatMap((o) => { const w = o && wornMaterial(scene, o); return Array.isArray(w) ? w : [w]; })])) {
-    const h = m?.fieldGraph?.ast?.height;
-    hit(h ? { ...m, height: h.op !== 'const' } : m);
+  const mats = new Set(scene?.materials ?? []);
+  for (const o of scene?.objects ?? []) {
+    if (!o) continue;
+    const w = wornMaterial(scene, o);
+    for (const m of Array.isArray(w) ? w : [w]) if (m) mats.add(m);
+    for (const g of o.groups ?? []) if (g?.material && typeof g.material === 'object') mats.add(g.material);
   }
+  for (const layer of scene?.scatterLayers ?? []) {
+    if (!layer) continue;
+    const w = layer.material ?? wornMaterial(scene, layer);
+    for (const m of Array.isArray(w) ? w : [w]) if (m) mats.add(m);
+  }
+  for (const m of mats) hit(materialFeatures(m));
 };
 
 /** Tell the author of a scene what `backend` will leave out. */
 export function warnScene(backend, scene) { scanScene(backend, scene, null, (x, u) => warnDropped(backend, x, u)); }
 
 function warnMaterial(backend, m) {
-  const h = m?.fieldGraph?.ast?.height;
-  warnDropped(backend, h ? { ...m, height: h.op !== 'const' } : m);
+  warnDropped(backend, materialFeatures(m));
 }
 
 /** Deterministic sorted list of BACKEND_SUPPORT feature names that `scene`/`opts` use but `backend` omits. */
@@ -268,6 +337,12 @@ export class FallbackRenderer extends SceneEdits {
     this._world = new FallbackScene(asScene(null), () => {});
     this.environment = normalizeEnvironment(opts.environment);
     warnEnvironment(backend, opts.environment);
+    this._warnOptions(opts);
+  }
+
+  _warnOptions(opts) {
+    const f = optFeatures(opts);
+    if (f) warnDropped(this.backend, f);
   }
 
   get scene() { return this._world.scene; }
@@ -318,6 +393,11 @@ export class FallbackRenderer extends SceneEdits {
   setHDRI(source) { warnDropped(this.backend, { hdri: source }); return Promise.resolve(null); }
   setTAA(on) { warnDropped(this.backend, { taa: on }); return Promise.resolve(); }
   setSSR(on) { warnDropped(this.backend, { ssrStrength: on }); return Promise.resolve(); }
+  setClipPlanes(planes) { warnDropped(this.backend, { clipPlanes: planes }); return null; }
+  setGI(mode) { warnDropped(this.backend, { gi: mode }); return Promise.resolve(null); }
+  setFroxelFog(on) { warnDropped(this.backend, { froxelFog: on }); return Promise.resolve(null); }
+  getSunCascades() { return this.backend === 'webgl2' ? 1 : 0; }
+  setSunCascades(count) { if (Number(count) > 2) warnDropped(this.backend, { sunCascades: count }); return this.getSunCascades(); }
   /** There are no blended frames to forget. */
   resetTAA() {}
 

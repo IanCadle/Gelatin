@@ -17,7 +17,7 @@ export const VIEWER_PROFILES = /* @__PURE__ */ Object.freeze({
   cinema: { maxDpr: 2, shadowSize: 2048, softwareMaxDim: 640, drs: false },
 });
 
-const RENDERER_OPTIONS = 'environment antialias powerPreference extraFieldMaterials msaa anisotropy ssao contactShadows ssgi ssr taa shadows shadowSize pbrTexSize maxExternalTextureSize compactTextures pbrLayers preserveDrawingBuffer prewarmPipelines gpu alphaMode forceBaseline gpuCull deferMaterialVariants recoveryBackoffMs maxFieldPipelines toneMapping gi rvt atmosphere swRaster floatingOrigin timestampQueries taaMotionWeight taaJitterScale edgeSmoothing shadowRefreshMs trackVram'.split(' ');
+const RENDERER_OPTIONS = 'environment antialias powerPreference extraFieldMaterials msaa anisotropy ssao contactShadows ssgi ssr ssrVndf taa shadows shadowSize sunCascades pbrTexSize maxExternalTextureSize compactTextures pbrLayers preserveDrawingBuffer prewarmPipelines gpu alphaMode forceBaseline gpuCull deferMaterialVariants recoveryBackoffMs maxFieldPipelines toneMapping froxelFog gi rvt atmosphere swRaster floatingOrigin timestampQueries taaMotionWeight taaJitterScale edgeSmoothing shadowRefreshMs trackVram'.split(' ');
 const MOUNT_OPTIONS = /* @__PURE__ */ new Set([
   ...RENDERER_OPTIONS,
   ...'preferredBackend strictBackend quality maxDpr aov interactive ignoreAddressBarResize resizeDebounceMs softwareMaxDim camera autoFrame continuous pauseWhenHidden reducedMotion ariaLabel debug onPick onAovChange onBackendSelected onTick onDeviceLost onDeviceRestored onDeviceLostPermanent signal drs targetFrameMs grid'.split(' '),
@@ -680,6 +680,7 @@ export function renderViewerToTexture(ctx, pose, settings) {
   const state = new OrbitCameraController({ ...pose, onWarning: ctx.note }).getCameraState(width / height);
   ctx.markDirty();
   if (ctx.renderer.renderToTexture) return ctx.renderer.renderToTexture(state, ctx.elapsed, { ...o, width, height });
+  if (o.opaqueOnly) warnOnce(`The ${ctx.renderer.backend === 'software' ? 'software' : 'WebGL 2'} backend does not draw "opaqueOnly": offscreen captures draw all layers. WebGPU draws it.`);
   const r = ctx.softwarePicture(ctx.scene, state, { width, height, time: ctx.elapsed, environment: ctx.renderer.environment, layerMask: o.layerMask ?? ctx.camLayerMask });
   return { rgba: r.rgba, width: r.width, height: r.height };
 }
@@ -1556,7 +1557,7 @@ export async function mountViewerImpl(host, sceneOrFactory, opts, loaders) {
       await r.init(canvas);
       return r;
     },
-    async software() { return new (await loaders.software()).SoftwareRenderer(canvas, { ...rendererOptions, softwareMaxDim: opts.softwareMaxDim ?? profile.softwareMaxDim }).init(); },
+    async software() { return new (await loaders.software()).SoftwareRenderer(canvas, { ...rendererOptions, shadows: opts.shadows, softwareMaxDim: opts.softwareMaxDim ?? profile.softwareMaxDim }).init(); },
   };
   const order = ['webgpu', 'webgl2', 'software'], failed = [];
   for (const name of wanted === 'auto' ? order : opts.strictBackend ? [wanted] : order.slice(order.indexOf(wanted))) {
