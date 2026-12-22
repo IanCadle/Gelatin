@@ -157,7 +157,7 @@ fn g4_default_uniforms() -> G4FieldUniforms {
 }
 fn g4_eval_material(fi: G4FieldInput, u: G4FieldUniforms) -> G4MaterialOut {
   let reflVp = mat4x4f(u.vp0, u.vp1, u.vp2, u.vp3);
-  let clipR = reflVp * vec4f(fi.pos, 1.0);
+  let clipR = reflVp * vec4f(fi.pos - u_frame.rteOrigin.xyz, 1.0);
   let invW = 1.0 / max(abs(clipR.w), 1e-5);
   var uvR = vec2f(clipR.x * invW * 0.5 + 0.5, 0.5 - clipR.y * invW * 0.5);
   let dist = u.params.z;

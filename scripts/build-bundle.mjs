@@ -42,7 +42,7 @@ for (const [name, entry, limit] of [
   ['@gelatin/engine/gltf', 'gltf/index', 55], // v4.0: HDR KTX2, meshopt COLOR, variants, animation_pointer, node_visibility (BasisU/Zstd lazy)
   ['@gelatin/engine/anim', 'anim/index', 28], // v4.0: inertialization, additive layers, bone masks, root motion, DQS, FABRIK
   ['@gelatin/engine/fx', 'fx/index', 24], // v4.0: analytical curl + compaction + depth fade + Sabine/Eyring room reverb + HRTF budget + occlusion
-  ['@gelatin/engine/meshlet', 'meshlet/public', 58], // v4.0 + 0.4d + 1.5: shared fixed-sun PBR_HDR include + render-state/lightmap/stencil/DDGI parity
+  ['@gelatin/engine/meshlet', 'meshlet/public', 58], // v4.0 + 0.4d + 1.5 + 1.10: shared fixed-sun PBR_HDR + parity + 1,664 B FrameUniforms + RTE triplanar
   ['@gelatin/engine/world', 'world/index', 55], // v1.4: FloatingOrigin64, WorldStreamer, VSM, RVT, Planetary Atmosphere, Cascaded DDGI, SW Raster, DAG Streamer
   ['@gelatin/engine/sim', 'sim/index', 48], // v4.0: 16-bin SAH BVH, GJK-Ray, DynamicAABBTree, verifyWalkability, XPBD drapeCloth/dropToRest
   ['@gelatin/engine/bake', 'bake/public', 120], // v4.0: whole entry includes offline IR/meshlet/CWBVH baker (visitor loadSceneSnapshot is measured below)

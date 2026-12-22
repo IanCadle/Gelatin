@@ -2884,7 +2884,7 @@ export function bootResourcesOp(r, d, s) {
   r._sClm = d.createSampler({ ...clamped, mipmapFilter: 'linear' });
   r._sCmp = d.createSampler({ ...clamped, compare: 'less-equal' });
   for (const [k, sz, u, lb] of [
-    ['_frameBuffer', FRAME_UNIFORM_BYTES + 128, UNIFORM, 'frame-uniforms'],
+    ['_frameBuffer', FRAME_UNIFORM_BYTES, UNIFORM, 'frame-uniforms'],
     ['_lightMatrixBuffer', MAX_LOCAL_SHADOWS * 64, UNIFORM, 'local-shadow-mats'], ['_lightBuffer', MAX_CLUSTER_LIGHTS * 64, STORAGE, 'cluster-lights'],
     ['_clusterBuffer', (CLUSTER_COUNT + 2) * 8, STORAGE, 'cluster-grid'], ['_clusterList', CLUSTER_COUNT * CLUSTER_MAX_LIGHTS * 4, GPUBufferUsage.STORAGE, 'cluster-indices'],
     ['_pickBuffer', 256, GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST, 'pick-readback'], ['_ddgiFallbackBuf', 144, UNIFORM, 'ddgi-fallback'],
@@ -3986,6 +3986,7 @@ export function writeFrameOp(r, cam, time, viewport, rttTarget) {
     prevT, Math.max(0, time - prevT), drsActive ? drsW / r.width : 1.0, drsActive ? drsH / r.height : 1.0,
   ], 312);
   r._packClipPlanes(ox, oy, oz, useRte);
+  f[352] = ox; f[353] = oy; f[354] = oz; f[355] = 0;
   r.device.queue.writeBuffer(r._frameBuffer, 0, r._frameData);
   r._uploadBytesFrame += r._frameData.byteLength;
 

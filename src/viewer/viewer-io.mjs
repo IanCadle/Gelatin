@@ -739,9 +739,9 @@ export const glFieldFs = (source, fields, extSpecs = null, opts = null) => {
   const outBody = /\bstruct\s+G4MaterialOut\s*\{([^}]*)\}/.exec(s)?.[1] ?? '';
   const hasOut = (k) => new RegExp(`\\b${k}\\b`).test(outBody);
   const fiMap = {
-    pos: 'wp', normal: 'G', uv: 'uv0', time: 'TIME',
+    pos: '(wp+RTE.xyz)', normal: 'G', uv: 'uv0', time: 'TIME',
     curvature: 'at.x', cavity: 'at.y', thickness: 'at.w',
-    viewDir: 'vDir(wp)', cameraPos: 'E[0].xyz',
+    viewDir: 'vDir(wp)', cameraPos: '(E[0].xyz+RTE.xyz)',
     tangent: 'wtF', worldTan: 'wtF', uv1: 'uv1', localPos: 'lpos', vertexScalar: '0.',
   };
   let fiArgs;
@@ -754,7 +754,7 @@ export const glFieldFs = (source, fields, extSpecs = null, opts = null) => {
       else fiArgs.push(ftp === 'vec4' ? 'vec4(0.)' : ftp === 'vec3' ? 'vec3(0.)' : ftp === 'vec2' ? 'vec2(0.)' : ftp === 'uint' ? '0u' : ftp === 'int' ? '0' : ftp === 'bool' ? 'false' : '0.');
     }
   } else {
-    fiArgs = ['wp', 'G', 'uv0', 'TIME', 'at.x', 'at.y', 'at.w', 'vDir(wp)', 'E[0].xyz'];
+    fiArgs = ['(wp+RTE.xyz)', 'G', 'uv0', 'TIME', 'at.x', 'at.y', 'at.w', 'vDir(wp)', '(E[0].xyz+RTE.xyz)'];
   }
   const hAo = hasOut('ao'), hNo = hasOut('normalOffset'), hN = hasOut('normal'), hH = !outBody || hasOut('height');
   const hEm = !outBody || hasOut('emissive'), hCo = !outBody || hasOut('clearcoat');
@@ -972,6 +972,7 @@ export function packGlFrame(env, cam, time, sh, rte, out, tm = 0) {
   out[56] = v[0]; out[57] = v[4]; out[58] = v[8]; out[59] = Number(cam.projGL?.[15] === 1 || Boolean(cam.ortho));
   out[60] = v[1]; out[61] = v[5]; out[62] = v[9]; out[63] = tm;
   out.fill(0, 64, 104);
+  if (out.length >= 108) { out[104] = rte ? rte[0] : 0; out[105] = rte ? rte[1] : 0; out[106] = rte ? rte[2] : 0; out[107] = 0; }
 }
 
 const GL_MAT_SLOTS = ['baseColorTexture', 'normalTexture', 'metallicRoughnessTexture', 'occlusionTexture', 'emissiveTexture', 'anisotropyTexture', 'thicknessTexture', 'clearcoatNormalTexture'];

@@ -424,6 +424,7 @@ export interface MaterialInput {
   uvRotation?: number;
   wrapS?: 'repeat' | 'clamp' | 'mirror' | number;
   wrapT?: 'repeat' | 'clamp' | 'mirror' | number;
+  /** World-space triplanar texture blend (`0..1` or boolean; stays locked across 256 m RTE origin shifts, Float32-accurate to ~10 km). */
   triplanar?: boolean | number;
   normalStrength?: number;
   aoStrength?: number;

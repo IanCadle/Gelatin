@@ -59,8 +59,8 @@ function gatherScatter(gl, state, item, eye) {
 
 const head = (ubo, lt) => `#version 300 es
 precision highp float;precision highp int;precision highp sampler2DShadow;precision highp sampler2DArray;precision highp sampler3D;
-${ubo ? `layout(std140) uniform FrameBlock{vec4 E[16];vec4 H[10];};${lt ? `layout(std140) uniform LightBlock{vec4 LC;vec4 LT[${MAX_LT * 4}];};` : ''}`
-    : `uniform vec4 E[16],H[10];${lt ? `uniform vec4 LC;uniform vec4 LT[${MAX_LT * 4}];` : ''}`}
+${ubo ? `layout(std140) uniform FrameBlock{vec4 E[16];vec4 H[10];vec4 RTE;};${lt ? `layout(std140) uniform LightBlock{vec4 LC;vec4 LT[${MAX_LT * 4}];};` : ''}`
+    : `uniform vec4 E[16],H[10],RTE;${lt ? `uniform vec4 LC;uniform vec4 LT[${MAX_LT * 4}];` : ''}`}
 uniform vec4 M[23];uniform uint pid;
 const float PI=3.14159265,TAU=6.28318531;
 #define SUN E[1].xyz
@@ -457,7 +457,7 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     this.shadowSize = this.opts.shadows === false ? 0 : this.opts.shadowSize ?? 1024;
     this._h = { src: null, opts: {}, seq: 0, ready: Promise.resolve(null), env: null };
     this._b = {
-      fr: new Float32Array(24), fb: new Float32Array(104), lb: new Float32Array(4 + MAX_LT * 16),
+      fr: new Float32Array(24), fb: new Float32Array(108), lb: new Float32Array(4 + MAX_LT * 16),
       rm: new Float32Array(16), rvp: new Float32Array(16), ivp: new Float32Array(16), vr: new Float32Array(16),
       cp: new Float32Array(16), cv: new Float32Array(16), cvp: new Float32Array(16),
       bd: new Float32Array(1024), sbd: new Float32Array(1024), culled: 0,
@@ -1102,7 +1102,7 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     const gl = this.gl, at = p.at;
     if (at.VP) gl.uniformMatrix4fv(at.VP, false, f.vp);
     if (at.scatterOrigin) gl.uniform3f(at.scatterOrigin, f.rte?.[0] ?? 0, f.rte?.[1] ?? 0, f.rte?.[2] ?? 0);
-    if (!p.uf) { if (at.E) gl.uniform4fv(at.E, f.e); if (at.H) gl.uniform4fv(at.H, f.h); }
+    if (!p.uf) { if (at.E) gl.uniform4fv(at.E, f.e); if (at.H) gl.uniform4fv(at.H, f.h); if (at.RTE) gl.uniform4fv(at.RTE, f.r); }
     if (!p.ul) { if (at.LC) gl.uniform4fv(at.LC, f.lc); if (at.LT) gl.uniform4fv(at.LT, f.lt); }
     if (at.LLM && f.lsh?.mode) gl.uniformMatrix4fv(at.LLM, false, f.lsh.m);
     if (at.A) gl.uniform1i(at.A, f.aov);
@@ -1443,20 +1443,20 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
       }
     }
 
-    const e = B.fb.subarray(0, 64), lc = B.lb.subarray(0, 4), lt = B.lb.subarray(4, 4 + Math.max(1, nl) * 16);
+    const e = B.fb.subarray(0, 64), r = B.fb.subarray(104, 108), lc = B.lb.subarray(0, 4), lt = B.lb.subarray(4, 4 + Math.max(1, nl) * 16);
     setBlend(gl, s.st, false); setDepth(gl, s.st, true, true, gl.LEQUAL);
     if (shOn) {
       const sz = this.shadowSize;
       if (!s.sh) s.sh = this._depthTarget(sz, sz);
       bindTex(gl, s.st, s.hasS, UNITS.sm, null, null);
       gl.disable(gl.SCISSOR_TEST); gl.bindFramebuffer(gl.FRAMEBUFFER, s.sh.fbo); gl.viewport(0, 0, sz, sz); gl.clear(gl.DEPTH_BUFFER_BIT);
-      this._drawSolidPlan(plan, 'shadow', { vp: sun.matrix, e, h: hv, lc, lt, nl, rte }, true, allBatchCastVis, true);
+      this._drawSolidPlan(plan, 'shadow', { vp: sun.matrix, e, h: hv, r, lc, lt, nl, rte }, true, allBatchCastVis, true);
       bindTex(gl, s.st, s.hasS, UNITS.sm, s.sh.tex, null);
       if (B.lsh.mode === 1) {
         if (!s.lsh1) s.lsh1 = this._depthTarget(512, 512);
         bindTex(gl, s.st, s.hasS, UNITS.uLocSm, null, null);
         gl.disable(gl.SCISSOR_TEST); gl.bindFramebuffer(gl.FRAMEBUFFER, s.lsh1.fbo); gl.viewport(0, 0, 512, 512); gl.clear(gl.DEPTH_BUFFER_BIT);
-        this._drawSolidPlan(plan, 'shadow', { vp: B.lsh.m.subarray(0, 16), e, h: hv, lc, lt, nl, rte }, true, allBatchCastVis, true);
+        this._drawSolidPlan(plan, 'shadow', { vp: B.lsh.m.subarray(0, 16), e, h: hv, r, lc, lt, nl, rte }, true, allBatchCastVis, true);
         bindTex(gl, s.st, s.hasS, UNITS.uLocSm, s.lsh1.tex, null);
       } else if (B.lsh.mode === 2) {
         if (!s.lsh6) s.lsh6 = this._depthTarget(768, 512);
@@ -1465,7 +1465,7 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
         for (let fi = 0; fi < 6; fi++) {
           const tx = (fi % 3) * 256, ty = (fi / 3 | 0) * 256;
           gl.viewport(tx, ty, 256, 256); gl.scissor(tx, ty, 256, 256); gl.clear(gl.DEPTH_BUFFER_BIT);
-          this._drawSolidPlan(plan, 'shadow', { vp: B.lsh.m.subarray(fi * 16, fi * 16 + 16), e, h: hv, lc, lt, nl, rte }, true, allBatchCastVis, true);
+          this._drawSolidPlan(plan, 'shadow', { vp: B.lsh.m.subarray(fi * 16, fi * 16 + 16), e, h: hv, r, lc, lt, nl, rte }, true, allBatchCastVis, true);
         }
         gl.disable(gl.SCISSOR_TEST);
         bindTex(gl, s.st, s.hasS, UNITS.uLocSm, s.lsh6.tex, null);
@@ -1480,7 +1480,7 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(vx, vy, vw, vh);
     if (box) { gl.enable(gl.SCISSOR_TEST); gl.scissor(vx, vy, vw, vh); } else gl.disable(gl.SCISSOR_TEST);
     gl.clear(opts?.clear !== false ? gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT : gl.DEPTH_BUFFER_BIT);
-    const f = { vp, e, h: hv, lc, lt, nl, aov, sun, rte, lsh: B.lsh, cam: camera, vh };
+    const f = { vp, e, h: hv, r, lc, lt, nl, aov, sun, rte, lsh: B.lsh, cam: camera, vh };
     this._drawSolidPlan(plan, 'plain', f, aov !== AOV_MODES.pickId, allBatchesInView, false);
     this._sky(f, camera, vw / vh);
     if (plan.waters.length) {
@@ -1560,7 +1560,7 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     const vp = rte && camera.projGL ? mat4.viewProjRTE(eye, camera.target, camera.up ?? [0, 1, 0], camera.projGL, B.rvp) : camera.viewProjGL;
     glIoMod.packGlFrame(this.environment, camera, this._time ?? 0, 0, rte, B.fb);
     if (s.ubo) { gl.bindBuffer(gl.UNIFORM_BUFFER, s.fUbo); gl.bufferSubData(gl.UNIFORM_BUFFER, 0, B.fb); gl.bindBufferBase(gl.UNIFORM_BUFFER, 0, s.fUbo); }
-    const f = { vp, e: B.fb.subarray(0, 64), h: B.fb.subarray(64, 104), lc: B.lb.subarray(0, 4), lt: B.lb.subarray(4, 20), nl: 0, rte, cam: camera, vh: this.height }, out = new Uint32Array(4);
+    const f = { vp, e: B.fb.subarray(0, 64), h: B.fb.subarray(64, 104), r: B.fb.subarray(104, 108), lc: B.lb.subarray(0, 4), lt: B.lb.subarray(4, 20), nl: 0, rte, cam: camera, vh: this.height }, out = new Uint32Array(4);
     for (const it of s.items) if (it.entry.visible !== false && ((it.entry.layerMask ?? 1) & cm)) {
       if (it.rangeWindow) gatherScatter(gl, s, it, eye);
       if (!it.instances || it.count) this._draw(it, 'pick', f);

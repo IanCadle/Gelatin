@@ -144,7 +144,7 @@ G4MaterialOut g4_eval_material(G4FieldInput i) {
   return G4MaterialOut(vec3(0.4 + i.vertexScalar, 0.5, 0.6), 0.3, 0.0);
 }`;
   const glsl = glFieldFs(src, []);
-  assert.ok(glsl.includes('G4FieldInput(wp,G,uv0,0.)'), `glFieldFs must pass 0. for vertexScalar; got:\n${glsl}`);
+  assert.ok(glsl.includes('G4FieldInput((wp+RTE.xyz),G,uv0,0.)'), `glFieldFs must pass 0. for vertexScalar; got:\n${glsl}`);
   assert.ok(glsl.includes('A!=0&&A!=8&&A!=9'), 'glFieldFs must route diffuse/specular AOVs through surface()');
 
   // Software path: fieldInput.vertexScalar is a finite 0 number
