@@ -636,6 +636,9 @@ export class LiveScene {
         id: label, name: String(ly.name ?? label), obj: ly, isScatter: true, count: n, words, mesh, material, layer: null, hidden, visible: hidden ? 0 : n, castShadow: ly.castShadow !== false,
         renderOrder: Number.isFinite(ly.renderOrder) ? ly.renderOrder : 0, layerMask: ly.layerMask != null ? (ly.layerMask >>> 0) : 1,
         maxDistance: Number.isFinite(ly.maxDistance) && ly.maxDistance > 0 ? ly.maxDistance : 0,
+        minDistance: Number.isFinite(ly.minDistance) && ly.minDistance > 0 ? ly.minDistance : 0,
+        rangeFromOrigin: !!ly.rangeFromOrigin,
+        leafLighting: !!ly.leafLighting,
         /** Where its copies stand, and the scale of the largest. */
         low: [Infinity, Infinity, Infinity], high: [-Infinity, -Infinity, -Infinity], size: 0,
         /** The materials its records name, by place in `scene.materials`. 0 is the layer's own. */

@@ -220,6 +220,8 @@ scene.addScatter('grass', clump, { id: 'grass', color: '#6a8f3f', roughness: 0.8
 // Later: viewer.updateMaterial('grass', { color: '#8a7f3a' }) takes the id of a scatter layer like that of an object.
 ```
 
+For optional fine detail in WebGPU compact scatter, set `scatterCollapse: true` on the material. Give all vertices of each small sprig the same four mesh attributes `[localX, localY, localZ, -endDistance]`. In place of the usual surface and wind attributes, xyz identifies the attachment point. The sprig contracts smoothly toward it from 48% of endDistance to endDistance in world units from the instance origin. Nonnegative w keeps ordinary attributes. Use `rangeFromOrigin: true` with `maxDistance` beyond all end distances on that layer. Keep the persistent silhouette in its own unlimited layer with the same placement buffer.
+
 ### 13. Raised lettering
 ```js
 import { createScene, geom } from '@gelatin/engine';
@@ -621,7 +623,7 @@ forest.addScatter(
 await mountViewer('#stage', forest, { autoFrame: true });
 ```
 
-A WebGPU shadow proxy can use `layerMask: 16` and `shadowLayerMask: 1` when the camera observes layer 1. Turn off `castShadow` for the visible model if a proxy already casts its shadow.
+For an exact distance transition between two scatter meshes, share their placement records. Set `rangeFromOrigin` to `true` for both layers and give the detailed mesh a `maxDistance` equal to the coarse mesh `minDistance`. The lower distance is inclusive and the upper distance is exclusive. Zero `maxDistance` keeps the layer visible to the horizon. Without `rangeFromOrigin` the upper limit still includes the mesh bounding sphere. A WebGPU shadow proxy can use `layerMask: 16` and `shadowLayerMask: 1` when the camera observes layer 1. Turn off `castShadow` for the visible model if a proxy already casts its shadow.
 
 ### 38. Infinite procedural world (`@gelatin/engine/world` + `FieldGraph` vertex displacement)
 Import the Huge Worlds v1.4 subpath lazily from `@gelatin/engine/world` to pair Float64 `FloatingOrigin64` sector rebasing (`10,000 km` without Float32 jitter), frame-budgeted `createWorldStreamer`, experimental Virtual Shadow Maps (`VirtualShadowMapSystem`), experimental Runtime Virtual Texturing (`RuntimeVirtualTextureSystem`), orbital Hillaire atmosphere (`PlanetaryAtmosphereSystem`), and toroidal cascaded DDGI (`CascadedDdgiSystem`) alongside a `defineMaterial()` vertex-displacement graph using `Var` and TDR-bounded `Loop`. On WebGPU viewers, pass `{ gi: 'ddgi', atmosphere: 'planet', swRaster: 'auto' }` (or experimental `shadows: 'vsm'` / `rvt: true`, which warn once; standard `shadows: true` and PBR/`defineMaterial()` ground materials are recommended for production scenes) to `mountViewer` (or toggle at runtime with `setGI`, `setVsm`, `setRvt`, and `setPlanetAtmosphere`).
@@ -724,3 +726,10 @@ mixer.play('idle');
 const cam = new OrbitCameraController({ eye: [0, 1, 0], target: [0, 1, -10], reducedMotion: true });
 mixer.update(1 / 60, { cameraPos: [0, 1, 0], frustum: cam.getCameraState(16 / 9), position: [0, 1, -60], lodDistances: [20, 50, 100] });
 ```
+
+WebGPU vegetation
+  On scatter with an opaque or masked material, `leafLighting: true` chooses
+  two-sided diffuse light, transmitted sunlight, ambient sky and sun shadows.
+  Intended for UV0 base colour foliage only. It bypasses normal maps, local
+  lamps and metallic or clearcoat shading. Leave it off for all other surfaces.
+  Custom material graphs take precedence.

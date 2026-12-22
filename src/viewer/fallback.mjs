@@ -172,7 +172,7 @@ export function readScatter(scene, entry, index) {
     const { matrix } = normalizeTransform({ pos: r.pos, scale: r.scale, quat: r.quat }, null, `scatter "${entry.id ?? index}"`);
     groups.get(r.materialId).push({ matrix, seed: r.seed / 65535, bend: r.bend });
   }
-  return [...groups].map(([named, instances]) => ({ ...describe(scene, entry, -1 - index, named), instances, maxDistance: entry.maxDistance ?? 0 }));
+  return [...groups].map(([named, instances]) => ({ ...describe(scene, entry, -1 - index, named), instances, maxDistance: entry.maxDistance ?? 0, minDistance: entry.minDistance ?? 0, rangeFromOrigin: entry.rangeFromOrigin ?? false }));
 }
 
 /** The triangles of a mesh. One without indices uses its vertices in order. */

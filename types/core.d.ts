@@ -425,6 +425,10 @@ export interface MaterialInput {
   triplanar?: boolean | number;
   normalStrength?: number;
   aoStrength?: number;
+  /** Negative attributes.w encodes the fade distance for a local xyz anchor on compact scatter.
+   * On leafLighting layers x=-32767 keeps detail stationary. x=-32766 uses y as the optional
+   * inner range and z as wind flexibility. Use the same range across all vertices of a primitive. */
+  scatterCollapse?: boolean;
   edgeWear?: number;
   edgeWearColor?: ColorInput;
   edgeWearRoughDelta?: number;
@@ -816,6 +820,12 @@ export interface SceneScatterOptions {
   boundsRadius?: number;
   /** Metres; 0 (the default) draws at any distance. */
   maxDistance?: number;
+  /** Inclusive near radius at each instance position, in metres. */
+  minDistance?: number;
+  /** Use the exact instance position at the exclusive far radius, without mesh padding. */
+  rangeFromOrigin?: boolean;
+  /** WebGPU two-sided diffuse vegetation lighting for opaque/masked base colour with UV0, sun and sky only. */
+  leafLighting?: boolean;
   /** WebGPU shadow visibility mask. Defaults to the camera layerMask. */
   shadowLayerMask?: number;
   castShadow?: boolean;
@@ -843,6 +853,12 @@ export interface SceneScatterEntry {
   count: number;
   boundsRadius: number;
   maxDistance: number;
+  /** Inclusive near radius at each instance position, in metres. */
+  minDistance?: number;
+  /** Use the exact instance position at the exclusive far radius, without mesh padding. */
+  rangeFromOrigin?: boolean;
+  /** WebGPU two-sided diffuse vegetation lighting for opaque/masked base colour with UV0, sun and sky only. */
+  leafLighting?: boolean;
   /** WebGPU shadow visibility mask. Defaults to the camera layerMask. */
   shadowLayerMask?: number;
   castShadow: boolean;

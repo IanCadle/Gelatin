@@ -25,7 +25,7 @@ export function packMaterialGpu(m, out, o = 0, { images = null, customLayerMap =
     m.edgeWearColor[0], m.edgeWearColor[1], m.edgeWearColor[2], clamp(m.anisotropy, -0.95, 0.95),
     m.anisoMode, m.anisoAngle, irid, shMax, m.transmission, Math.max(0, m.thickness), Math.min(0.18, m.dispersion), m.alphaCutoff,
     m.absorption[0], m.absorption[1], m.absorption[2], m.sss, m.wind, m.windFreq,
-    Number(m.doubleSided) | (m.hashedAlpha ? 2 : 0) | (m.bakedVertexLight ? 4 : 0) | (m.lightmapUv1 ? 8 : 0) | (m.geometricAA === false ? 16 : 0) | (m.clearcoatMode === 'additive' ? 32 : 0) | (m.ssss ? 64 : 0) | (Math.round(sheen * 255) << 8) | cm,
+    Number(m.doubleSided) | (m.hashedAlpha ? 2 : 0) | (m.bakedVertexLight ? 4 : 0) | (m.lightmapUv1 ? 8 : 0) | (m.geometricAA === false ? 16 : 0) | (m.clearcoatMode === 'additive' ? 32 : 0) | (m.ssss ? 64 : 0) | (m.scatterCollapse ? 128 : 0) | (Math.round(sheen * 255) << 8) | cm,
     (images?.flags ?? 0) | (m.unlit ? 4 : 0) | opacity,
   ], o);
   return out;

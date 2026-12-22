@@ -150,7 +150,13 @@ function packVertices(m, count, data = new Float32Array(count * VERTEX_STRIDE_FL
 
 const DEFAULT_PICK_MASKS = /* @__PURE__ */ new Uint32Array([1]);
 const makeSliceMesh = (e, s, c) => Object.create(e, { firstIndex: { get() { return e.firstIndex + s; }, enumerable: true }, count: { value: c, enumerable: true } });
-const scatterBuffers = (s) => [s.records, s.visibleIndices, s.drawReset, s.draw, s.readback, s.cull];
+// Layers are loaded and retired together. The layer at byte zero owns the
+// shared uniform allocation so disposal, reload and telemetry count it once.
+const scatterBuffers = (s) => {
+  const buffers = [s.records, s.visibleIndices, s.drawReset, s.draw, s.readback];
+  if (!s.cullOffset) buffers.push(s.cull);
+  return buffers;
+};
 
 export class GpuScene extends LiveScene {
   /**
@@ -931,15 +937,32 @@ export class GpuScene extends LiveScene {
     for (const s of made) for (let k = 6; k < s.words.length; k += 8) s.words[k] = (s.named.get(s.words[k] >>> 16).slot << 16) | (s.words[k] & 0xffff);
     this.numberScatter(made);
     const { STORAGE, INDIRECT, UNIFORM, COPY_DST, COPY_SRC, MAP_READ } = GPUBufferUsage;
-    const group = (layout, ...buffers) => this.device.createBindGroup({ layout, entries: buffers.map((buffer, binding) => ({ binding, resource: { buffer } })) });
-    for (const s of made) {
+    const group = (layout, ...bindings) => this.device.createBindGroup({ layout, entries: bindings.map((resource, binding) => ({ binding, resource })) });
+    // Each fixed-offset bind group sees one CU struct. The whole allocation can
+    // exceed maxUniformBufferBindingSize because each binding is just 144 B.
+    const alignment = this.device.limits?.minUniformBufferOffsetAlignment || SLOT;
+    const stride = Math.ceil(CULL_UNIFORM_BYTES / alignment) * alignment;
+    const bytes = (made.length - 1) * stride + CULL_UNIFORM_BYTES;
+    const atlas = this.scatterCullAtlas = made.length > 1 && bytes <= (this.device.limits?.maxBufferSize ?? 268435456)
+      ? { buffer: this.makeBuffer(bytes, UNIFORM | COPY_DST, null, 'scatter-cull-uniforms'), data: new ArrayBuffer(bytes) }
+      : null;
+    for (const [i, s] of made.entries()) {
       s.records = this.makeBuffer(s.words.byteLength, STORAGE | COPY_DST);
       this.uploadScatter(s);
       s.visibleIndices = this.makeBuffer(s.count * 4, STORAGE);
       s.drawReset = this.makeBuffer(20, COPY_SRC | COPY_DST); s.draw = this.makeBuffer(20, INDIRECT | STORAGE | COPY_DST | COPY_SRC);
-      s.readback = this.makeBuffer(20, MAP_READ | COPY_DST); s.cull = this.makeBuffer(CULL_UNIFORM_BYTES, UNIFORM | COPY_DST);
-      s.cullGroup = group(this.layouts.cl, s.cull, s.records, s.visibleIndices, s.draw);
-      s.drawGroup = group(this.layouts.sc, s.records, s.visibleIndices); s.shadowGroup = group(this.layouts.ss, s.records, s.cull);
+      s.readback = this.makeBuffer(20, MAP_READ | COPY_DST);
+      s.cull = atlas?.buffer ?? this.makeBuffer(CULL_UNIFORM_BYTES, UNIFORM | COPY_DST);
+      s.cullOffset = atlas ? i * stride : 0;
+      if (atlas) {
+        s.cullF = new Float32Array(atlas.data, s.cullOffset, CULL_UNIFORM_BYTES / 4);
+        s.cullI = new Int32Array(atlas.data, s.cullOffset, CULL_UNIFORM_BYTES / 4);
+      }
+      const cull = { buffer: s.cull, offset: s.cullOffset, size: CULL_UNIFORM_BYTES };
+      const records = { buffer: s.records }, indices = { buffer: s.visibleIndices };
+      s.cullGroup = group(this.layouts.cl, cull, records, indices, { buffer: s.draw });
+      s.drawGroup = group(this.layouts.sc, records, indices);
+      s.shadowGroup = group(this.layouts.ss, records, cull);
       this.writeScatterDraw(s);
     }
     this.scatterVersion++;
@@ -1061,7 +1084,7 @@ export class GpuScene extends LiveScene {
     const m = s.material.look, { kind, holes, cut } = classify(s.layer ?? m.layer, m), how = holes ? 'C' : cut ? 'D' : 'O';
     if (kind !== 'opaque' && kind !== 'cutout') refuse(`Scatter layer "${s.id}" cannot be drawn as "${kind === 'blend' ? 'wboit' : kind}"; it is drawn opaque.`);
     const own = m.fieldGraph?.wgsl ? this.ownPipes(s.material, 'scatter') : null;
-    s.pipe = own ? own.name(cut ? 'cutout' : 'opaque') : `pSc${how}`; s.uniformGroup = own ? s.material.uniformGroup : null;
+    s.pipe = own ? own.name(cut ? 'cutout' : 'opaque') : s.leafLighting ? 'pScLeaf' : `pSc${how}`; s.uniformGroup = own ? s.material.uniformGroup : null;
     s.shadow = s.castShadow ? `shSc${how}` : null; s.pick = cut ? 'pkScC' : 'pkScO';
     this.need('cull', s.pipe, s.shadow);
   }
