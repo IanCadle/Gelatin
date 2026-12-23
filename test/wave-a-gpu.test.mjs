@@ -144,9 +144,9 @@ test('2. GE-108: toneMapping none/pbr-neutral sRGB OETF on SDR swapchain, HDR bi
   assert.ok(AGX_WGSL.includes('fn linToSrgb('), 'AGX_WGSL defines exact linToSrgb OETF');
   assert.ok(AGX_WGSL.includes('(u_frame.modeParams.w&(1u<<22u))!=0u'), 'tonemap reads HDR canvas bit 22');
   assert.ok(PBR_SHADING_INCLUDE_WGSL.includes('if((mf0&4u)!=0u){return vec4f(max(al+em,vec3f(0.0)),-1.0);}'), 'HDR unlit returns negative alpha sentinel -1.0');
-  assert.ok(PBR_DIRECT_MESH_WGSL.includes('let ul=r.a<-0.5;') && PBR_DIRECT_MESH_WGSL.includes('select(u_frame.renderParams.x,1.0,ul)'), 'direct mesh PBR skips exposure on unlit');
-  assert.ok(COMPOSITE_AGX_WGSL.includes('let isUnlit=raw.a<-0.5;') && COMPOSITE_AGX_WGSL.includes(',1.0,isUnlit)'), 'HDR composite skips exposure & vignette on unlit');
-  assert.ok(TAA_WGSL.includes('let isUnlit=h.a<-0.5;') && TAA_WGSL.includes(',1.0,isUnlit)'), 'TAA composite skips exposure & vignette on unlit');
+  assert.ok(PBR_DIRECT_MESH_WGSL.includes('let ul=r.a<-0.5&&r.a>-1.5;') && PBR_DIRECT_MESH_WGSL.includes('select(u_frame.renderParams.x,1.0,ul)'), 'direct mesh PBR skips exposure on unlit');
+  assert.ok(COMPOSITE_AGX_WGSL.includes('let isUnlit=codeA<-0.5&&!isBakedGi&&!(ssrOn&&hasGb&&gb1.a>0.5);') && COMPOSITE_AGX_WGSL.includes(',1.0,isUnlit)'), 'HDR composite skips exposure & vignette on unlit');
+  assert.ok(TAA_WGSL.includes('let isUnlit=h.a<-0.5&&!isBakedGi&&!(ssrOn&&hasGb&&gb1.a>0.5);') && TAA_WGSL.includes(',1.0,isUnlit)'), 'TAA composite skips exposure & vignette on unlit');
   const leanDirect = buildLeanDirectPbrWgsl(traitBits({ SKY: 1 }));
   assert.ok(leanDirect.includes('if((mf&4u)!=0u){return vec4f(directTm(max(al+em,vec3f(0.0)),i.clip.xy,u_frame.viewport.zw,1.0,0.0,'), 'lean direct skips exposure & vignette on unlit');
 

@@ -947,6 +947,15 @@ export async function bakeSceneSnapshot(sceneOrIr, opts = {}) {
     flags |= G4PACK_FLAGS.HAS_IR;
     sections.push({ kind: G4PACK_SECTION.IR_JSON, bytes: encodeUtf8(JSON.stringify(irDoc)) });
   }
+  const rawBakedLighting = opts.bakedLighting ?? scene.bakedLighting ?? null;
+  if (rawBakedLighting) {
+    const { encodeBakedLightingSection } = await import('./baked-light-codec.mjs');
+    const bakedLightingBytes = encodeBakedLightingSection(rawBakedLighting, objectMeshIndices, objects);
+    if (bakedLightingBytes.byteLength > 0) {
+      flags |= G4PACK_FLAGS.BAKED_LIGHTING;
+      sections.push({ kind: G4PACK_SECTION.BAKED_LIGHTING, bytes: bakedLightingBytes });
+    }
+  }
 
   const packed = await encodeG4Pack(sections, {
     flags,

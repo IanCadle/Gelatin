@@ -1270,6 +1270,47 @@ export class WebGpuCinemaRenderer extends SceneEdits {
 
   runGpuBenchmark(frames = 120, camera = null) { return ops().then((m) => m.runBenchmark(this, frames, camera)); }
 
+  /** Lazy-loaded static multi-bounce vertex radiosity baker (0 KB cold-boot impact). */
+  async bakeLighting(opts = {}) {
+    if (this.disposed) return null;
+    const scene = opts?.scene ?? this._sourceScene ?? null;
+    if (!scene) throw new Error('renderer.bakeLighting: call setScene() first or pass { scene }.');
+    const mod = await import('../bake/lighting.mjs');
+    const backend = opts?.backend ?? (this.device && !this.deviceLost ? 'gpu' : 'cpu');
+    const result = await mod.bakeLighting(scene, {
+      ...opts,
+      backend,
+      device: opts?.device ?? this.device,
+    });
+    if (opts?.apply !== false && !this.disposed && !this.deviceLost) {
+      await this.setScene(scene);
+    }
+    return result;
+  }
+
+  /** Switch or blend baked sun-bounce layers in-place on GPU without re-baking. */
+  async setBakedSunLayer(opts = {}) {
+    if (this.disposed) return null;
+    const scene = opts?.scene ?? this._sourceScene ?? null;
+    if (!scene) return null;
+    const mod = await import('../bake/baked-light-codec.mjs');
+    const res = mod.setBakedSunLayerSync(scene, opts?.baked ?? scene.bakedLighting, opts);
+    if (!this.disposed && !this.deviceLost && res.updatedObjects.length > 0) {
+      let needReload = false;
+      for (let i = 0; i < res.updatedObjects.length; i++) {
+        const obj = res.updatedObjects[i];
+        if (obj?.id && obj.mesh?.attributes) {
+          if (!this.updateMeshVertices(obj.id, { attributes: obj.mesh.attributes })) {
+            needReload = true;
+            break;
+          }
+        }
+      }
+      if (needReload) await this.setScene(scene);
+    }
+    return res;
+  }
+
   _freeDevice() {
     this._detachDeviceError?.(); this._detachDeviceError = null;
     this.context?.unconfigure?.();
@@ -1280,6 +1321,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
   dispose() {
     if (this.disposed) return;
     this.disposed = true; this.initialized = false;
+    this._sourceScene = null;
     this._backoffTimer?.cancel();
     this._free();
   }

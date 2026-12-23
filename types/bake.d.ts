@@ -20,6 +20,7 @@ export declare const G4PACK_FLAGS: Readonly<{
   PROBES: number;
   COMPRESSED: number;
   HAS_IR: number;
+  BAKED_LIGHTING: number;
 }>;
 
 export declare const G4PACK_SECTION: Readonly<{
@@ -32,6 +33,7 @@ export declare const G4PACK_SECTION: Readonly<{
   SCATTER_SLAB: 7;
   ANIM_SLAB: 8;
   IR_JSON: 9;
+  BAKED_LIGHTING: 10;
 }>;
 
 export declare const G4PACK_COMPRESSION: Readonly<{
@@ -89,6 +91,7 @@ export interface BakeSnapshotOptions {
   /** Embed the source `gelatin.ir.v1` JSON document when baking an IR (default `false`). */
   includeIr?: boolean;
   bakedProbes?: unknown;
+  bakedLighting?: BakedLightingResult | null;
   clodAssets?: readonly MeshletDagResult[] | Record<string, MeshletDagResult> | null;
   cwbvhBlas?: readonly CwbvhResult[] | Record<string, CwbvhResult> | null;
   meshletOptions?: BuildMeshletDagOptions;
@@ -143,6 +146,7 @@ export interface LoadedSceneSnapshot {
   clodAssets: MeshletDagResult[];
   cwbvhBlas: CwbvhResult[];
   bakedProbes: unknown;
+  bakedLighting: BakedLightingResult | null;
   ir: IRDocument | null;
   /** Non-fatal warnings emitted during hydration (e.g. snapshots baked with `includeGeometry: false`). */
   warnings: string[];
@@ -281,3 +285,120 @@ export declare function bakeOctahedralImpostor(
   meshOrScene?: MeshData | { mesh: MeshData; material?: MaterialInput } | GelatinScene | RenderSceneInput | null,
   opts?: BakeOctahedralImpostorOptions,
 ): Promise<OctahedralImpostorAsset>;
+
+// ---------------------------------------------------------------------------
+// Static Multi-Bounce Vertex Radiosity Baker & `.g4pack` Section 10 Codec
+// ---------------------------------------------------------------------------
+
+export interface BakeLightingProgress {
+  phase: 'trace' | 'denoise' | 'done';
+  completedVertices: number;
+  totalVertices: number;
+  fraction: number;
+}
+
+export interface BakeLightingRegion {
+  min: Vec3Input;
+  max: Vec3Input;
+}
+
+export interface BakeLightingOptions {
+  /** Compute backend: `'auto'` (GPU when `device` supplied, else CPU), `'gpu'`, or `'cpu'`. */
+  backend?: 'auto' | 'gpu' | 'cpu';
+  /** WebGPU device for GPU compute baking (must satisfy baseline WebGPU 1.0 limits). */
+  device?: GPUDevice | null;
+  /** Hemisphere samples per vertex (default `128`). */
+  samples?: number;
+  /** Maximum indirect bounce depth (default `6`). */
+  bounces?: number;
+  /** Enable surface-aware bilateral vertex denoiser (default `true`). */
+  denoise?: boolean;
+  /** Number of bilateral denoiser iterations (default `2`). */
+  denoisePasses?: number;
+  /** Separate sun directions (unit vectors toward sun) baked into independently switchable bounce layers. */
+  sunDirections?: readonly Vec3Input[];
+  /** Override sun intensity used when baking sun-bounce layers. */
+  sunIntensity?: number;
+  /** Override linear sun RGB colour used when baking sun-bounce layers. */
+  sunColor?: Vec3Input;
+  /** Optional world-space AABB restricting which static objects receive baked lighting. */
+  region?: BakeLightingRegion | null;
+  /** Clone meshes shared across multiple objects (`true`, default) or skip with a warning (`false`). */
+  cloneSharedMeshes?: boolean;
+  /** Include static scatter layers as ray occluders during baking (default `false`). */
+  includeScatter?: boolean;
+  /** Deterministic PRNG seed (default `1337`). */
+  seed?: number;
+  /** Progress callback fired during baking and on completion (`fraction === 1`). */
+  onProgress?: (progress: BakeLightingProgress) => void;
+  /** Optional `AbortSignal` to cancel cleanly without mutating the scene. */
+  signal?: AbortSignal | null;
+  /** Immediately unpack baked lighting into `mesh.attributes` & `material.vertexIrradiance` (default `true`). */
+  apply?: boolean;
+  /** Initial sun layer index when `sunDirections` has multiple entries. */
+  sunIndex?: number;
+  /** Initial per-layer sun blend weights when `sunDirections` has multiple entries. */
+  sunWeights?: readonly number[];
+  /** Optional scene override when calling `renderer.bakeLighting()` / `viewer.bakeLighting()`. */
+  scene?: GelatinScene | RenderSceneInput | null;
+}
+
+export interface BakedLightingEntry {
+  objectId: string;
+  objectIndex: number;
+  meshIndex: number;
+  vertexCount: number;
+  /** Packed IEEE `rgb9e5ufloat` static incident irradiance (emissives + static lamps + bounced sky). */
+  staticIrr: Uint32Array;
+  /** Quantized `Uint16` direct sky visibility in `[0, 65535]` (`0..1`). */
+  skyVis: Uint16Array;
+  /** Optional per-sun-direction `rgb9e5ufloat` sun-bounce irradiance layers. */
+  sunLayers?: Uint32Array[];
+  /** Optional reserved binary vertex-mask payload for Stage 4.6. */
+  vertexMasks?: Uint8Array;
+}
+
+export interface BakedLightingResult {
+  version: number;
+  flags: number;
+  backend: 'cpu' | 'gpu' | 'g4pack';
+  samples?: number;
+  bounces?: number;
+  sunIntensity: number;
+  sunDirections: Vec3[];
+  activeSunWeights: number[];
+  entries: BakedLightingEntry[];
+}
+
+export interface BakedSunLayerOptions {
+  /** Select a single baked sun layer by index (`0..sunDirections.length - 1`). */
+  sunIndex?: number;
+  /** Explicit linear blend weights across baked `sunDirections`. */
+  sunWeights?: readonly number[];
+  /** Target sun direction (smoothly blended between the two nearest baked `sunDirections`). */
+  sunDir?: Vec3Input;
+  /** Global multiplier on baked sun-bounce radiance (default `1`). */
+  sunScale?: number;
+  /** Whether to ensure `material.vertexIrradiance = true` (default `true`). */
+  enableMaterial?: boolean;
+  /** Optional explicit `BakedLightingResult` override (defaults to `scene.bakedLighting`). */
+  baked?: BakedLightingResult | null;
+  /** Optional scene override when calling `renderer.setBakedSunLayer()` / `viewer.setBakedSunLayer()`. */
+  scene?: GelatinScene | RenderSceneInput | null;
+}
+
+export interface AppliedBakedLightingResult {
+  updatedObjects: unknown[];
+  weights: number[];
+}
+
+/** Pack three linear HDR RGB floats into IEEE/WebGPU `rgb9e5ufloat` (`Uint32`). */
+export declare function packRgb9e5(r: number, g: number, b: number): number;
+/** Unpack a `rgb9e5ufloat` (`Uint32`) into `out[offset..offset+2]`. */
+export declare function unpackRgb9e5(packed: number, out?: number[], offset?: number): number[];
+/** Bake multi-bounce indirect lighting + direct sky visibility into static scene vertices (lazy-loaded). */
+export declare function bakeLighting(scene: GelatinScene | RenderSceneInput, opts?: BakeLightingOptions): Promise<BakedLightingResult>;
+/** Unpack a `BakedLightingResult` into `mesh.attributes` & `material.vertexIrradiance`. */
+export declare function applyBakedLighting(scene: GelatinScene | RenderSceneInput, baked: BakedLightingResult, opts?: BakedSunLayerOptions): AppliedBakedLightingResult;
+/** Switch or blend baked sun-bounce layers on a scene without re-baking. */
+export declare function setBakedSunLayer(scene: GelatinScene | RenderSceneInput, bakedOrOpts?: BakedLightingResult | BakedSunLayerOptions, opts?: BakedSunLayerOptions): AppliedBakedLightingResult;

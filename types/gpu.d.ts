@@ -20,6 +20,7 @@ import type {
   GPUTexture, GPUTextureView, GPUVertexBufferLayout,
 } from './webgpu.js';
 import type { FloatingOrigin64 } from './world.js';
+import type { AppliedBakedLightingResult, BakedLightingResult, BakedSunLayerOptions, BakeLightingOptions } from './bake.js';
 
 export type AOVModeName =
   | 'beauty'
@@ -181,6 +182,14 @@ export interface LightDesc {
   iesIntensityScale?: number;
   /** Use raw IES candela values instead of peak-normalized profile × `intensity` (default `false`). */
   useRawCandela?: boolean;
+  /** Exclude moving/dynamic lamps from static `bakeLighting()`. */
+  dynamic?: boolean;
+  /** Exclude switchable lamps from static `bakeLighting()`. */
+  switches?: boolean;
+  /** Exclude movable lamps from static `bakeLighting()`. */
+  movable?: boolean;
+  /** Set `false` to exclude this lamp from static `bakeLighting()`. */
+  bakeLighting?: boolean;
 }
 
 export interface ExternalTextureOptions {
@@ -1581,6 +1590,10 @@ export declare class WebGpuCinemaRenderer {
   /** Lightweight timing-only snapshot without computing a VRAM breakdown or `vramLedger.snapshot()`. Pass `{ drain: true }` to drain queued completed timestamp samples. */
   getTimings(opts?: { drain?: boolean }): GpuTimingsSnapshot;
   runGpuBenchmark(frames?: number, camera?: RenderCameraInput | null): Promise<GpuBenchmarkResult>;
+  /** Lazy-loaded static multi-bounce vertex radiosity baker (GPU compute or CPU; 0 KB cold-boot impact). */
+  bakeLighting(opts?: BakeLightingOptions): Promise<BakedLightingResult | null>;
+  /** Switch or blend baked sun-bounce layers in-place on GPU without re-baking. */
+  setBakedSunLayer(opts?: BakedSunLayerOptions): Promise<AppliedBakedLightingResult | null>;
   dispose(): void;
 }
 

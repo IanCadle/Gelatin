@@ -254,7 +254,7 @@ const sameMaterial = (a, b) => {
 };
 
 // Copied to the entry as given. The last five are read by the scene checker.
-const ADD_EXTRAS = /* @__PURE__ */ 'userData sharedPickId skinIndex nodeIndex meshIndex primitiveIndex allowOverlap isGround floatingAllowed collidable ignorePinClearance renderOrder layerMask groups'.split(' ');
+const ADD_EXTRAS = /* @__PURE__ */ 'userData sharedPickId skinIndex nodeIndex meshIndex primitiveIndex allowOverlap isGround floatingAllowed collidable ignorePinClearance renderOrder layerMask groups dynamic movable bakeLighting'.split(' ');
 const SCATTER_EXTRAS = /* @__PURE__ */ 'userData nodeIndex instanceTransforms floatingAllowed renderOrder layerMask shadowLayerMask'.split(' ');
 // A spread keeps a pure call alive in bundlers unless it is inside a function.
 const ADD_KEYS = /* @__PURE__ */ (() => new Set([
@@ -313,7 +313,7 @@ export const LIGHT_SETTINGS = /* @__PURE__ */ (() => {
     pos: TRIPLE, dir: DIRECTION, right: DIRECTION, up: DIRECTION, intensity: nonNeg, radius: nonNeg, cookieIntensity: nonNeg, iesIntensityScale: nonNeg,
     range: posNum, width: posNum, height: posNum, length: posNum, innerCone: HALF_ANGLE, outerCone: HALF_ANGLE,
   };
-  for (const k of 'id name color twoSided castShadow enabled nodeIndex layerMask cookie cookieSize cookieMatrix cookieRepeat ies useRawCandela userData'.split(' ')) o[k] = ANYTHING;
+  for (const k of 'id name color twoSided castShadow enabled nodeIndex layerMask cookie cookieSize cookieMatrix cookieRepeat ies useRawCandela userData dynamic switches movable bakeLighting'.split(' ')) o[k] = ANYTHING;
   return o;
 })();
 const CONES = 'Use outerCone and innerCone, half angles in radians.';

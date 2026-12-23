@@ -15,6 +15,7 @@ export const G4PACK_FLAGS = Object.freeze({
   PROBES: 1 << 2,
   COMPRESSED: 1 << 3,
   HAS_IR: 1 << 4,
+  BAKED_LIGHTING: 1 << 5,
 });
 
 export const G4PACK_SECTION = Object.freeze({
@@ -27,6 +28,7 @@ export const G4PACK_SECTION = Object.freeze({
   SCATTER_SLAB: 7,
   ANIM_SLAB: 8,
   IR_JSON: 9,
+  BAKED_LIGHTING: 10,
 });
 
 export const G4PACK_SECTION_NAME = Object.freeze({
@@ -39,6 +41,7 @@ export const G4PACK_SECTION_NAME = Object.freeze({
   7: 'scatter',
   8: 'anim',
   9: 'ir',
+  10: 'baked_lighting',
 });
 
 export const G4PACK_COMPRESSION = Object.freeze({
