@@ -2298,6 +2298,7 @@ export async function runExtOp(r, name, arg) {
         }
       },
       syncDecalsState: (active, injectFn) => syncDecalsStateOp(r, active, injectFn),
+      syncLocalProbesState: (active, injectFn) => syncLocalProbesStateOp(r, active, injectFn),
       syncWorld: () => r._sync(),
       onNeedsFrame: () => r.opts.onNeedsFrame?.(),
     }));
@@ -3245,7 +3246,7 @@ export function syncContactShadowStateOp(r) {
   return true;
 }
 
-/** Unified `@group(3)` bind group combining `lightExt` (0..3), 4-layer DOM `domVis` (4..7), contact-shadow depth (8), surface area lights (9..10), and `u_decals` (11). */
+/** Unified `@group(3)` bind group combining `lightExt` (0..3), 4-layer DOM `domVis` (4..7), contact-shadow depth (8), surface area lights (9..10), `u_decals` (11), and local reflection probes (12..13). */
 export function getGroup3BgOp(r, lightExtBit) {
   const bg = r._bg, pipes = r._pipes;
   if (!bg || !pipes || !r.device) return null;
@@ -3255,7 +3256,9 @@ export function getGroup3BgOp(r, lightExtBit) {
   const mgr = r._ext?.state?.areaLights;
   const useAl = Boolean(r._areaLightsActive && mgr && !mgr.disposed && mgr.count > 0);
   const useDc = Boolean(pipes._decalsActive && r._ext?.decalUniformBuffer);
-  const mode = (useLx ? 1 : 0) | (useSv ? 2 : 0) | (useCs ? 4 : 0) | (useAl ? (8 | 16) : 0) | (useDc ? 32 : 0);
+  const rp = r._ext?.state?.reflectionProbes;
+  const useLp = Boolean(!useLx && r._localProbesActive && rp?.pool?.count > 0 && rp.pass && !rp.pass.disposed && rp.pass.probeEnvView && rp.pool.gpuBuffer);
+  const mode = (useLx ? 1 : 0) | (useSv ? 2 : 0) | (useCs ? 4 : 0) | (useAl ? (8 | 16) : 0) | (useDc ? 32 : 0) | (useLp ? 64 : 0);
   if (!mode) return null;
   if (useSv) ensureDomLayoutsOp(r);
   const layout = pipes.ensureGroup3Layout(mode);
@@ -3267,7 +3270,7 @@ export function getGroup3ForLayoutOp(r, layout) {
   const bg = r._bg, pipes = r._pipes;
   if (!layout || !bg || !pipes || !r.device) return null;
   const l = pipes.layouts;
-  const mask = pipes._g3MaskOf?.get(layout) ?? (layout === l.lightExt ? 1 : layout === l.domVis ? 2 : layout === l.lxDomVis ? 3 : layout === l.csVis ? 4 : layout === l.decals ? 32 : 0);
+  const mask = pipes._g3MaskOf?.get(layout) ?? (layout === l.lightExt ? 1 : layout === l.domVis ? 2 : layout === l.lxDomVis ? 3 : layout === l.csVis ? 4 : layout === l.decals ? 32 : layout === l.localProbes ? 64 : 0);
   if (!mask) return pipes.getCachedGroup3(layout);
   if (mask === 1) {
     if (!r._lightCookies || r._lightCookies.disposed) return pipes.rememberGroup3(layout, null);
@@ -3275,8 +3278,8 @@ export function getGroup3ForLayoutOp(r, layout) {
     if (cur) { bg.lightExt = cur; return pipes.rememberGroup3(layout, cur); }
     return pipes.getCachedGroup3(layout);
   }
-  const needLx = (mask & 1) !== 0, needSv = (mask & 2) !== 0, needCs = (mask & 4) !== 0, needAl = (mask & 8) !== 0, needAlLut = (mask & 16) !== 0, needDc = (mask & 32) !== 0;
-  let lcBg = null, lc = null, domEntries = null, csView = null, alMgr = null, alEntries = null, dcBuf = null;
+  const needLx = (mask & 1) !== 0, needSv = (mask & 2) !== 0, needCs = (mask & 4) !== 0, needAl = (mask & 8) !== 0, needAlLut = (mask & 16) !== 0, needDc = (mask & 32) !== 0, needLp = (mask & 64) !== 0;
+  let lcBg = null, lc = null, domEntries = null, csView = null, alMgr = null, alEntries = null, dcBuf = null, lpEntries = null, lpView = null, lpBuf = null;
   if (needLx) {
     if (!r._lightCookies || r._lightCookies.disposed) return pipes.rememberGroup3(layout, null);
     lc = r._lightCookies; lcBg = lc.getBindGroup?.() ?? bg.lightExt ?? null;
@@ -3302,11 +3305,19 @@ export function getGroup3ForLayoutOp(r, layout) {
     dcBuf = r._ext?.decalUniformBuffer ?? null;
     if (!dcBuf) return pipes.rememberGroup3(layout, null);
   }
+  if (needLp) {
+    const rp = r._ext?.state?.reflectionProbes;
+    if (!rp || !rp.pass || rp.pass.disposed || !rp.pool?.count) return pipes.rememberGroup3(layout, null);
+    lpEntries = rp.pass.getSurfaceEntries?.(rp.pool) ?? null;
+    if (!lpEntries) return pipes.getCachedGroup3(layout);
+    lpView = rp.pass.probeEnvView;
+    lpBuf = rp.pool.gpuBuffer;
+  }
   const cache = (bg._g3Map ??= new Map());
   const prev = cache.get(mask);
   const domRef = needSv ? r._strands : null;
   const alBuf = alMgr?.surfaceBuf ?? null;
-  if (!prev || prev.layout !== layout || prev.lcBg !== lcBg || prev.domRef !== domRef || prev.csView !== csView || prev.alMgr !== alMgr || prev.alBuf !== alBuf || prev.dcBuf !== dcBuf) {
+  if (!prev || prev.layout !== layout || prev.lcBg !== lcBg || prev.domRef !== domRef || prev.csView !== csView || prev.alMgr !== alMgr || prev.alBuf !== alBuf || prev.dcBuf !== dcBuf || prev.lpView !== lpView || prev.lpBuf !== lpBuf) {
     const entries = [];
     if (needLx) {
       entries.push(
@@ -3320,8 +3331,9 @@ export function getGroup3ForLayoutOp(r, layout) {
     if (needCs) entries.push({ binding: 8, resource: csView });
     if (needAl) entries.push(...alEntries);
     if (needDc) entries.push({ binding: 11, resource: { buffer: dcBuf } });
+    if (needLp) entries.push(...lpEntries);
     const created = r.device.createBindGroup({ label: `g3-bg-m${mask}`, layout, entries });
-    cache.set(mask, { bg: created, layout, lcBg, domRef, csView, alMgr, alBuf, dcBuf });
+    cache.set(mask, { bg: created, layout, lcBg, domRef, csView, alMgr, alBuf, dcBuf, lpView, lpBuf });
     if (mask === 2) bg.domVis = created;
     else if (mask === 3) bg.lxDomVis = created;
   }
@@ -3408,6 +3420,43 @@ async function syncDecalsStateOp(r, active, injectFn) {
   }
 }
 
+async function syncLocalProbesStateOp(r, active, injectFn) {
+  if (!r || r.disposed) return;
+  if (injectFn) {
+    r._localProbesInject = injectFn;
+    r._pipes?.setLocalProbeInjector?.(injectFn);
+  }
+  const rp = r._ext?.state?.reflectionProbes;
+  const want = Boolean(active && r._localProbesInject && rp?.pool?.count > 0 && rp.pass && !rp.pass.disposed);
+  const changed = Boolean(r._localProbesActive) !== want;
+  r._localProbesActive = want;
+  if (r._world) r._world._localProbesActive = want;
+  if (want) r._pipes?.ensureGroup3Layout?.(64);
+  if (r._bg?._g3Map) r._bg._g3Map.clear();
+  if (!want && r._pipes?._g3Layouts) {
+    for (const [m, lay] of r._pipes._g3Layouts) if (m & 64) r._pipes.rememberGroup3(lay, null);
+  }
+  if (r.device && !r.deviceLost && r._world && r._pipes) {
+    r._syncGbufState?.();
+    r._world.traits = r._computeSceneTraits(r._world);
+    r._pipes.traits = r._world.traits;
+    if (changed) {
+      r._pipes._dropSurfaceReady?.();
+      r._pipes.rtts?.clear?.();
+      r._invalidateBundles();
+    }
+    syncFieldExtGroupsOp(r);
+    if (changed && r._world.lists) {
+      const activePipes = r._activeTrimPipes(r._wantHdr());
+      for (const arr of [r._world.lists.blend, r._world.lists.wboit, r._world.lists.overlay]) {
+        if (arr) for (const it of arr) if (it.pipe && r._pipes.isTrimmable(it.pipe) && !activePipes.includes(it.pipe)) activePipes.push(it.pipe);
+      }
+      if (activePipes.length) await r._pipes.ensureTrimmed(activePipes, r._world.traits);
+    }
+  }
+  r.opts?.onNeedsFrame?.();
+}
+
 function syncDecalPickMasksOp(r, w) {
   if (!w?.hasCustomLayers || typeof w.getPickLayerMasks !== 'function') return 0;
   const pm = w.getPickLayerMasks();
@@ -3439,11 +3488,13 @@ export function syncFieldExtGroupsOp(r) {
   const sv = Boolean(pipes._sunVisActive);
   const cs = Boolean(pipes._contactShadowActive);
   const al = Boolean(r._areaLightsActive);
-  if (w._lightExtActive === lx && w._sunVisActive === sv && w._contactShadowActive === cs && w._areaLightsActive === al) return false;
+  const lp = Boolean(r._localProbesActive && !lx);
+  if (w._lightExtActive === lx && w._sunVisActive === sv && w._contactShadowActive === cs && w._areaLightsActive === al && w._localProbesActive === lp) return false;
   w._lightExtActive = lx;
   w._sunVisActive = sv;
   w._contactShadowActive = cs;
   w._areaLightsActive = al;
+  w._localProbesActive = lp;
   pipes.evictFieldExtPipelines();
   const apply = (mod) => {
     if (w.disposed) return;
@@ -4106,6 +4157,8 @@ export function runSetSceneOp(r, input, { asScene, normalizeEnvironment, loadHdr
   r._resetOrigin(r.opts.floatingOrigin?.update ? r.opts.floatingOrigin : { sectorSize: r._floatingOrigin.sectorSize });
   r._prevViewProj64 = null;
   try { r._world = r._makeWorld(scene); } catch (e) { r._world = r._makeWorld({ objects: [] }); r._sync(); throw e; }
+  r._world._localProbesActive = Boolean(r._localProbesActive);
+  r._world._areaLightsActive = Boolean(r._areaLightsActive);
   for (const c of [...r._passes.render.values()]) c.desc?.onSceneChanged?.(r._world);
   r._world.motionActive = r._motionRequests > 0 || Boolean(r._settings.taa);
   const wantStencil = r._worldNeedsStencil();
@@ -4371,6 +4424,27 @@ export function writeFrameOp(r, cam, time, viewport, rttTarget) {
   f[409] = vndfActive ? 1.0 : 0.0;
   f[410] = 0.0;
   f[411] = 0.0;
+  const rp = r._ext?.state?.reflectionProbes;
+  const lpOn = Boolean(!r._bakingProbes && r._localProbesActive && rp?.pool?.count > 0 && rp.pass && !rp.pass.disposed);
+  if (lpOn) {
+    const activeRte = useRte ? r._rteOrigin : null;
+    const lr = rp.lastRte ?? (rp.lastRte = [0, 0, 0]);
+    if (rp.pool.dirty || !rp.pool.gpuBuffer || ox !== lr[0] || oy !== lr[1] || oz !== lr[2]) {
+      const prevBuf = rp.pool.gpuBuffer;
+      rp.pool.upload(r.device, activeRte);
+      lr[0] = ox; lr[1] = oy; lr[2] = oz;
+      if (rp.pool.gpuBuffer !== prevBuf) r._bg?._g3Map?.clear?.();
+    }
+    f[412] = rp.pool.count;
+    f[413] = Math.max(0, (rp.pass.octMips | 0) - 1);
+    f[414] = rp.pass.strength ?? 1.0;
+    f[415] = 0.0;
+  } else {
+    f[412] = 0.0;
+    f[413] = 0.0;
+    f[414] = 0.0;
+    f[415] = 0.0;
+  }
   r.device.queue.writeBuffer(r._frameBuffer, 0, r._frameData);
   r._uploadBytesFrame += r._frameData.byteLength;
 

@@ -1,5 +1,5 @@
 // @gelatin/engine/gpu/extra-shaders — Lazy-loaded Skinned, Scatter, Cluster Lights, Scatter Cull & Custom Field PBR Shaders
-import { AREA_LIGHTS_BIT, EVAL_CLIP_WGSL, SCATTER_WGSL, traitBits, rememberShaderCode, hasFieldVertex } from './pbr-include.mjs';
+import { AREA_LIGHTS_BIT, LOCAL_PROBES_BIT, EVAL_CLIP_WGSL, SCATTER_WGSL, traitBits, rememberShaderCode, hasFieldVertex } from './pbr-include.mjs';
 import { resolveOptionalTextureSlots } from './pipelines.mjs';
 export { resolveOptionalTextureSlots };
 import {
@@ -36,13 +36,13 @@ const PBR_SC_VS = `${V_COL}${SC_TINT_WGSL}@vertex fn vs_pbr_scatter(v:VertexInCo
 const GROUP0_SAMPLED_TEXTURES = 12;
 
 /** Normalize `defineMaterial({ textures })` descriptors into deterministic `@group(2)` binding slots obeying device per-stage texture limits. */
-export function normalizeExtTextureSpecs(textures, texturesUsed = null, maxSampledTexturesPerStage = 16, lightExtActive = false, sunVisActive = false, contactShadowActive = false, areaLightLutActive = false) {
+export function normalizeExtTextureSpecs(textures, texturesUsed = null, maxSampledTexturesPerStage = 16, lightExtActive = false, sunVisActive = false, contactShadowActive = false, areaLightLutActive = false, localProbesActive = false) {
   if (!textures || typeof textures !== 'object') return [];
   const entries = Array.isArray(textures) ? textures.map((t) => [t.name, t]) : Object.entries(textures);
   const maxTex = Math.max(16, maxSampledTexturesPerStage | 0);
-  const reserved = GROUP0_SAMPLED_TEXTURES + (lightExtActive ? 1 : 0) + (sunVisActive ? 2 : 0) + (contactShadowActive ? 1 : 0) + (areaLightLutActive ? 1 : 0);
+  const reserved = GROUP0_SAMPLED_TEXTURES + (lightExtActive ? 1 : 0) + (sunVisActive ? 2 : 0) + (contactShadowActive ? 1 : 0) + (areaLightLutActive ? 1 : 0) + (localProbesActive ? 1 : 0);
   const maxExt = Math.max(0, maxTex - reserved);
-  const reserving = [`${GROUP0_SAMPLED_TEXTURES} core PBR`, contactShadowActive && '1 contact-shadow', areaLightLutActive && '1 area-light-table', lightExtActive && '1 light-cookie', sunVisActive && '2 strand-DOM'].filter(Boolean).join(' + ');
+  const reserving = [`${GROUP0_SAMPLED_TEXTURES} core PBR`, localProbesActive && '1 local-probe', contactShadowActive && '1 contact-shadow', areaLightLutActive && '1 area-light-table', lightExtActive && '1 light-cookie', sunVisActive && '2 strand-DOM'].filter(Boolean).join(' + ');
   const dropped = entries.length > maxExt ? entries.slice(maxExt).map(([n]) => String(n)) : null;
   if (dropped) {
     console.warn(`[Gelatin] defineMaterial() external textures (${entries.length}) exceed WebGPU 1.0 device per-stage budget (${maxExt} remaining of ${maxTex} after ${reserved} engine textures: ${reserving}); dropped: ${dropped.join(', ')}.`);
@@ -96,10 +96,11 @@ export function resolveExtTexSpecs(ctx, graph, _label = '') {
   const sv = Boolean(ctx?._sunVisActive);
   const cs = Boolean(ctx?._contactShadowActive);
   const al = Boolean(ctx?._areaLightsActive || (ctx?.traits >= 0 && (ctx.traits & AREA_LIGHTS_BIT)));
-  // Plan §1.4 rule 2: shed optional built-in features (contact shadows -> area lights -> lamp patterns -> strand DOM)
+  const lp = Boolean((ctx?._localProbesActive || (ctx?.traits >= 0 && (ctx.traits & LOCAL_PROBES_BIT))) && !lx);
+  // Plan §1.4 rule 2: shed optional built-in features (surface local probes -> contact shadows -> area lights -> lamp patterns -> strand DOM)
   // rather than dropping the material's own textures/shader whenever maxTex - 12 can fit them.
-  const plan = resolveOptionalTextureSlots(maxTex, entries.length, { contactShadows: cs, areaLights: al, lightCookies: lx, strandDom: sv }, GROUP0_SAMPLED_TEXTURES);
-  const out = normalizeExtTextureSpecs(graph.textures, graph.texturesUsed, maxTex, plan.lightCookies, plan.strandDom, plan.contactShadows, plan.areaLights);
+  const plan = resolveOptionalTextureSlots(maxTex, entries.length, { localProbes: lp, contactShadows: cs, areaLights: al, lightCookies: lx, strandDom: sv }, GROUP0_SAMPLED_TEXTURES);
+  const out = normalizeExtTextureSpecs(graph.textures, graph.texturesUsed, maxTex, plan.lightCookies, plan.strandDom, plan.contactShadows, plan.areaLights, plan.localProbes);
   if (plan.droppedFeatures.length) Object.defineProperty(out, '_droppedFeatures', { value: plan.droppedFeatures });
   return out;
 }

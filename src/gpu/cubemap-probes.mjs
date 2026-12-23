@@ -706,35 +706,45 @@ export async function bakeReflectionProbesOp(r, probeState, ids = null) {
   const { pool, pass, descs } = probeState;
   const list = pool.listProbes();
   if (!list.length) return 0;
+  const prevView = pass.probeEnvView;
   pass.ensureAtlas(Math.max(1, list.length));
+  if (pass.probeEnvView !== prevView) r._bg?._g3Map?.clear?.();
   let baked = 0;
-  for (let i = 0; i < list.length; i++) {
-    const pr = list[i];
-    pr.layerIndex = i;
-    if (filter && !filter.has(pr.id)) continue;
-    const desc = descs.get(pr.id) ?? pr;
-    let handle = desc.cubemap && !filter ? desc.cubemap : null;
-    let ownsHandle = false;
-    if (!handle) {
-      handle = runRenderToCubemapOp(r, pr.center, r._time, {
-        size: desc.size ?? 128,
-        near: desc.near ?? 0.05,
-        far: desc.far ?? 1000,
-        pmrem: true,
-        excludeIds: desc.excludeIds ?? null,
-      });
-      ownsHandle = true;
+  const prevBake = Boolean(r._bakingProbes);
+  r._bakingProbes = true;
+  try {
+    for (let i = 0; i < list.length; i++) {
+      const pr = list[i];
+      pr.layerIndex = i;
+      if (filter && !filter.has(pr.id)) continue;
+      const desc = descs.get(pr.id) ?? pr;
+      let handle = desc.cubemap && !filter ? desc.cubemap : null;
+      let ownsHandle = false;
+      if (!handle) {
+        handle = runRenderToCubemapOp(r, pr.center, r._time, {
+          size: desc.size ?? 128,
+          near: desc.near ?? 0.05,
+          far: desc.far ?? 1000,
+          pmrem: true,
+          excludeIds: desc.excludeIds ?? null,
+        });
+        ownsHandle = true;
+      }
+      if (!handle?.cubeView) continue;
+      packCubemapToOctLayer(d, handle.cubeView, handle.mipLevelCount ?? 1, pass.probeEnvArray, pr.layerIndex, pass.octSize, pass.octMips);
+      if (ownsHandle) {
+        const hKill = handle;
+        d.queue.onSubmittedWorkDone?.().then(() => hKill.destroy()).catch(() => { /* device lost */ });
+      }
+      baked++;
     }
-    if (!handle?.cubeView) continue;
-    packCubemapToOctLayer(d, handle.cubeView, handle.mipLevelCount ?? 1, pass.probeEnvArray, pr.layerIndex, pass.octSize, pass.octMips);
-    if (ownsHandle) {
-      const hKill = handle;
-      d.queue.onSubmittedWorkDone?.().then(() => hKill.destroy()).catch(() => { /* device lost */ });
-    }
-    baked++;
+  } finally {
+    r._bakingProbes = prevBake;
   }
   pool.dirty = true;
   pool.upload(d);
+  probeState.lastRte = [0, 0, 0];
+  r._bg?._g3Map?.clear?.();
   r.opts?.onNeedsFrame?.();
   return baked;
 }

@@ -71,6 +71,7 @@ export const BACKEND_SUPPORT = /* @__PURE__ */ Object.freeze({
   ssrVndf: [false, false, 'only the sky is reflected'],
   gi: [false, false, 'real-time diffuse GI probes are omitted'],
   decals: [false, false, 'projected decals are not drawn'],
+  reflectionProbes: [false, false, 'only the sky or HDRI is reflected'],
 });
 
 const BACKENDS = ['webgl2', 'software'], TITLES = { webgl2: 'WebGL 2', software: 'software' };
@@ -129,6 +130,7 @@ function optFeatures(opts) {
     froxelFog: opts.froxelFog,
     ssrVndf: opts.ssrVndf,
     gi: opts.gi,
+    reflectionProbes: opts.reflectionProbes,
   };
 }
 
@@ -142,6 +144,7 @@ const scanScene = (backend, scene, opts, hit) => {
     lights: opts?.lights ?? scene?.lights,
     areaLights: opts?.areaLights ?? scene?.areaLights,
     decals: opts?.decals ?? scene?.decals?.some?.((d) => d?.visible !== false),
+    reflectionProbes: opts?.reflectionProbes ?? scene?.reflectionProbes,
     skinning: scene?.skins?.length ? true : scene?.objects?.some((o) => o?.mesh?.joints || o?.mesh?.skinOffsets),
     ...(optFeatures(opts) ?? {}),
   });
@@ -400,6 +403,8 @@ export class FallbackRenderer extends SceneEdits {
   }
   setHDRI(source) { warnDropped(this.backend, { hdri: source }); return Promise.resolve(null); }
   setAreaLights(list) { warnDropped(this.backend, { areaLights: list }); return Promise.resolve(null); }
+  setReflectionProbes(list) { warnDropped(this.backend, { reflectionProbes: list }); return Promise.resolve(null); }
+  bakeReflectionProbes() { return Promise.resolve(0); }
   setTAA(on) { warnDropped(this.backend, { taa: on }); return Promise.resolve(); }
   setSSR(on) { warnDropped(this.backend, { ssrStrength: on }); return Promise.resolve(); }
   setClipPlanes(planes) { warnDropped(this.backend, { clipPlanes: planes }); return null; }

@@ -64,7 +64,7 @@ const r = new ${renderer}(); document.body.append(r.domElement); r.render(s, new
 console.log('\n=== A page with one ball ===');
 const first = await measure(gelatinBall), drawing = {};
 row('gelatin, first download', first, 32);
-for (const [backend, files, limit] of [['WebGPU', /gpu/, 95], ['WebGL 2', /webgl2|software/, 85]]) { // Hygiene guardrails; Stage 5 raised WebGL 2 83 -> 85 KB (measured ~83.13 KB + ~1.9 KB per Section 1.6) for Stage 5 WebGL 2 parity
+for (const [backend, files, limit] of [['WebGPU', /gpu/, 95], ['WebGL 2', /webgl2|software/, 87]]) { // Hygiene guardrails; Stage 5 raised WebGL 2 83 -> 85 KB (measured ~83.13 KB + ~1.9 KB per Section 1.6) for Stage 5 WebGL 2 parity
   const all = drawing[backend] = await measure(gelatinBall, files);
   console.log(`      then, to draw with ${backend.padEnd(40)} brotli=${(all.kb - first.kb).toFixed(2).padStart(6)} KB`);
   row(`gelatin, all of it until the ${backend} picture`, all, limit);

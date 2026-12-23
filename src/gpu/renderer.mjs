@@ -8,7 +8,7 @@ import { asScene, SceneEdits } from './live-scene.mjs';
 import { homeOf } from './scene-records.mjs';
 import { MAX_LOCAL_SHADOWS, MAX_UNIFORM_LIGHTS } from './light-pack.mjs';
 import { bindPipelineGroups23, BLEND, hasCustomRenderState, Pipelines, shaderProblem } from './pipelines.mjs';
-import { AREA_LIGHTS_BIT, FIXED_SUN_BIT, MULTI_CASCADE_BIT, traitBits, traitConstants, clipShadowPipe } from './pbr-include.mjs';
+import { AREA_LIGHTS_BIT, LOCAL_PROBES_BIT, FIXED_SUN_BIT, MULTI_CASCADE_BIT, traitBits, traitConstants, clipShadowPipe } from './pbr-include.mjs';
 import { normalizeSunCascades } from './sun-shadow.mjs';
 import { AOV_MODES, CLUSTER_COUNT, CLUSTER_MAX_LIGHTS, CULL_UNIFORM_BYTES, FRAME_UNIFORM_BYTES } from './shaders-core.mjs';
 
@@ -119,6 +119,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     this._localShadowMasks = new Uint32Array(MAX_LOCAL_SHADOWS);
     this._hasLightExt = false; this._lightCookies = this._lightCookiesLoading = this._lightCookiesMod = null;
     this._areaLightsActive = false; this._hasAreaShadowCasters = false; this._areaLightsInject = null;
+    this._localProbesActive = false; this._localProbesInject = null; this._bakingProbes = false;
     this._strands = this._strandsLoading = this._strandsMod = this._resetHistoryIds = null; this._resetPrevInstAll = false;
     this._liveTex = this._liveTexLoading = this._planarMirrors = this._selectionPass = this._selectionIds = this._selectionOpts = null;
     this._fullWarmed = false;
@@ -418,7 +419,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
   }
   _destroyCaches() {
     this._invalidateBundles();
-    this._areaLightsActive = this._hasAreaShadowCasters = false;
+    this._areaLightsActive = this._hasAreaShadowCasters = this._localProbesActive = false;
     for (const c of this._cacheRegistry) { try { c?.destroy?.(); } catch { /* gone with device */ } }
     this._cacheRegistry.clear();
     this._nullCaches();
@@ -525,6 +526,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     if (opsMod?.injectLightmapWgsl) p.setLightmapInjector(opsMod.injectLightmapWgsl);
     if (this._lightCookiesMod?.injectLightExtWgsl) p.setLightExtInjector(this._lightCookiesMod.injectLightExtWgsl);
     if (this._areaLightsInject) p.setAreaLightInjector(this._areaLightsInject);
+    if (this._localProbesInject) p.setLocalProbeInjector(this._localProbesInject);
     if (this._strandsMod?.injectSunVisWgsl) { p.setSunVisInjector(this._strandsMod.injectSunVisWgsl); if (this._strands?.hasDomCasters) p.setSunVisActive(true); }
     if (this._settings.contactShadows && this._settings.aov === 0 && this._settings.environment.sunIntensity > 1e-4) p.setContactShadowActive(true);
     if (this._decalsInject) { p.setDecalsInjector(this._decalsInject); if (this._ext?.hasActiveDecals) p.setDecalsActive(true); }
@@ -618,7 +620,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     const st = e.preset === 'studio';
     const fixedSun = Boolean(e.shadowBounds && (e.shadowBounds.focus?.[2] > 0 || e.shadowBounds.landscape));
     const multiCascade = Boolean(s.sunCascades > 2 && !e.shadowBounds);
-    return ((w?.traits ?? 0) & ~(CLIP_BIT | LIGHT_EXT_BIT | FIXED_SUN_BIT | MULTI_CASCADE_BIT | AREA_LIGHTS_BIT)) | (clip ? CLIP_BIT : 0) | (this._hasLightExt && this._lightCookies?.hasActive ? LIGHT_EXT_BIT : 0) | (fixedSun ? FIXED_SUN_BIT : 0) | (multiCascade ? MULTI_CASCADE_BIT : 0) | (this._areaLightsActive ? AREA_LIGHTS_BIT : 0) | (st ? 1 : 2) | (st && e.softboxes.some((b) => b?.intensity > 0) ? 4 : 0)
+    return ((w?.traits ?? 0) & ~(CLIP_BIT | LIGHT_EXT_BIT | FIXED_SUN_BIT | MULTI_CASCADE_BIT | AREA_LIGHTS_BIT | LOCAL_PROBES_BIT)) | (clip ? CLIP_BIT : 0) | (this._hasLightExt && this._lightCookies?.hasActive ? LIGHT_EXT_BIT : 0) | (fixedSun ? FIXED_SUN_BIT : 0) | (multiCascade ? MULTI_CASCADE_BIT : 0) | (this._areaLightsActive ? AREA_LIGHTS_BIT : 0) | (this._localProbesActive ? LOCAL_PROBES_BIT : 0) | (st ? 1 : 2) | (st && e.softboxes.some((b) => b?.intensity > 0) ? 4 : 0)
       | (hdri ? 8 : 0) | (e.cloudCoverage > 0 ? 16 : 0) | (e.fogDensity > 0 ? 32 : 0) | (shadow > 0 ? 64 : 0) | (s.lights.length > 0 ? 128 : 0)
       | (s.lights.length > MAX_UNIFORM_LIGHTS ? 256 : 0) | (this._localShadows > 0 || this._hasAreaShadowCasters || s.lights.some((l) => l?.castShadow) ? 512 : 0) | (s.aov !== 0 ? 1024 : 0) | (this._worldPasses?.ddgiActive ? DDGI_TRAIT_BIT : 0);
   }
