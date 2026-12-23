@@ -328,6 +328,8 @@ export const TONE_MODES = /* @__PURE__ */ Object.freeze({ agx: 0, 'pbr-neutral':
  * scene itself, so it survives a new frame, a lost context and a capture. A backend with a copy of the scene of its own overrides
  * `_changed` to bring that copy up to date.
  */
+const loadSky = () => import('../bake/scatter-sky-map.mjs');
+
 export class FallbackRenderer extends SceneEdits {
   constructor(backend, opts = {}) {
     super();
@@ -341,6 +343,7 @@ export class FallbackRenderer extends SceneEdits {
     this._times = new FrameTimes();
     this._counts = { cpuSubmitMs: 0, drawCalls: 0, triangles: 0 };
     this._errors = [];
+    this._skyM = opts.scatterSkyMap ?? null;
     this._world = new FallbackScene(asScene(null), () => {});
     this._authorSetSun = hasExplicitSun(opts.environment);
     this.environment = normalizeEnvironment(opts.environment);
@@ -366,6 +369,10 @@ export class FallbackRenderer extends SceneEdits {
     this._authorSetSun = hasExplicitSun(envInput);
     this.environment = normalizeEnvironment(envInput);
     super.setLights(scene.lights);
+    const scMap = scene.scatterSkyMap ?? (this._skyOwn ? (this.opts.scatterSkyMap ?? null) : this._skyM);
+    this._skyOwn = Boolean(scene.scatterSkyMap);
+    this._skyM = scMap;
+    if (scMap && !this._glSky) this._s?.load?.push(this.setScatterSkyMap(scMap, this._skyOwn));
     warnScene(this.backend, scene);
     this._changed('scene');
   }
@@ -410,6 +417,17 @@ export class FallbackRenderer extends SceneEdits {
   setClipPlanes(planes) { warnDropped(this.backend, { clipPlanes: planes }); return null; }
   setGI(mode) { warnDropped(this.backend, { gi: mode }); return Promise.resolve(null); }
   setFroxelFog(on) { warnDropped(this.backend, { froxelFog: on }); return Promise.resolve(null); }
+  getScatterSkyMap() { return this._skyM ?? null; }
+  async setScatterSkyMap(map, own = false) {
+    this._skyOwn = own;
+    const g = map ? (await loadSky()).glSky : null;
+    if (g) this._glSky = g;
+    this._skyM = g ? g.norm(map) : null;
+    this._changed('sky');
+    this.opts.onNeedsFrame?.();
+    return this._skyM;
+  }
+  async bakeScatterSkyMap(opts) { return this.setScatterSkyMap(await (await loadSky()).glSky.bake(this.scene, opts)); }
   getSunCascades() { return this.backend === 'webgl2' ? 1 : 0; }
   setSunCascades(count) { if (Number(count) > 2) warnDropped(this.backend, { sunCascades: count }); return this.getSunCascades(); }
   /** There are no blended frames to forget. */

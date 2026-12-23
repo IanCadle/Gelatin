@@ -597,7 +597,8 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
   _prog(name, mode, graph = null, normalSpace = null, heightUnits = null) {
     const ns = normalSpace ?? (graph?.normalSpace === 'world' ? 'world' : 'tangent');
     const hu = heightUnits ?? (graph?.heightUnits === 'metres' ? 'metres' : 'normalized');
-    const s = this._s, key = `${name}:${mode}:${ns}:${hu}:${graph?.hash ?? graph?.glsl ?? ''}`;
+    const sk = mode === 'scatter' && Boolean(this._skyM && this._glSky);
+    const s = this._s, key = `${name}:${mode}:${+sk}:${ns}:${hu}:${graph?.hash ?? graph?.glsl ?? ''}`;
     let p = s.prog.get(key);
     if (p !== undefined) return p;
     const gl = this.gl, fields = graph ? extractFieldUniforms(graph) : [], lt = Boolean(graph || name === 'plain');
@@ -609,7 +610,8 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
       warnOnce(`WebGL 2 field material uses ${extSpecs.length} external textures (${extSpecs.slice(extBudget).map((t) => `"${t.name}"`).join(', ')} exceed the ${extBudget} available external texture units); drawing plain colour instead of aliasing texture unit 0.`);
       s.prog.set(key, null); return null;
     }
-    const frag = graph ? TEX + SKY + LIGHT + SURFACE + glIoMod.glFieldFs(graph.glsl, fields, extSpecs, { normalSpace: ns, heightUnits: hu }) : FRAGS[name]?.() ?? SKY + FS_SKY;
+    let frag = graph ? TEX + SKY + LIGHT + SURFACE + glIoMod.glFieldFs(graph.glsl, fields, extSpecs, { normalSpace: ns, heightUnits: hu }) : FRAGS[name]?.() ?? SKY + FS_SKY;
+    if (sk) frag = this._glSky.glsl(frag);
     const id = this._mk('Program'), sh = [[gl.VERTEX_SHADER, name === 'sky' ? VS_SKY : name === 'shadow' ? vsShadow(mode, s.ubo) : vs(mode, name === 'water', s.ubo)], [gl.FRAGMENT_SHADER, head(s.ubo, lt) + (mode === 'scatter' ? '#define G4_SCATTER\n' : '') + frag]].map(([t, src]) => {
       const o = gl.createShader(t); gl.shaderSource(o, src); gl.compileShader(o); gl.attachShader(id, o); return o;
     });
@@ -776,6 +778,7 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     s.sceneVer++; s.planDirty = true; s.bValid = false; s.bDirty = true; s.sunCache = null; s.lightsUploaded = false;
     if (this.environment.hdri) this.setHDRI(this.environment.hdri);
     else if (this._h.env && !this._h.src) { this._h.env.destroy?.(); this._h.env = null; }
+    this._glSky?.sync(this.gl, s, 2, this._skyM, () => this._mk('Texture'));
   }
 
   _addObj(r) {
@@ -1102,6 +1105,7 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     else if (what === 'morphed') { if (x.item) this._morph(x.item); }
     else if (what === 'posed') { this._pose(x); for (const it of s.items) if (!it.groupSibling && it.gm.hasCsrSkin && (it.skin === x || it.skin?.source === x.source)) this._morph(it); }
     else if (what === 'dressed') { this._redress(x, patch); s.planDirty = true; }
+    else if (what === 'sky') { this._glSky?.sync(this.gl, s, 2, this._skyM, () => this._mk('Texture')); }
     else if (what === 'rescattered') { s.items = s.items.filter((i) => !i.instances || this._free(i.own)); for (const sc of this._world.scatter) this._addScat(sc); this._dropUnused(); s.planDirty = true; }
     else if (what === 'closeGeometry') { this._free(s.mesh.get(x.source)?.own ?? []); s.mesh.delete(x.source); s.planDirty = true; }
     else if (what !== 'reworn') {
@@ -1217,6 +1221,7 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
       }
     }
     if (at.uHdriMap) bindTex(gl, s.st, s.hasS, UNITS.uHdriMap, this._h.env?.tex ?? s.blank, this._h.env && !this._h.env.isRgbe ? this._samp(0, 1, true) : null);
+    if (at.uScSkyP) this._glSky?.bind(gl, at, s, 2, this._skyM, item, bindTex, this._samp(1, 1, false));
   }
 
   _draw(item, name, f, back = false) {

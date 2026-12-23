@@ -633,6 +633,7 @@ export async function loadSceneSnapshot(arrayBufferOrUint8, opts = {}) {
       maxDistance: sl.maxDistance ?? 0,
       ...(sl.minDistance > 0 ? { minDistance: sl.minDistance } : {}),
       ...(sl.leafLighting ? { leafLighting: true } : {}),
+      ...(sl.receiveSkyMap === false ? { receiveSkyMap: false } : {}),
       ...(sl.rangeFromOrigin ? { rangeFromOrigin: true } : {}),
       ...(sl.origin !== undefined ? { origin: sl.origin } : {}),
       ...(sl.layerMask != null ? { layerMask: sl.layerMask >>> 0 } : {}),
@@ -692,6 +693,18 @@ export async function loadSceneSnapshot(arrayBufferOrUint8, opts = {}) {
   for (let i = 0; i < cwbvhBlas.length; i++) {
     const mi = cwbvhBlas[i].meshIndex;
     if (Number.isInteger(mi) && mi >= 0 && mi < meshes.length) meshes[mi].cwbvh = cwbvhBlas[i];
+  }
+  if (manifest.scatterSkyMap && typeof manifest.scatterSkyMap === 'object') {
+    if (!scatterSlab) throw new RangeError('g4pack: manifest.scatterSkyMap references missing SCATTER_SLAB.');
+    const sm = manifest.scatterSkyMap;
+    const rawData = readSlabBytesView(scatterSlab, sm.data, 'scatterSkyMap.data');
+    scene.scatterSkyMap = {
+      width: sm.width | 0,
+      height: sm.height | 0,
+      bounds: Array.isArray(sm.bounds) ? sm.bounds.slice(0, 4).map(Number) : [0, 0, 1, 1],
+      strength: Number.isFinite(Number(sm.strength)) ? Number(sm.strength) : 1,
+      data: rawData,
+    };
   }
   if (clodAssets.length) scene.clodAssets = clodAssets;
   if (cwbvhBlas.length) scene.cwbvhBlas = cwbvhBlas;

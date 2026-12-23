@@ -17,7 +17,7 @@ export const VIEWER_PROFILES = /* @__PURE__ */ Object.freeze({
   cinema: { maxDpr: 2, shadowSize: 2048, softwareMaxDim: 640, drs: false },
 });
 
-const RENDERER_OPTIONS = 'environment antialias powerPreference extraFieldMaterials msaa anisotropy ssao contactShadows ssgi ssr ssrVndf taa shadows shadowSize sunCascades pbrTexSize maxExternalTextureSize compactTextures pbrLayers preserveDrawingBuffer prewarmPipelines gpu alphaMode forceBaseline gpuCull deferMaterialVariants recoveryBackoffMs maxFieldPipelines toneMapping froxelFog gi rvt atmosphere swRaster floatingOrigin timestampQueries taaMotionWeight taaJitterScale edgeSmoothing shadowRefreshMs trackVram'.split(' ');
+const RENDERER_OPTIONS = 'environment antialias powerPreference extraFieldMaterials msaa anisotropy ssao contactShadows ssgi ssr ssrVndf taa shadows shadowSize sunCascades pbrTexSize maxExternalTextureSize compactTextures pbrLayers preserveDrawingBuffer prewarmPipelines gpu alphaMode forceBaseline gpuCull deferMaterialVariants recoveryBackoffMs maxFieldPipelines toneMapping froxelFog gi rvt atmosphere swRaster floatingOrigin timestampQueries taaMotionWeight taaJitterScale edgeSmoothing shadowRefreshMs trackVram scatterSkyMap'.split(' ');
 const MOUNT_OPTIONS = /* @__PURE__ */ new Set([
   ...RENDERER_OPTIONS,
   ...'preferredBackend strictBackend quality maxDpr aov interactive ignoreAddressBarResize resizeDebounceMs softwareMaxDim camera autoFrame continuous pauseWhenHidden reducedMotion ariaLabel debug onPick onAovChange onBackendSelected onTick onDeviceLost onDeviceRestored onDeviceLostPermanent signal drs targetFrameMs grid'.split(' '),
@@ -438,13 +438,14 @@ export async function switchToWebGl2(ctx) {
     await gl.init(canvas);
     const pic = gl.renderToTexture ? null : (await ctx.loadSoftware()).renderSoftware;
     if (ctx.isDisposed()) { gl.dispose(); return; }
-    const { prevEnv, prevPose, size, scaled, aov, scene, liveLights, liveHdri } = ctx.swapRenderer(gl, pic);
+    const { prevEnv, prevPose, size, scaled, aov, scene, liveLights, liveHdri, prevSkyMap } = ctx.swapRenderer(gl, pic);
     gl.resize(...scaled, size.dpr);
     gl.setAOVMode(aov);
     gl.setScene(scene);
     if (prevEnv) gl.setEnvironment?.(prevEnv);
     if (liveLights) gl.setLights?.(liveLights);
     if (liveHdri) gl.setHDRI?.(liveHdri.source, liveHdri.settings);
+    if (prevSkyMap) gl.setScatterSkyMap?.(prevSkyMap);
     ctx.finishFallback(prevPose);
   } catch (err) {
     ctx.note(`Automatic WebGL 2 fallback failed after WebGPU device loss: ${err?.message ?? err}`);
@@ -1509,9 +1510,9 @@ export async function mountViewerImpl(host, sceneOrFactory, opts, loaders) {
           return canvas;
         },
         swapRenderer(gl, pic) {
-          const prevEnv = renderer?.environment, prevPose = camera.getCameraState(aspect());
+          const prevEnv = renderer?.environment, prevPose = camera.getCameraState(aspect()), prevSkyMap = renderer?.getScatterSkyMap?.() ?? null;
           renderer?.dispose(); renderer = gl; backend = 'webgl2'; softwarePicture = pic; gl.setCameraLayerMask?.(camLayerMask); reattachCamera?.();
-          return { prevEnv, prevPose, size, scaled: scaled(), aov, scene, liveLights, liveHdri };
+          return { prevEnv, prevPose, prevSkyMap, size, scaled: scaled(), aov, scene, liveLights, liveHdri };
         },
         finishFallback(prevPose) {
           camera.setPose(prevPose, { immediate: true });
@@ -1886,10 +1887,10 @@ export async function mountViewerImpl(host, sceneOrFactory, opts, loaders) {
     ...Object.fromEntries([
       ...'setUniform setTexture setMaterialTextures updateScatter updateSkinMatrices updateMorphWeights updateMeshVertices updateStrands removeStrands setStrandBuffers resetHistory'.split(' ').map((k) => [k, call(k, false)]),
       ...'whenReady whenTexturesReady setSSR'.split(' ').map((k) => [k, later(k)]),
-      ...'whenHdriReady setOceanIfft bakeShoreBathymetry setGI setVsm setRvt setPlanetAtmosphere setAreaLights setReflectionProbes bakeReflectionProbes setPreSkin addStrands'.split(' ').map((k) => [k, later(k, null)]),
+      ...'whenHdriReady setOceanIfft bakeShoreBathymetry setScatterSkyMap bakeScatterSkyMap setGI setVsm setRvt setPlanetAtmosphere setAreaLights setReflectionProbes bakeReflectionProbes setPreSkin addStrands'.split(' ').map((k) => [k, later(k, null)]),
       ...'addComputePass addRenderPass addShadowPass addPickPass renderToCubemap'.split(' ').map((k) => [k, call(k, null)]),
       ...'resetTAA removePickPass removeCustomPass clearCustomPasses registerShadowBounds unregisterShadowBounds invalidateSunShadow requestDepthResolve setClipPlanes'.split(' ').map((k) => [k, call(k)]),
-      ...'getOceanDebugViews getMainSceneBindGroupLayout getMainSceneBindGroup getFrameBuffer getResolvedDepthView getPrevViewProj getFloatingOrigin getWorldSubsystems'.split(' ').map((k) => [k, () => renderer[k]?.() ?? null]),
+      ...'getOceanDebugViews getScatterSkyMap getMainSceneBindGroupLayout getMainSceneBindGroup getFrameBuffer getResolvedDepthView getPrevViewProj getFloatingOrigin getWorldSubsystems'.split(' ').map((k) => [k, () => renderer[k]?.() ?? null]),
       ['getMsaaCount', () => renderer.getMsaaCount?.() ?? 1], ['getAnisotropy', () => renderer.getAnisotropy?.() ?? 4], ['getSunCascades', () => renderer.getSunCascades?.() ?? 2], ['hasValidPrevDepth', () => renderer.hasValidPrevDepth?.() ?? false],
     ]),
 

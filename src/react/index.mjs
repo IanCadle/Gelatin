@@ -8,7 +8,7 @@ const DIRECT_VIEWER_PROPS = new Set([
   'antialias', 'msaa', 'ssao', 'contactShadows', 'ssgi', 'ssr', 'ssrVndf', 'taa', 'shadows', 'pbrTexSize', 'pbrLayers', 'preserveDrawingBuffer',
   'interactive', 'ignoreAddressBarResize', 'resizeDebounceMs', 'prewarmPipelines', 'gpu', 'powerPreference',
   'extraFieldMaterials', 'camera', 'autoFrame', 'continuous', 'pauseWhenHidden', 'reducedMotion', 'debug', 'alphaMode',
-  'compactTextures', 'maxExternalTextureSize', 'anisotropy', 'shadowRefreshMs', 'taaMotionWeight', 'taaJitterScale', 'edgeSmoothing',
+  'compactTextures', 'maxExternalTextureSize', 'anisotropy', 'shadowRefreshMs', 'taaMotionWeight', 'taaJitterScale', 'edgeSmoothing', 'scatterSkyMap',
   'drs', 'targetFrameMs', 'grid', 'forceBaseline', 'gpuCull', 'deferMaterialVariants', 'recoveryBackoffMs', 'maxFieldPipelines',
   'toneMapping', 'gi', 'rvt', 'atmosphere', 'swRaster', 'floatingOrigin',
   'onDeviceLostPermanent', 'ariaLabel',

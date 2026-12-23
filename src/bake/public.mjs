@@ -23,4 +23,6 @@ export {
   setBakedSunLayer,
   packRgb9e5,
   unpackRgb9e5,
+  bakeScatterSkyMap,
+  sampleScatterSkyMap,
 } from './index.mjs';

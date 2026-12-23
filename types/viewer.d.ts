@@ -4,7 +4,8 @@
  * accessible `OrbitCameraController`. The renderers are loaded when one is mounted.
  */
 
-import type { AreaLightDesc, AreaLightEntry, Bounds, ClipPlaneInput, ColorInput, DecalDesc, DecalEntry, EnvironmentInput, MeshData, NumericArray, PresetName, RenderLayer, ResolvedEnvironment, TimeOfDayOptions, Vec2, Vec2Input, Vec3, Vec3Input, Vec4 } from './core.js';
+import type { AreaLightDesc, AreaLightEntry, Bounds, ClipPlaneInput, ColorInput, DecalDesc, DecalEntry, EnvironmentInput, MeshData, NumericArray, PresetName, RenderLayer, ResolvedEnvironment, ScatterSkyMap, TimeOfDayOptions, Vec2, Vec2Input, Vec3, Vec3Input, Vec4 } from './core.js';
+import type { BakeScatterSkyMapOptions } from './bake.js';
 import type {
   AddSpriteOptions, AOVModeName, CustomComputePassDesc, CustomComputePassHandle, CustomPickPassDesc, CustomPickPassHandle, CustomRenderPassDesc,
   CustomRenderPassHandle, CustomShadowPassDesc, CustomShadowPassHandle, DrawLinesOptions, DrawPointsOptions, ExternalTextureHandle,
@@ -449,6 +450,8 @@ export interface MountViewerOptions {
   taaJitterScale?: number;
   /** Opt-in single-frame spatial edge smoothing in composite when TAA and TAAU are off (default `false`). */
   edgeSmoothing?: boolean;
+  /** Optional baked top-down sky-visibility shade map for scattered ground layers (`receiveSkyMap !== false`). */
+  scatterSkyMap?: ScatterSkyMap | null;
   /** Exponential-backoff delays (ms) for TDR device-loss recovery. */
   recoveryBackoffMs?: readonly number[];
   /** Maximum cached custom field pipelines before LRU eviction. */
@@ -770,6 +773,12 @@ export interface ViewerHandle extends SceneEdits {
   setAnisotropy(level: 4 | 8 | 16): 4 | 8 | 16;
   /** Update the automatic sun shadow cascade count (`2 | 3 | 4`) at runtime on WebGPU (four 4096 maps at 16 bits use 128 MiB). */
   setSunCascades(count: 2 | 3 | 4): 1 | 2 | 3 | 4;
+  /** Return the active top-down sky-visibility shade map for scattered ground layers, or `null`. */
+  getScatterSkyMap(): ScatterSkyMap | null;
+  /** Bind or clear (`null`) a baked top-down sky-visibility shade map for scattered ground layers across WebGPU, WebGL 2, and Software. */
+  setScatterSkyMap(map: ScatterSkyMap | null): Promise<ScatterSkyMap | null>;
+  /** Lazily bake a top-down sky-visibility shade map from the current scene's opaque occluders and bind it to scatter layers (suited for ground cover / grass; opt tall crowns out via `receiveSkyMap: false`). */
+  bakeScatterSkyMap(opts?: BakeScatterSkyMapOptions): Promise<ScatterSkyMap | null>;
   /** Return the shared `queue.onSubmittedWorkDone()` promise for the most recently submitted GPU frame. */
   getLastSubmissionPromise(): Promise<void>;
   /** Lightweight GPU/CPU timing snapshot without computing a VRAM breakdown or `vramLedger.snapshot()`. Pass `{ drain: true }` to consume queued completed timestamp samples. */
@@ -802,6 +811,8 @@ export interface RenderSoftwareOptions {
   time?: number;
   layerMask?: number;
   toneMapping?: ToneMappingMode;
+  /** Optional baked top-down sky-visibility shade map applied to scattered ground layers (overrides `scene.scatterSkyMap` when provided). */
+  scatterSkyMap?: ScatterSkyMap | null;
 }
 
 export interface SoftwareRenderStats {
@@ -891,6 +902,9 @@ export interface WebGl2FallbackRenderer extends SceneEdits {
   whenTexturesReady(): Promise<void>;
   whenHdriReady(): Promise<unknown>;
   setHDRI(source: HdriSource | null, opts?: HdriOptions & { mipCount?: number }): Promise<unknown>;
+  getScatterSkyMap(): ScatterSkyMap | null;
+  setScatterSkyMap(map: ScatterSkyMap | null): Promise<ScatterSkyMap | null>;
+  bakeScatterSkyMap(opts?: BakeScatterSkyMapOptions): Promise<ScatterSkyMap | null>;
   /** What could not be loaded since the last `setScene`. */
   getLoadErrors(): GpuLoadError[];
   /** Add a copy of `object`. False, with a warning that says why, when it cannot be added. */
