@@ -23,7 +23,10 @@ export type FieldInputName =
   | 'tangent'
   | 'uv1'
   | 'localPos'
-  | 'vertexScalar';
+  | 'vertexScalar'
+  | 'sceneAO'
+  | 'contactProximity'
+  | 'rainShelter';
 
 export type ExprInput = Expr | number | boolean | string | readonly (number | Expr)[];
 
@@ -299,6 +302,12 @@ export interface FieldBuilderContext {
   readonly localPos: Expr;
   /** Per-vertex scalar channel (from `preSkin` `norm.w` on WebGPU; `0.0` fallback on non-pre-skinned, WebGL 2, and Software). */
   readonly vertexScalar: Expr;
+  /** Per-vertex baked hemisphere ambient occlusion in `[0, 1]` (`1.0` open/unbaked, `0.0` occluded). */
+  readonly sceneAO: Expr;
+  /** Per-vertex distance in metres to nearest solid static surface, clamped to `[0, 1]` (`0.0` touching, `1.0` `>= 1 m` or unbaked; excludes plants/foliage). */
+  readonly contactProximity: Expr;
+  /** Per-vertex overhead rain shelter mask in `[0, 1]` (`0.0` exposed/unbaked, `1.0` sheltered under roof/overhang). */
+  readonly rainShelter: Expr;
   readonly prevTime: Expr;
   readonly instanceId: Expr;
   readonly vertexColor: Expr;
@@ -502,6 +511,12 @@ export interface FieldEvalInputs {
   localPos?: Vec3Input;
   /** Per-vertex scalar channel (default `0`). */
   vertexScalar?: number;
+  /** Per-vertex baked hemisphere ambient occlusion in `[0, 1]` (default `1`). */
+  sceneAO?: number;
+  /** Per-vertex distance to nearest solid surface in `[0, 1]` metres (default `1`). */
+  contactProximity?: number;
+  /** Per-vertex overhead rain shelter mask in `[0, 1]` (default `0`). */
+  rainShelter?: number;
   time?: number;
   curvature?: number;
   cavity?: number;
@@ -793,6 +808,10 @@ export interface CompiledComputeGraph {
   fusedCount: number;
   hash: string;
 }
+
+export declare const sceneAO: Expr;
+export declare const contactProximity: Expr;
+export declare const rainShelter: Expr;
 
 /** Define a live programmable PBR (and optional vertex-displaced / control-flow) material executing on WebGPU, WebGL 2, and CPU. */
 export declare function defineMaterial(builderFn: FieldBuilderFn<MaterialChannelsInput> | MaterialChannelsInput, opts?: DefineMaterialOptions): MaterialDesc;

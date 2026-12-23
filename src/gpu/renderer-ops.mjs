@@ -2610,7 +2610,7 @@ export function runUpdateMeshVertices(r, ref, patch, opts = {}) {
 }
 
 /** Cold `GpuScene.updateGeometryInPlace` helper extracted to lazy `renderer-ops.mjs` for `/gpu` Brotli budget headroom. */
-export function runUpdateGeometryInPlace(w, rec, source, packVertices, packExtras, placeRecord) {
+export function runUpdateGeometryInPlace(w, rec, source, packVertices, packExtras, placeRecord, packSurfaceMasks = null) {
   const e = rec.mesh;
   if (!e || !source?.positions?.length) return false;
   const again = e.source === source;
@@ -2638,6 +2638,10 @@ export function runUpdateGeometryInPlace(w, rec, source, packVertices, packExtra
   w.put(w.vertexBuffer, e.baseVertex * 48, packVertices(source, vc, w._vScratch.subarray(0, vn)));
   if (source.colors || source.uvs1 || source.uvs || source.tangents) {
     w.put(w.extraBuffer, e.baseVertex * 16, packExtras(source, vc, w._eScratch.subarray(0, en)));
+  }
+  if (packSurfaceMasks) {
+    if (source.surfaceMasks?.length) w.put(w.ensureSurfaceMasksBuffer(), e.baseVertex * 4, packSurfaceMasks(source, vc));
+    else if (w.surfaceMasksBuffer) w.put(w.surfaceMasksBuffer, e.baseVertex * 4, new Uint32Array(vc).fill(0x0000ffff));
   }
   if (!sameIdx) {
     if (e.indexFormat === 'uint16') w.put(w.indexBuffer16, e.firstIndex * 2, w._packIndices16(ix, ic, e.indexAlloc ?? ((ic + 1) & ~1)));

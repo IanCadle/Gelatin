@@ -254,7 +254,7 @@ const sameMaterial = (a, b) => {
 };
 
 // Copied to the entry as given. The last five are read by the scene checker.
-const ADD_EXTRAS = /* @__PURE__ */ 'userData sharedPickId skinIndex nodeIndex meshIndex primitiveIndex allowOverlap isGround floatingAllowed collidable ignorePinClearance renderOrder layerMask groups dynamic movable bakeLighting'.split(' ');
+const ADD_EXTRAS = /* @__PURE__ */ 'userData sharedPickId skinIndex nodeIndex meshIndex primitiveIndex allowOverlap isGround floatingAllowed collidable ignorePinClearance renderOrder layerMask groups dynamic movable bakeLighting contactOccluder'.split(' ');
 const SCATTER_EXTRAS = /* @__PURE__ */ 'userData nodeIndex instanceTransforms floatingAllowed renderOrder layerMask shadowLayerMask'.split(' ');
 // A spread keeps a pure call alive in bundlers unless it is inside a function.
 const ADD_KEYS = /* @__PURE__ */ (() => new Set([

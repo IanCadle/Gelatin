@@ -48,6 +48,7 @@ export {
   encodeBakedLightingSection,
   decodeBakedLightingSection,
   applyBakedLightingSync as applyBakedLighting,
+  applySurfaceMasksSync as applySurfaceMasks,
   setBakedSunLayerSync as setBakedSunLayer,
 } from './baked-light-codec.mjs';
 
@@ -55,4 +56,10 @@ export {
 export async function bakeLighting(scene, opts = {}) {
   const mod = await import('./lighting.mjs');
   return mod.bakeLighting(scene, opts);
+}
+
+/** Lazy-loaded static surface masks baker (`sceneAO`, `contactProximity`, `rainShelter`; 0 KB cold-boot impact). */
+export async function bakeSurfaceMasks(scene, opts = {}) {
+  const mod = await import('./lighting.mjs');
+  return mod.bakeSurfaceMasks(scene, opts);
 }

@@ -948,9 +948,40 @@ export async function bakeSceneSnapshot(sceneOrIr, opts = {}) {
     sections.push({ kind: G4PACK_SECTION.IR_JSON, bytes: encodeUtf8(JSON.stringify(irDoc)) });
   }
   const rawBakedLighting = opts.bakedLighting ?? scene.bakedLighting ?? null;
-  if (rawBakedLighting) {
-    const { encodeBakedLightingSection } = await import('./baked-light-codec.mjs');
-    const bakedLightingBytes = encodeBakedLightingSection(rawBakedLighting, objectMeshIndices, objects);
+  const hasMeshMasks = objects.some((o) => o?.mesh?.surfaceMasks?.length > 0);
+  if (rawBakedLighting || hasMeshMasks) {
+    const { encodeBakedLightingSection, packSurfaceMasksU8 } = await import('./baked-light-codec.mjs');
+    let payload = rawBakedLighting;
+    if (hasMeshMasks) {
+      const merged = rawBakedLighting?.entries ? rawBakedLighting.entries.map((e) => ({ ...e })) : [];
+      const byObjIdx = new Map();
+      const byObjId = new Map();
+      for (let i = 0; i < merged.length; i++) {
+        if (Number.isInteger(merged[i].objectIndex) && merged[i].objectIndex >= 0) byObjIdx.set(merged[i].objectIndex, merged[i]);
+        if (merged[i].objectId) byObjId.set(merged[i].objectId, merged[i]);
+      }
+      for (let i = 0; i < objects.length; i++) {
+        const obj = objects[i], m = obj?.mesh;
+        if (!m?.surfaceMasks?.length) continue;
+        const vc = m.vertexCount ?? Math.floor((m.positions?.length ?? 0) / 3);
+        const packedMasks = packSurfaceMasksU8(m.surfaceMasks, vc);
+        if (!packedMasks) continue;
+        const existing = byObjIdx.get(i) ?? (obj.id ? byObjId.get(obj.id) : null);
+        if (existing && existing.vertexCount === vc) {
+          existing.vertexMasks ??= packedMasks;
+        } else {
+          merged.push({
+            objectId: String(obj.id ?? `obj_${i}`),
+            objectIndex: i,
+            meshIndex: objectMeshIndices[i] >= 0 ? objectMeshIndices[i] : -1,
+            vertexCount: vc,
+            vertexMasks: packedMasks,
+          });
+        }
+      }
+      payload = rawBakedLighting ? { ...rawBakedLighting, entries: merged } : { version: 1, flags: 2, entries: merged };
+    }
+    const bakedLightingBytes = encodeBakedLightingSection(payload, objectMeshIndices, objects);
     if (bakedLightingBytes.byteLength > 0) {
       flags |= G4PACK_FLAGS.BAKED_LIGHTING;
       sections.push({ kind: G4PACK_SECTION.BAKED_LIGHTING, bytes: bakedLightingBytes });

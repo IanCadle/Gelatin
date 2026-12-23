@@ -444,6 +444,9 @@ export function createVertexFieldContext(opts = {}) {
     uv1: base.uv1,
     localPos: base.localPos,
     vertexScalar: base.vertexScalar,
+    sceneAO: base.sceneAO,
+    contactProximity: base.contactProximity,
+    rainShelter: base.rainShelter,
     fwidth: base.fwidth,
     dpdx: base.dpdx,
     dpdy: base.dpdy,
@@ -1064,6 +1067,8 @@ function emitExprSingleTarget(node, ref, target, ctx) {
         if (node.value === 'localPos') return 'inp.pos';
         if (node.value === 'uv1') return 'inp.uv';
         if (node.value === 'vertexScalar') return '0.0';
+        if (node.value === 'sceneAO' || node.value === 'contactProximity') return '1.0';
+        if (node.value === 'rainShelter') return '0.0';
         if (SURFACE_ONLY_VERTEX_INPUTS.has(node.value)) throw vtxInputErr(node.value);
       }
       return `inp.${node.value}`;
@@ -2335,7 +2340,7 @@ export function compileVertexField(builderFn, opts = {}) {
 
     // Optional surface function with automatic non-uniform textureSample -> hoisted dpdx/dpdy + textureSampleGrad!
     const SURF_EXTRA_TYPES = {
-      uv1: 'vec2', localPos: 'vec3', vertexScalar: 'f32', curvature: 'f32', cavity: 'f32', thickness: 'f32', viewDir: 'vec3', cameraPos: 'vec3',
+      uv1: 'vec2', localPos: 'vec3', vertexScalar: 'f32', sceneAO: 'f32', contactProximity: 'f32', rainShelter: 'f32', curvature: 'f32', cavity: 'f32', thickness: 'f32', viewDir: 'vec3', cameraPos: 'vec3',
       dpPos: 'vec3', dpUv: 'vec2', dpLocalPos: 'vec3',
       duvDx: 'vec2', duvDy: 'vec2', dposDx: 'vec3', dposDy: 'vec3', dlocalDx: 'vec3', dlocalDy: 'vec3',
     };
@@ -2500,6 +2505,9 @@ export function compileVertexField(builderFn, opts = {}) {
         uv1: c.uv1 || c.uv || [0, 0],
         localPos: c.localPos || c.pos || c.position || [0, 0, 0],
         vertexScalar: c.vertexScalar ?? 0,
+        sceneAO: c.sceneAO ?? 1,
+        contactProximity: c.contactProximity ?? 1,
+        rainShelter: c.rainShelter ?? 0,
         time: t,
         prevTime: c.prevTime ?? t,
         instanceId: c.instanceId ?? 0,

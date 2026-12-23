@@ -753,6 +753,7 @@ export const glFieldFs = (source, fields, extSpecs = null, opts = null) => {
       curvature: 'at.x', cavity: 'at.y', thickness: 'at.w',
       viewDir: 'vDir(wp)', cameraPos: '(E[0].xyz+RTE.xyz)',
       tangent: 'wtF', worldTan: 'wtF', uv1: 'uv1', localPos: lpE, vertexScalar: '0.',
+      sceneAO: 'sMk.x', contactProximity: 'sMk.y', rainShelter: 'sMk.z',
       dpPos: 'sqrt(g4_dx*g4_dx+g4_dy*g4_dy)', dpUv: 'sqrt(g4_ux*g4_ux+g4_uy*g4_uy)', dpLocalPos: 'sqrt(g4_lx*g4_lx+g4_ly*g4_ly)',
       duvDx: 'g4_ux', duvDy: 'g4_uy', dposDx: 'g4_dx', dposDy: 'g4_dy', dlocalDx: 'g4_lx', dlocalDy: 'g4_ly',
     };
@@ -1792,6 +1793,31 @@ export async function mountViewerImpl(host, sceneOrFactory, opts, loaders) {
       const res = await mod.bakeLighting(targetScene, { backend: 'cpu', ...bakeOpts });
       if (bakeOpts?.apply !== false && !disposed) {
         await renderer.setScene(targetScene);
+        touch();
+      }
+      return res;
+    },
+    async bakeSurfaceMasks(bakeOpts = {}) {
+      if (disposed || !scene) return null;
+      if (backend === 'webgpu' && typeof renderer.bakeSurfaceMasks === 'function') {
+        const res = await renderer.bakeSurfaceMasks({ ...bakeOpts, scene: bakeOpts?.scene ?? scene });
+        touch();
+        return res;
+      }
+      const mod = await import('../bake/lighting.mjs');
+      const targetScene = bakeOpts?.scene ?? scene;
+      const res = await mod.bakeSurfaceMasks(targetScene, { backend: 'cpu', ...bakeOpts });
+      if (bakeOpts?.apply !== false && !disposed) {
+        let needReload = Boolean(res?.clonedMeshes) || typeof renderer.updateMeshVertices !== 'function';
+        if (!needReload && Array.isArray(res?.entries)) {
+          for (let i = 0; i < res.entries.length; i++) {
+            const e = res.entries[i], obj = targetScene.objects?.[e.objectIndex];
+            if (obj?.id && obj.mesh?.surfaceMasks) {
+              if (!renderer.updateMeshVertices(obj.id, { surfaceMasks: obj.mesh.surfaceMasks })) { needReload = true; break; }
+            }
+          }
+        }
+        if (needReload) await renderer.setScene(targetScene);
         touch();
       }
       return res;

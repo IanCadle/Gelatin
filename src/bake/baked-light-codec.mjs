@@ -5,7 +5,8 @@
 export const BAKED_LIGHTING_MAGIC = 'GBL1';
 export const BAKED_LIGHTING_FORMAT_VERSION = 1;
 export const BAKED_LIGHTING_FLAG_SUN_LAYERS = 1 << 0;
-export const BAKED_LIGHTING_FLAG_VERTEX_MASKS = 1 << 1; // Reserved for Stage 4.6 vertex masks
+export const BAKED_LIGHTING_FLAG_VERTEX_MASKS = 1 << 1;
+export const BAKED_LIGHTING_FLAG_MASKS_ONLY = 1 << 2;
 
 const RGB9E5_N = 9;
 const RGB9E5_B = 15;
@@ -139,12 +140,41 @@ export function computeSunLayerWeights(sunDirections, opts = {}) {
   return weights;
 }
 
-/** Shallow-clone a mesh object so its `attributes` buffer can be written independently per object. */
+/** Shallow-clone a mesh object so its `attributes` and `surfaceMasks` buffers can be written independently per object. */
 export function cloneMeshForBake(mesh) {
   if (!mesh || typeof mesh !== 'object') return mesh;
   const copy = { ...mesh };
   if (mesh.attributes) copy.attributes = new Float32Array(mesh.attributes);
+  if (mesh.surfaceMasks) {
+    copy.surfaceMasks = mesh.surfaceMasks instanceof Uint8Array
+      ? new Uint8Array(mesh.surfaceMasks)
+      : mesh.surfaceMasks instanceof Float32Array
+        ? new Float32Array(mesh.surfaceMasks)
+        : mesh.surfaceMasks.slice?.() ?? mesh.surfaceMasks;
+  }
   return copy;
+}
+
+/** Normalize a mesh's `surfaceMasks` (Uint8Array or Float32Array, stride 3 or 4) into packed `Uint8Array(vc * 4)`. */
+export function packSurfaceMasksU8(raw, vc) {
+  if (!raw || !(vc > 0)) return null;
+  const isU8 = raw instanceof Uint8Array || raw instanceof Uint8ClampedArray;
+  const st = raw.length >= vc * 4 ? 4 : (raw.length >= vc * 3 ? 3 : 0);
+  if (!st) return null;
+  if (isU8 && st === 4 && raw.length === vc * 4) return raw;
+  const out = new Uint8Array(vc * 4);
+  for (let v = 0; v < vc; v++) {
+    const o = v * 4, k = v * st;
+    if (isU8) {
+      out[o] = raw[k]; out[o + 1] = raw[k + 1]; out[o + 2] = raw[k + 2]; out[o + 3] = st === 4 ? raw[k + 3] : 255;
+    } else {
+      out[o] = Math.max(0, Math.min(255, Math.round(raw[k] * 255)));
+      out[o + 1] = Math.max(0, Math.min(255, Math.round(raw[k + 1] * 255)));
+      out[o + 2] = Math.max(0, Math.min(255, Math.round(raw[k + 2] * 255)));
+      out[o + 3] = st === 4 ? Math.max(0, Math.min(255, Math.round(raw[k + 3] * 255))) : 255;
+    }
+  }
+  return out;
 }
 
 function resolveObjectMaterial(scene, obj) {
@@ -261,7 +291,7 @@ export function applyBakedLightingSync(scene, baked, opts = {}) {
     }
     if (!obj || !obj.mesh) continue;
     usedObjects.add(obj);
-    bakedObjSet.add(obj);
+    if (entry.staticIrr) bakedObjSet.add(obj);
     matched.push({ entry, obj });
   }
 
@@ -269,52 +299,72 @@ export function applyBakedLightingSync(scene, baked, opts = {}) {
   const sunRgb = [0, 0, 0];
   const matCloneMap = new Map();
   const updatedObjects = [];
+  let hasLightingEntries = false;
+  let hasMaskEntries = false;
 
   for (let mi = 0; mi < matched.length; mi++) {
     const { entry, obj } = matched[mi];
     const vc = entry.vertexCount | 0;
     const mesh = obj.mesh;
-    let attr = mesh.attributes;
-    if (!(attr instanceof Float32Array) || attr.length !== vc * 4) {
-      attr = new Float32Array(vc * 4);
-      mesh.attributes = attr;
+
+    if (entry.vertexMasks && entry.vertexMasks.length >= vc * 3) {
+      const packed = packSurfaceMasksU8(entry.vertexMasks, vc);
+      if (packed) {
+        mesh.surfaceMasks = packed === entry.vertexMasks ? new Uint8Array(packed) : packed;
+        hasMaskEntries = true;
+      }
     }
+
     const staticIrr = entry.staticIrr;
-    const skyVis = entry.skyVis;
-    const sunLayers = Array.isArray(entry.sunLayers) ? entry.sunLayers : null;
-    const activeSun = [];
-    if (sunLayers) {
-      for (let s = 0; s < Math.min(sunLayers.length, weights.length); s++) {
-        if (weights[s] > 1e-6 && sunLayers[s]) activeSun.push([sunLayers[s], weights[s]]);
+    if (staticIrr) {
+      hasLightingEntries = true;
+      let attr = mesh.attributes;
+      if (!(attr instanceof Float32Array) || attr.length !== vc * 4) {
+        attr = new Float32Array(vc * 4);
+        mesh.attributes = attr;
       }
-    }
-
-    for (let v = 0; v < vc; v++) {
-      unpackRgb9e5(staticIrr[v], rgb, 0);
-      let r = rgb[0], g = rgb[1], b = rgb[2];
-      for (let s = 0; s < activeSun.length; s++) {
-        const [layer, w] = activeSun[s];
-        unpackRgb9e5(layer[v], sunRgb, 0);
-        r += sunRgb[0] * w;
-        g += sunRgb[1] * w;
-        b += sunRgb[2] * w;
+      const skyVis = entry.skyVis;
+      const sunLayers = Array.isArray(entry.sunLayers) ? entry.sunLayers : null;
+      const activeSun = [];
+      if (sunLayers) {
+        for (let s = 0; s < Math.min(sunLayers.length, weights.length); s++) {
+          if (weights[s] > 1e-6 && sunLayers[s]) activeSun.push([sunLayers[s], weights[s]]);
+        }
       }
-      const sv = skyVis ? unpackSkyVis16(skyVis[v]) : 1.0;
-      const o4 = v * 4;
-      attr[o4] = r;
-      attr[o4 + 1] = g;
-      attr[o4 + 2] = b;
-      attr[o4 + 3] = -(1.0 + sv);
-    }
 
-    if (opts?.enableMaterial !== false) {
-      ensureExclusiveBakedMaterial(scene, obj, bakedObjSet, matCloneMap);
+      for (let v = 0; v < vc; v++) {
+        unpackRgb9e5(staticIrr[v], rgb, 0);
+        let r = rgb[0], g = rgb[1], b = rgb[2];
+        for (let s = 0; s < activeSun.length; s++) {
+          const [layer, w] = activeSun[s];
+          unpackRgb9e5(layer[v], sunRgb, 0);
+          r += sunRgb[0] * w;
+          g += sunRgb[1] * w;
+          b += sunRgb[2] * w;
+        }
+        const sv = skyVis ? unpackSkyVis16(skyVis[v]) : 1.0;
+        const o4 = v * 4;
+        attr[o4] = r;
+        attr[o4 + 1] = g;
+        attr[o4 + 2] = b;
+        attr[o4 + 3] = -(1.0 + sv);
+      }
+
+      if (opts?.enableMaterial !== false) {
+        ensureExclusiveBakedMaterial(scene, obj, bakedObjSet, matCloneMap);
+      }
     }
     updatedObjects.push(obj);
   }
 
-  scene.bakedLighting = baked;
+  if (hasLightingEntries) scene.bakedLighting = baked;
+  if (hasMaskEntries) scene.bakedSurfaceMasks = baked;
   return { updatedObjects, weights };
+}
+
+/** Apply decoded or baked surface masks (`mesh.surfaceMasks`) to a scene without modifying `mesh.attributes` or `vertexIrradiance`. */
+export function applySurfaceMasksSync(scene, baked, opts = {}) {
+  return applyBakedLightingSync(scene, baked, { ...opts, enableMaterial: false });
 }
 
 /**
@@ -361,19 +411,23 @@ export function encodeBakedLightingSection(baked, objectMeshIndices = null, obje
 
   for (let i = 0; i < baked.entries.length; i++) {
     const e = baked.entries[i];
-    if (!e || !(e.vertexCount > 0) || !e.staticIrr || !e.skyVis) continue;
-    const vc = e.vertexCount | 0;
-    const idBytes = TEXT_ENCODER.encode(String(e.objectId ?? ''));
-    const idPadded = align4(idBytes.byteLength);
-    const hasSun = sunCount > 0 && Array.isArray(e.sunLayers) && e.sunLayers.length === sunCount;
+    if (!e || !(e.vertexCount > 0)) continue;
+    const hasLight = Boolean(e.staticIrr && e.skyVis);
     const masksBytes = e.vertexMasks instanceof Uint8Array
       ? e.vertexMasks
       : (ArrayBuffer.isView(e.vertexMasks)
         ? new Uint8Array(e.vertexMasks.buffer, e.vertexMasks.byteOffset, e.vertexMasks.byteLength)
         : null);
     const masksLen = masksBytes ? masksBytes.byteLength : 0;
+    if (!hasLight && masksLen === 0) continue;
+    const vc = e.vertexCount | 0;
+    const idBytes = TEXT_ENCODER.encode(String(e.objectId ?? ''));
+    const idPadded = align4(idBytes.byteLength);
+    const hasSun = hasLight && sunCount > 0 && Array.isArray(e.sunLayers) && e.sunLayers.length === sunCount;
     if (masksLen > 0) hasAnyMasks = true;
-    const entryFlags = (hasSun ? BAKED_LIGHTING_FLAG_SUN_LAYERS : 0) | (masksLen > 0 ? BAKED_LIGHTING_FLAG_VERTEX_MASKS : 0);
+    const entryFlags = (hasSun ? BAKED_LIGHTING_FLAG_SUN_LAYERS : 0)
+      | (masksLen > 0 ? BAKED_LIGHTING_FLAG_VERTEX_MASKS : 0)
+      | (!hasLight ? BAKED_LIGHTING_FLAG_MASKS_ONLY : 0);
 
     let objIdx = Number.isInteger(e.objectIndex) ? e.objectIndex : 0xffffffff;
     if (objIdx === 0xffffffff && e.objectId && objIndexById.has(e.objectId)) {
@@ -385,13 +439,13 @@ export function encodeBakedLightingSection(baked, objectMeshIndices = null, obje
       if (resolvedMi >= 0) meshIdx = resolvedMi;
     }
 
-    const staticBytes = vc * 4;
-    const skyBytes = align4(vc * 2);
+    const staticBytes = hasLight ? vc * 4 : 0;
+    const skyBytes = hasLight ? align4(vc * 2) : 0;
     const sunBytes = hasSun ? sunCount * vc * 4 : 0;
     const masksPadded = align4(masksLen);
     totalBytes += 24 + idPadded + staticBytes + skyBytes + sunBytes + masksPadded;
     encodedEntries.push({
-      e, vc, idBytes, idPadded, hasSun, masksBytes, masksLen, masksPadded, entryFlags, objIdx, meshIdx, skyBytes,
+      e, vc, idBytes, idPadded, hasLight, hasSun, masksBytes, masksLen, masksPadded, entryFlags, objIdx, meshIdx, skyBytes,
     });
   }
 
@@ -436,23 +490,25 @@ export function encodeBakedLightingSection(baked, objectMeshIndices = null, obje
     out.set(rec.idBytes, pos);
     pos += rec.idPadded;
 
-    for (let v = 0; v < rec.vc; v++) {
-      dv.setUint32(pos + v * 4, rec.e.staticIrr[v] >>> 0, true);
-    }
-    pos += rec.vc * 4;
+    if (rec.hasLight) {
+      for (let v = 0; v < rec.vc; v++) {
+        dv.setUint32(pos + v * 4, rec.e.staticIrr[v] >>> 0, true);
+      }
+      pos += rec.vc * 4;
 
-    for (let v = 0; v < rec.vc; v++) {
-      dv.setUint16(pos + v * 2, rec.e.skyVis[v] & 0xffff, true);
-    }
-    pos += rec.skyBytes;
+      for (let v = 0; v < rec.vc; v++) {
+        dv.setUint16(pos + v * 2, rec.e.skyVis[v] & 0xffff, true);
+      }
+      pos += rec.skyBytes;
 
-    if (rec.hasSun) {
-      for (let s = 0; s < sunCount; s++) {
-        const layer = rec.e.sunLayers[s];
-        for (let v = 0; v < rec.vc; v++) {
-          dv.setUint32(pos + v * 4, layer[v] >>> 0, true);
+      if (rec.hasSun) {
+        for (let s = 0; s < sunCount; s++) {
+          const layer = rec.e.sunLayers[s];
+          for (let v = 0; v < rec.vc; v++) {
+            dv.setUint32(pos + v * 4, layer[v] >>> 0, true);
+          }
+          pos += rec.vc * 4;
         }
-        pos += rec.vc * 4;
       }
     }
 
@@ -531,9 +587,10 @@ export function decodeBakedLightingSection(rawBytes) {
       throw new RangeError(`g4pack: BAKED_LIGHTING entry[${i}] dimensions out of bounds.`);
     }
     const idPadded = align4(idLen);
-    const staticBytes = vc * 4;
-    const skyBytes = align4(vc * 2);
-    const hasSun = (entryFlags & BAKED_LIGHTING_FLAG_SUN_LAYERS) !== 0 && sunCount > 0;
+    const masksOnly = (entryFlags & BAKED_LIGHTING_FLAG_MASKS_ONLY) !== 0;
+    const staticBytes = masksOnly ? 0 : vc * 4;
+    const skyBytes = masksOnly ? 0 : align4(vc * 2);
+    const hasSun = !masksOnly && (entryFlags & BAKED_LIGHTING_FLAG_SUN_LAYERS) !== 0 && sunCount > 0;
     const sunBytes = hasSun ? sunCount * vc * 4 : 0;
     const masksPadded = align4(masksLen);
     const need = idPadded + staticBytes + skyBytes + sunBytes + masksPadded;
@@ -544,22 +601,26 @@ export function decodeBakedLightingSection(rawBytes) {
     const objectId = idLen > 0 ? TEXT_DECODER.decode(bytes.subarray(pos, pos + idLen)) : '';
     pos += idPadded;
 
-    const staticIrr = new Uint32Array(vc);
-    for (let v = 0; v < vc; v++) staticIrr[v] = dv.getUint32(pos + v * 4, true);
-    pos += staticBytes;
-
-    const skyVis = new Uint16Array(vc);
-    for (let v = 0; v < vc; v++) skyVis[v] = dv.getUint16(pos + v * 2, true);
-    pos += skyBytes;
-
+    let staticIrr = null;
+    let skyVis = null;
     let sunLayers = null;
-    if (hasSun) {
-      sunLayers = new Array(sunCount);
-      for (let s = 0; s < sunCount; s++) {
-        const layer = new Uint32Array(vc);
-        for (let v = 0; v < vc; v++) layer[v] = dv.getUint32(pos + v * 4, true);
-        sunLayers[s] = layer;
-        pos += vc * 4;
+    if (!masksOnly) {
+      staticIrr = new Uint32Array(vc);
+      for (let v = 0; v < vc; v++) staticIrr[v] = dv.getUint32(pos + v * 4, true);
+      pos += staticBytes;
+
+      skyVis = new Uint16Array(vc);
+      for (let v = 0; v < vc; v++) skyVis[v] = dv.getUint16(pos + v * 2, true);
+      pos += skyBytes;
+
+      if (hasSun) {
+        sunLayers = new Array(sunCount);
+        for (let s = 0; s < sunCount; s++) {
+          const layer = new Uint32Array(vc);
+          for (let v = 0; v < vc; v++) layer[v] = dv.getUint32(pos + v * 4, true);
+          sunLayers[s] = layer;
+          pos += vc * 4;
+        }
       }
     }
 
@@ -574,8 +635,8 @@ export function decodeBakedLightingSection(rawBytes) {
       objectIndex: objIdxRaw === 0xffffffff ? -1 : objIdxRaw,
       meshIndex: meshIdxRaw === 0xffffffff ? -1 : meshIdxRaw,
       vertexCount: vc,
-      staticIrr,
-      skyVis,
+      ...(staticIrr ? { staticIrr } : null),
+      ...(skyVis ? { skyVis } : null),
       ...(sunLayers ? { sunLayers } : null),
       ...(vertexMasks ? { vertexMasks } : null),
     };

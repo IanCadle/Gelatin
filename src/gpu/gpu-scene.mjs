@@ -140,6 +140,24 @@ function packExtras(mesh, count, out = new Float32Array(count * 4), start = 0) {
   return out;
 }
 
+/** Per-vertex baked surface masks (unorm8x4: sceneAO, contactProximity, rainShelter, flag); neutral = [255, 255, 0, 0]. */
+const MASK_NEUTRAL_U32 = 0x0000ffff;
+export function packSurfaceMasks(mesh, count, out = new Uint8Array(count * 4), start = 0) {
+  const sm = mesh?.surfaceMasks, vc = mesh?.vertexCount ?? Math.floor((mesh?.positions?.length ?? 0) / 3);
+  const st = sm?.length >= vc * 4 ? 4 : 3, isU8 = sm instanceof Uint8Array || sm instanceof Uint8ClampedArray;
+  for (let i = 0; i < count; i++) {
+    const o = i * 4, v = start + i;
+    if (sm && (v + 1) * st <= sm.length) {
+      const k = v * st;
+      out[o] = isU8 ? sm[k] : clamp(Math.round(sm[k] * 255), 0, 255);
+      out[o + 1] = isU8 ? sm[k + 1] : clamp(Math.round(sm[k + 1] * 255), 0, 255);
+      out[o + 2] = isU8 ? sm[k + 2] : clamp(Math.round(sm[k + 2] * 255), 0, 255);
+      out[o + 3] = st === 4 ? (isU8 ? sm[k + 3] : clamp(Math.round(sm[k + 3] * 255), 0, 255)) : 255;
+    } else { out[o] = 255; out[o + 1] = 255; out[o + 2] = 0; out[o + 3] = 0; }
+  }
+  return out;
+}
+
 function packVertices(m, count, data = new Float32Array(count * VERTEX_STRIDE_FLOATS), start = 0) {
   const pos = m.positions, nrm = m.normals, uv = m.uvs, attr = m.attributes, sz = m.sizes;
   for (let i = 0, d = 0; i < count; i++, d += VERTEX_STRIDE_FLOATS) {
@@ -201,7 +219,7 @@ export class GpuScene extends LiveScene {
     this.extraBuffer = this.makeBuffer(this.verts.size * EXTRA_BYTES, this.vertexUsage, null, 'scene-extras');
     this.indexBuffer16 = this.makeBuffer(this.indices16.size * 2, this.index16Usage, null, 'scene-indices-u16');
     this.indexBuffer = this.makeBuffer(this.indices.size * 4, this.indexUsage, null, 'scene-indices-u32');
-    this.skinBuffer = this.morphBuffer = null;
+    this.skinBuffer = this.morphBuffer = this.surfaceMasksBuffer = null;
     this.staging = new Map([
       [this.vertexBuffer, Math.ceil(v) * VERTEX_STRIDE_BYTES],
       [this.extraBuffer, Math.ceil(v) * EXTRA_BYTES],
@@ -278,6 +296,14 @@ export class GpuScene extends LiveScene {
     return at;
   }
 
+  ensureSurfaceMasksBuffer() {
+    if (!this.surfaceMasksBuffer) {
+      this.surfaceMasksBuffer = this.makeBuffer(this.verts.size * 4, this.vertexUsage, new Uint32Array(this.verts.size).fill(MASK_NEUTRAL_U32), 'scene-surface-masks');
+      for (const e of this.meshes.values()) if (e.source?.surfaceMasks?.length) this.put(this.surfaceMasksBuffer, e.baseVertex * 4, packSurfaceMasks(e.source, e.vertices));
+    }
+    return this.surfaceMasksBuffer;
+  }
+
   // --- meshes ---
 
   openGeometry(e) {
@@ -287,9 +313,14 @@ export class GpuScene extends LiveScene {
     const vc = e.vertices = m.vertexCount ?? Math.floor(pos.length / 3), ic = e.count = m.indexCount ?? ix?.length ?? vc;
     if (m.tangents?.length >= vc * 4) this.traits |= traitBits({ KHR_EXT: true });
     e.baseVertex = this.reserve(this.verts, vc, (size) => {
+      const oldSz = this.verts.size;
       this.vertexBuffer = this.grown(this.vertexBuffer, size * VERTEX_STRIDE_BYTES, this.vertexUsage, 'scene-vertices');
       this.extraBuffer = this.grown(this.extraBuffer, size * EXTRA_BYTES, this.vertexUsage, 'scene-extras');
       if (this.skinBuffer) this.skinBuffer = this.grown(this.skinBuffer, size * SKIN_VERTEX_BYTES, this.vertexUsage, 'scene-skin-weights');
+      if (this.surfaceMasksBuffer) {
+        this.surfaceMasksBuffer = this.grown(this.surfaceMasksBuffer, size * 4, this.vertexUsage, 'scene-surface-masks');
+        if (size > oldSz) this.device.queue.writeBuffer(this.surfaceMasksBuffer, oldSz * 4, new Uint32Array(size - oldSz).fill(MASK_NEUTRAL_U32));
+      }
       this.bundlesDirty = true;
     }, VERTEX_STRIDE_BYTES);
     const isLine = Boolean(this._initLineMeshes?.has(m) || m.topology === 'line-list' || m.topology === 'line-strip');
@@ -310,6 +341,8 @@ export class GpuScene extends LiveScene {
     } else this._allocU32(e, ix, ic);
     this.put(this.vertexBuffer, e.baseVertex * VERTEX_STRIDE_BYTES, packVertices(m, vc));
     this.put(this.extraBuffer, e.baseVertex * EXTRA_BYTES, packExtras(m, vc));
+    if (m.surfaceMasks?.length) this.put(this.ensureSurfaceMasksBuffer(), e.baseVertex * 4, packSurfaceMasks(m, vc));
+    else if (this.surfaceMasksBuffer) this.put(this.surfaceMasksBuffer, e.baseVertex * 4, new Uint32Array(vc).fill(MASK_NEUTRAL_U32));
     if (e.deforms) this.uploadSkin(e);
   }
 
@@ -347,11 +380,11 @@ export class GpuScene extends LiveScene {
 
   /** O(1) in-place queue.writeBuffer mesh update delegated to lazy `renderer-ops.mjs` (P-22, zero `/gpu` bloat). */
   updateGeometryInPlace(r, source) {
-    return opsMod ? opsMod.runUpdateGeometryInPlace(this, r, source, packVertices, packExtras, placeRecord) : false;
+    return opsMod ? opsMod.runUpdateGeometryInPlace(this, r, source, packVertices, packExtras, placeRecord, packSurfaceMasks) : false;
   }
 
   /** In-place partial/full vertex slab streaming (`0` index writes, `0` bind-group rebuilds, `0` `bundlesDirty`). */
-  updateVerticesInPlace(ref, patch, opts = null) { return primMod ? primMod.streamVertices(this, ref, patch, opts, packVertices, packExtras) : false; }
+  updateVerticesInPlace(ref, patch, opts = null) { return primMod ? primMod.streamVertices(this, ref, patch, opts, packVertices, packExtras, packSurfaceMasks) : false; }
 
   _writeSkinInPlace(e) {
     const { joints: j, weights: w } = e.source, vc = e.vertices;
@@ -1298,7 +1331,7 @@ export class GpuScene extends LiveScene {
   buffers() {
     const ex = [];
     for (const e of this.meshes.values()) for (const k of ['prevPosBuf', '_csrSkinBuf', '_csrMorphBuf']) if (e[k]) ex.push(e[k]);
-    return [this.vertexBuffer, this.extraBuffer, this.indexBuffer16, this.indexBuffer, this.skinBuffer, this.morphBuffer, ...ex, ...[this.instances, this.materials, this.materialExt, this.joints, this.morphMeta].map((x) => x.buffer),
+    return [this.vertexBuffer, this.extraBuffer, this.surfaceMasksBuffer, this.indexBuffer16, this.indexBuffer, this.skinBuffer, this.morphBuffer, ...ex, ...[this.instances, this.materials, this.materialExt, this.joints, this.morphMeta].map((x) => x.buffer),
       ...this.scatter.flatMap(scatterBuffers)].filter(Boolean);
   }
   get bytes() { return this.buffers().reduce((a, b) => a + b.size, 0); }
