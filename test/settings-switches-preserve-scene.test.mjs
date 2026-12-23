@@ -33,11 +33,17 @@ function snapshotFrame(r, mirrorHandle, time) {
   const lightExtBound = mainMeshDraws.some((c) => {
     const g3 = c.groups[3];
     const fc = c.pipeline?.d?.fragment?.constants;
-    return Boolean(g3 && g3.entries?.some((e) => e.binding === 0) && fc?.G4_LIGHT_EXT === 1);
+    const hasLxBindings = Boolean(g3?.entries?.some((e) => e.binding === 0) && g3.entries.some((e) => e.binding === 2));
+    return Boolean(g3 && hasLxBindings && fc?.G4_LIGHT_EXT === 1);
   });
   const areaLightsBound = mainMeshDraws.some((c) => {
     const g3 = c.groups[3];
     return Boolean(g3 && g3.entries?.some((e) => e.binding === 9));
+  });
+  const decalsBound = mainMeshDraws.some((c) => {
+    const b11 = c.groups[3]?.entries?.find((e) => e.binding === 11);
+    const code = c.pipeline?.d?.fragment?.module?.code || '';
+    return Boolean(b11?.resource?.buffer && !b11.resource.buffer.destroyed && code.includes('fn g4ApplyDecals('));
   });
   const mirrorTex = mirrorHandle?.texture ?? null;
   const mirrorRendered = Boolean(
@@ -54,7 +60,7 @@ function snapshotFrame(r, mirrorHandle, time) {
     errors: [...log.errors],
     hasFroxelFog: passLabels.has('post-froxel-apply') && entryPoints.has('fs_froxel_apply'),
     hasAreaLights: areaLightsBound && !passLabels.has('post-area-lights'),
-    hasDecals: passLabels.has('post-decals') && entryPoints.has('fs_decal_overlay'),
+    hasDecals: decalsBound && !passLabels.has('post-decals'),
     hasDoF: passLabels.has('post-dof-composite') && entryPoints.has('fs_dof_comp'),
     hasDdgi: ddgiBound,
     hasMirrorPass: mirrorRendered,

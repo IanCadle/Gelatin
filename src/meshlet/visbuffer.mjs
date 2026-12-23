@@ -669,19 +669,35 @@ export function createVisBufferController({
     const body = `if(G4_LIGHTMAP){if(u_vis.cfg.y!=0u){let oc=u_vis.pass2Base.y;if(oc>0u){let lp=readMaterialPacked(u_vis.dynOff.w,oc+i.materialId);let lF=u32(round(max(lp.baseColorRough.z,0.0)));let lO=lF&3u;let lI=lp.baseColorRough.y;let lL=i32(round(m.texMapping.x));if(lO>0u&&lL>=0&&u32(lL)+lO<textureNumLayers(ownAlbedoTex)){let lR=lp.baseColorRough.w;let lS0=lp.metalClearcoat.zw;let lS=select(lS0,vec2f(1.0),dot(lS0,lS0)<1e-8);let lP=i.uv*lS;var lU=lP+lp.metalClearcoat.xy;if(abs(lR)>1e-6){let lc=cos(lR);let ls=sin(lR);lU=vec2f(lP.x*lc+lP.y*ls,lP.y*lc-lP.x*ls)+lp.metalClearcoat.xy;}let lC=textureSampleLevel(ownAlbedoTex,texSampler,lU,u32(lL)+lO,0.0).rgb;let lD=al*(1.0-mt)*lC*(lI*INV_PI);if((lF&8u)!=0u){indRd=lD;}else{indRd+=lD;}}}}else{let lb=i.materialId*16u;if(lb+15u<arrayLength(&matExt)){let lF=u32(round(max(matExt[lb+3u].w,0.0)));let lO=lF&3u;let lI=matExt[lb+3u].z;let lL=i32(round(m.texMapping.x));let lEx=(mf0&16u)!=0u;let lMx=select(textureNumLayers(albedoTex),textureNumLayers(extAlbedoTex),lEx);if(lO>0u&&lL>=0&&u32(lL)+lO<lMx){let lR=matExt[lb+7u].w;let lS0=matExt[lb+11u].zw;let lS=select(lS0,vec2f(1.0),dot(lS0,lS0)<1e-8);let lP=i.uv*lS;var lU=lP+matExt[lb+9u].zw;if(abs(lR)>1e-6){let lc=cos(lR);let ls=sin(lR);lU=vec2f(lP.x*lc+lP.y*ls,lP.y*lc-lP.x*ls)+matExt[lb+9u].zw;}var lC=vec3f(0.0);if(lEx){lC=textureSampleLevel(extAlbedoTex,texSampler,lU,u32(lL)+lO,0.0).rgb;}else{lC=textureSampleLevel(albedoTex,texSampler,lU,u32(lL)+lO,0.0).rgb;}let lD=al*(1.0-mt)*lC*(lI*INV_PI);if((lF&8u)!=0u){indRd=lD;}else{indRd+=lD;}}}}}`;
     return code.replace('/*G4_LIGHTMAP*/', body);
   };
+  let cachedDecalsActive = false, cachedDecalState = null, resDecalLayout = null, resDecalG3Layout = null;
   const syncDdgiModuleCache = (wantLm = false) => {
     const dg = renderer?.getDdgiWgsl?.() || '';
-    if (dg !== cachedDdgiWgsl || (wantLm && !cachedLightmap)) {
+    const ds = renderer?.getDecalState?.() ?? null;
+    const dcOn = Boolean(ds?.active && ds.inject && ds.group3Layout && ds.group3Bg);
+    cachedDecalState = dcOn ? ds : null;
+    if (dg !== cachedDdgiWgsl || (wantLm && !cachedLightmap) || dcOn !== cachedDecalsActive) {
       cachedDdgiWgsl = dg;
       if (wantLm) cachedLightmap = true;
+      cachedDecalsActive = dcOn;
       resMrtMod = resColMod = resMrtGbMod = resColGbMod = resDirectMod = resDirectSkyMod = null;
       directPipes.clear();
       hdrResolvePipes.clear();
     }
   };
+  const activeResLayout = () => {
+    if (!cachedDecalsActive || !cachedDecalState || !frameLayout) return resLayout;
+    if (!resDecalLayout || resDecalG3Layout !== cachedDecalState.group3Layout) {
+      resDecalG3Layout = cachedDecalState.group3Layout;
+      resDecalLayout = device.createPipelineLayout({
+        bindGroupLayouts: [frameLayout, resolveLayout, cachedDecalState.emptyLayout, cachedDecalState.group3Layout],
+      });
+    }
+    return resDecalLayout;
+  };
   const makeResolveMod = (code) => {
     let src = cachedDdgiWgsl ? injectDdgiWgsl(code, cachedDdgiWgsl) : code;
     if (cachedLightmap) src = injectVisLightmapWgsl(src);
+    if (cachedDecalsActive && cachedDecalState?.inject) src = cachedDecalState.inject(src);
     return rememberShaderCode(device.createShaderModule({ code: src }), src);
   };
 
@@ -750,7 +766,7 @@ ${useMrt
     if (!resLayout) return null;
     const { bits, constants, hasLightmap } = directConstants();
     syncDdgiModuleCache(hasLightmap);
-    const key = `${useMrt ? 1 : 0}:${depthMode}:${useGbuf ? 1 : 0}:${bits}`;
+    const key = `${useMrt ? 1 : 0}:${depthMode}:${useGbuf ? 1 : 0}:${bits}:${cachedDecalsActive ? 1 : 0}`;
     let p = hdrResolvePipes.get(key);
     if (!p) {
       const ds = depthMode === 1
@@ -771,7 +787,7 @@ ${useMrt
       const targets = useGbuf ? [...baseTargets, { format: 'rgba8unorm' }, { format: 'rgb10a2unorm' }] : baseTargets;
       const stageConsts = filterStageConstants(mod, 'fs_visbuf_resolve', constants);
       p = makeRenderPipe({
-        layout: resLayout,
+        layout: activeResLayout(),
         vertex: { module: mod, entryPoint: 'vs_visbuf_resolve' },
         fragment: { module: mod, entryPoint: 'fs_visbuf_resolve', targets, ...(stageConsts ? { constants: stageConsts } : {}) },
         primitive: { topology: 'triangle-list', cullMode: 'none' },
@@ -798,7 +814,7 @@ ${useMrt
     if (!resLayout) return null;
     const { bits, constants, hasLightmap } = directConstants();
     syncDdgiModuleCache(hasLightmap);
-    const key = `${format}:${drawSky ? 1 : 0}:${bits}`;
+    const key = `${format}:${drawSky ? 1 : 0}:${bits}:${cachedDecalsActive ? 1 : 0}`;
     let p = directPipes.get(key);
     if (!p) {
       const mod = drawSky
@@ -806,7 +822,7 @@ ${useMrt
         : (resDirectMod ??= makeResolveMod(resolveDirectCode));
       const stageConsts = filterStageConstants(mod, 'fs_visbuf_resolve', constants);
       p = makeRenderPipe({
-        layout: resLayout,
+        layout: activeResLayout(),
         vertex: { module: mod, entryPoint: 'vs_visbuf_resolve' },
         fragment: { module: mod, entryPoint: 'fs_visbuf_resolve', targets: [{ format }], ...(stageConsts ? { constants: stageConsts } : {}) },
         primitive: { topology: 'triangle-list', cullMode: 'none' },
@@ -1097,6 +1113,10 @@ ${useMrt
       if (pipe) rPass.setPipeline?.(pipe);
       if (mainBg) rPass.setBindGroup?.(0, mainBg);
       rPass.setBindGroup?.(1, cachedResBg, [0]);
+      if (cachedDecalsActive && cachedDecalState) {
+        if (cachedDecalState.emptyBg) rPass.setBindGroup?.(2, cachedDecalState.emptyBg);
+        rPass.setBindGroup?.(3, cachedDecalState.group3Bg);
+      }
       rPass.draw?.(3, 1, 0, 0);
       rPass.end?.();
       return true;
@@ -1127,6 +1147,10 @@ ${useMrt
       if (pipe) rPass.setPipeline?.(pipe);
       if (mainBg) rPass.setBindGroup?.(0, mainBg);
       rPass.setBindGroup?.(1, cachedResBg, [0]);
+      if (cachedDecalsActive && cachedDecalState) {
+        if (cachedDecalState.emptyBg) rPass.setBindGroup?.(2, cachedDecalState.emptyBg);
+        rPass.setBindGroup?.(3, cachedDecalState.group3Bg);
+      }
       rPass.draw?.(3, 1, 0, 0);
       rPass.end?.();
       return true;
@@ -1163,6 +1187,10 @@ ${useMrt
       if (pipe) rPass.setPipeline?.(pipe);
       if (mainBg) rPass.setBindGroup?.(0, mainBg);
       rPass.setBindGroup?.(1, cachedResBg, [m * 256]);
+      if (cachedDecalsActive && cachedDecalState) {
+        if (cachedDecalState.emptyBg) rPass.setBindGroup?.(2, cachedDecalState.emptyBg);
+        rPass.setBindGroup?.(3, cachedDecalState.group3Bg);
+      }
       rPass.draw?.(3, 1, 0, 0);
       rPass.end?.();
     }

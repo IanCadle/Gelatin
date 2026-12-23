@@ -143,7 +143,8 @@ test('1. All 8 Phase 3/4A effects (AutoExposure, FroxelFog, XeGTAO, TAAU, DoF, S
 
   const rpLabels = rec.renderPasses.map((p) => p.label);
   const cpLabels = rec.computePasses.map((p) => p.label);
-  assert.ok(rpLabels.includes('post-decals'), `expected post-decals render pass, got: ${rpLabels.join(', ')}`);
+  assert.ok(cpLabels.includes('cluster-decals'), `expected cluster-decals compute pass, got: ${cpLabels.join(', ')}`);
+  assert.equal(rpLabels.includes('post-decals'), false, 'surface decals must not emit legacy post-decals overlay');
   assert.equal(rpLabels.includes('post-area-lights'), false, `surface area lights must not run legacy post-area-lights overlay, got: ${rpLabels.join(', ')}`);
   assert.ok(r._areaLightsActive && r._ext?.state?.areaLights?.count === 1, 'area lights must be active in surface shader');
   assert.ok(rpLabels.includes('post-froxel-apply'), `expected post-froxel-apply render pass, got: ${rpLabels.join(', ')}`);

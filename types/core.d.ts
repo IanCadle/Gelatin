@@ -971,6 +971,10 @@ export type SceneStyleInput =
 
 export interface DecalDesc extends TransformInput {
   id?: string;
+  /** Full OBB box dimensions `[width, depth, height]` (or uniform scalar). Alternative to `halfExtents`. */
+  size?: number | Vec3Input;
+  /** Half-extents `[hx, hy, hz]` of the decal OBB before `scale`. */
+  halfExtents?: Vec3Input;
   color?: ColorInput;
   opacity?: number;
   /** Surface roughness in `[0, 1]`. On transmissive glass (`layer: 'glass'`), `0` stays sharp and higher values frost/blur the scene behind proportionally to roughness and `thickness` (also modulated by `metallicRoughnessTexture.g`). */
@@ -978,12 +982,18 @@ export interface DecalDesc extends TransformInput {
   metallic?: number;
   emissive?: ColorInput;
   baseColorTexture?: TextureInput | null;
+  /** Alias for `baseColorTexture`. */
+  texture?: TextureInput | null;
   normalTexture?: TextureInput | null;
   metallicRoughnessTexture?: TextureInput | null;
   emissiveTexture?: TextureInput | null;
   normalStrength?: number;
   priority?: number;
   fadeAngleDeg?: number;
+  /** Alias for `fadeAngleDeg` (in degrees, `[1..180]`). */
+  fadeAngle?: number;
+  /** Alias for `fadeAngleDeg` (in degrees, `[1..180]`). */
+  angleFade?: number;
   layerMask?: number;
   visible?: boolean;
   userData?: unknown;

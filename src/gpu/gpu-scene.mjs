@@ -212,6 +212,7 @@ export class GpuScene extends LiveScene {
     const room = Math.max(8, (scene.materials?.length ?? 0) * 2);
     this.materialSlots = new RangeAllocator(room);
     this.materials = new Mirror(device, MATERIAL_GPU_BYTES, this.storageUsage, room, 'scene-materials'); this.materialExt = new Mirror(device, EXT_BYTES, this.storageUsage, room, 'scene-material-ext');
+    this.decalMaterials = [];
 
     this.jointSlots = new RangeAllocator(16); this.joints = new Mirror(device, SLOT, this.storageUsage, 16, 'scene-joints');
     this.morphSlots = new RangeAllocator(8); this.morphMeta = new Mirror(device, SLOT, UNIFORM | COPY_DST, 8, 'scene-morph-meta');
@@ -1256,12 +1257,27 @@ export class GpuScene extends LiveScene {
     this.bundlesDirty = true; this.cullDirty = true; this._layoutVer++;
   }
 
+  /** Register synthetic material descriptors for decal textures so they share the existing MaterialTextures atlas (0 extra texture slots). */
+  setDecalMaterials(mats = []) {
+    const prev = this.decalMaterials;
+    if (prev?.length) {
+      for (const m of prev) this.textures?.detach?.(m);
+      this.texturesDirty = true;
+    }
+    this.decalMaterials = Array.isArray(mats) ? mats : [];
+    if (this.decalMaterials.length && this.textures) {
+      for (const m of this.decalMaterials) this.textures.attach(m, this.scene, false);
+      this.texturesDirty = true;
+    }
+  }
+
   sync() {
     let rebind = false;
     if (this.texturesDirty) {
       this.texturesDirty = false;
-      const { replaced, changed, baked } = this.textures.place([...this.bySource.values()]);
-      for (const m of changed) this.writeMaterial(m);
+      const mats = this.decalMaterials?.length ? [...this.bySource.values(), ...this.decalMaterials] : [...this.bySource.values()];
+      const { replaced, changed, baked } = this.textures.place(mats);
+      for (const m of changed) if (m.slot >= 0) this.writeMaterial(m);
       if (baked) this.waits.add(baked);
       rebind = replaced;
     }
@@ -1290,6 +1306,7 @@ export class GpuScene extends LiveScene {
   dispose() {
     this.disposed = true;
     if (this._fieldExtFb) { for (const e of this._fieldExtFb.tex.values()) try { e.texture?.destroy(); } catch { /* gone */ } this._fieldExtFb = null; }
+    if (this.decalMaterials?.length) { for (const m of this.decalMaterials) this.textures?.detach?.(m); this.decalMaterials = []; }
     for (const m of this.bySource.values()) { this.textures.detach(m); m.uniforms?.destroy(); }
     for (const b of this.buffers()) b.destroy();
     for (const s of this._allScatter) s.words = null;

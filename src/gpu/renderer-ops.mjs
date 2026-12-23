@@ -6,7 +6,9 @@ import { MAX_SUN_CASCADES, shadowSphere, sunAreas, sunMatrix, sunShadowBias } fr
 import { traitBits, traitConstants, filterStageConstants, rememberShaderCode, clipShadowPipe, hasFieldVertex } from './pbr-include.mjs';
 import { hasLightExt, MAX_LOCAL_SHADOWS, MAX_UNIFORM_LIGHTS, packLights } from './light-pack.mjs';
 import { bindPipelineGroups23, hasCustomRenderState, SHADOW_DEPTH_STENCIL } from './pipelines.mjs';
-import { CLUSTER_COUNT, CLUSTER_MAX_LIGHTS, FRAME_UNIFORM_BYTES, MAX_CLUSTER_LIGHTS } from './shaders-core.mjs';
+import {
+  CLUSTER_COUNT, CLUSTER_MAX_LIGHTS, CLUSTER_PICK_MASK_OFFSET, CLUSTER_TOTAL_GRID_ENTRIES, FRAME_UNIFORM_BYTES, MAX_CLUSTER_LIGHTS,
+} from './shaders-core.mjs';
 import { bakeReflectionProbesOp, runMrtRtt, runRenderToCubemapOp } from './cubemap-probes.mjs';
 
 const DEFAULT_BACKOFF_MS = [200, 600, 1500];
@@ -60,7 +62,7 @@ export function planBootPipesOp(r, direct, lists, directPipeRe, directScatterRe,
   return { trimNeed, plainNeed };
 }
 
-/** Zero-GC numeric snapshot check + GPU cluster light sort & scatter frustum cull dispatch. */
+/** Zero-GC numeric snapshot check + GPU cluster light/decal sort & scatter frustum cull dispatch. */
 export function runScatterAndClusterOp(r, enc, eye, w, s, pipes, bg, maxUniformLights, clusterCount) {
   const d = r.device, svp = r._steadyViewProj;
   const sortLights = s.lights.length > maxUniformLights && pipes.use('cl');
@@ -75,6 +77,25 @@ export function runScatterAndClusterOp(r, enc, eye, w, s, pipes, bg, maxUniformL
       ln[4] = svp[0]; ln[5] = svp[5]; ln[6] = svp[12]; ln[7] = svp[13]; ln[8] = svp[14];
       r._lcValid = true;
       const p = enc.beginComputePass({ label: 'cluster-lights' }); p.setPipeline(sortLights); p.setBindGroup(0, bg.cl); p.dispatchWorkgroups(Math.ceil(clusterCount / 64), 1, 1); p.end();
+    }
+  }
+  if (r._ext?.hasActiveDecals) {
+    const dm = r._ext.state.decals;
+    const dn = r._dcSnap;
+    const dcVer = dm?.version ?? 0, dcCnt = dm?.count ?? 0;
+    const dcChanged = Boolean(r._aside) || !r._dcValid || r._frame === 0 || dn[0] !== dcVer || dn[1] !== dcCnt
+      || Math.abs(dn[2] - r._clusterZBias) > 1e-3 || Math.abs(dn[3] - r._clusterZFar) > 1e-2
+      || Math.abs(dn[4] - svp[0]) > 1e-4 || Math.abs(dn[5] - svp[1]) > 1e-4 || Math.abs(dn[6] - svp[5]) > 1e-4
+      || Math.abs(dn[7] - svp[10]) > 1e-4 || Math.abs(dn[8] - svp[12]) > 1e-3 || Math.abs(dn[9] - svp[13]) > 1e-3 || Math.abs(dn[10] - svp[14]) > 1e-3;
+    if (dcChanged) {
+      if (r._aside) {
+        r._dcValid = false;
+      } else {
+        dn[0] = dcVer; dn[1] = dcCnt; dn[2] = r._clusterZBias; dn[3] = r._clusterZFar;
+        dn[4] = svp[0]; dn[5] = svp[1]; dn[6] = svp[5]; dn[7] = svp[10]; dn[8] = svp[12]; dn[9] = svp[13]; dn[10] = svp[14];
+        r._dcValid = true;
+      }
+      r._ext.encodeClusterDecals(enc, d, r._frameBuffer, r._clusterBuffer, r._clusterList, clusterCount);
     }
   }
   // A reflection often uses just one visibility layer. Indirect
@@ -1098,7 +1119,7 @@ export function runAddPass(r, kind, idOrDesc, opts, BLEND, shaderProblem) {
       const fc = fragment && baseConsts ? filterStageConstants(module, fragment, baseConsts) : undefined;
       const ownFragTex = Array.isArray(desc.bindGroupLayoutEntries)
         ? desc.bindGroupLayoutEntries.filter((e) => e?.texture && (((e.visibility ?? GPUShaderStage.FRAGMENT) & GPUShaderStage.FRAGMENT) !== 0)).length
-        : 0;
+        : (extraBgls[0]?.entries ? extraBgls[0].entries.filter((e) => e?.texture).length : 0);
       const mkDescFn = (baseDesc, codeStr, noCs = Boolean(desc.noContactShadows)) => Object.assign((overrideMod = null) => (overrideMod
         ? { ...baseDesc, vertex: { ...baseDesc.vertex, module: overrideMod }, ...(baseDesc.fragment ? { fragment: { ...baseDesc.fragment, module: overrideMod } } : null) }
         : baseDesc), { fs: baseDesc.fragment?.entryPoint ?? null, code: codeStr, extTexCount: (desc.extTexCount ?? 0) + ownFragTex, noContactShadows: noCs, label: desc.id ?? 'custom' });
@@ -1126,7 +1147,7 @@ export function runAddPass(r, kind, idOrDesc, opts, BLEND, shaderProblem) {
           fragment: { module: dMod, entryPoint: dEp, ...(dfc ? { constants: dfc } : null), targets: [{ format: r.swapFormat, ...targetExtra }] },
         };
         if (kind === 'render' && desc.traits) directDescribedFn = mkDescFn(directDescribed, dCode, true);
-        const initDirect = directDescribedFn && passTraits >= 0 ? r._pipes._desc(directDescribedFn, passTraits, r._pipes._sunVisActive, false, false) : directDescribed;
+        const initDirect = directDescribedFn && passTraits >= 0 ? r._pipes._desc(directDescribedFn, passTraits, r._pipes._sunVisActive, false, false, r._pipes._decalsActive) : directDescribed;
         const initDFc = initDirect !== directDescribed && initDirect.fragment && baseConsts ? filterStageConstants(initDirect.fragment.module, initDirect.fragment.entryPoint, baseConsts) : undefined;
         const dPipeDesc = initDFc ? { ...initDirect, fragment: { ...initDirect.fragment, constants: initDFc } } : initDirect;
         directPipeline = d.createRenderPipeline(dPipeDesc);
@@ -2006,10 +2027,10 @@ export function makeStubTexturesOp(r, device, baker, textureSlots) {
   return stub;
 }
 
-export function updateClusterZBounds(r, eyeRel, ahead, near, far, maxClusterLights, clusterCount) {
+export function updateClusterZBounds(r, eyeRel, ahead, near, far, maxClusterLights, clusterCount, decalF32 = null, decalCount = 0) {
   const ex = eyeRel[0], ey = eyeRel[1], ez = eyeRel[2];
   const fx = ahead[0], fy = ahead[1], fz = ahead[2];
-  const fl = r._lightData, nL = Math.min(r._settings.lights.length, maxClusterLights);
+  const fl = r._lightData, nL = r._settings.lights.length > MAX_UNIFORM_LIGHTS ? Math.min(r._settings.lights.length, maxClusterLights) : 0;
   let minZ = far, maxZ = near, hasDir = 0;
   for (let i = 0; i < nL; i++) {
     const o = i * 16, kind = fl[o + 15];
@@ -2020,6 +2041,16 @@ export function updateClusterZBounds(r, eyeRel, ahead, near, far, maxClusterLigh
     if (vz + rn <= near || vz - rn >= far) continue;
     if (vz - rn < minZ) minZ = vz - rn;
     if (vz + rn > maxZ) maxZ = vz + rn;
+  }
+  if (decalF32 && decalCount > 0) {
+    for (let i = 0; i < decalCount; i++) {
+      const o = i * 36 + 20;
+      const rn = Math.max(decalF32[o + 3], 0.05);
+      const vz = (decalF32[o] - ex) * fx + (decalF32[o + 1] - ey) * fy + (decalF32[o + 2] - ez) * fz;
+      if (vz + rn <= near || vz - rn >= far) continue;
+      if (vz - rn < minZ) minZ = vz - rn;
+      if (vz + rn > maxZ) maxZ = vz + rn;
+    }
   }
   const zFar = hasDir ? far : (maxZ <= near ? Math.min(far, near * 4) : clamp(maxZ, Math.min(far, near * 8), far));
   const zBias = Math.max(clamp(minZ, near, zFar * 0.5), Math.min(zFar * 0.05, 1.5));
@@ -2128,7 +2159,7 @@ export function getCustomGbufPipeOp(r, c) {
   if (!c._gbufPipeline) {
     if (c.describedFn) {
       const useTraits = Boolean(c.desc?.traits);
-      const gDesc = pipes._desc(c.describedFn, useTraits ? pipes.traits : -1, pipes._sunVisActive, pipes._contactShadowActive, true);
+      const gDesc = pipes._desc(c.describedFn, useTraits ? pipes.traits : -1, pipes._sunVisActive, pipes._contactShadowActive, true, pipes._decalsActive);
       const baseConsts = useTraits && pipes.traits >= 0 ? traitConstants(pipes.traits) : null;
       const fc = baseConsts && gDesc.fragment ? filterStageConstants(gDesc.fragment.module, gDesc.fragment.entryPoint, baseConsts) : undefined;
       const pipeDesc = fc ? { ...gDesc, fragment: { ...gDesc.fragment, constants: fc } } : gDesc;
@@ -2266,6 +2297,8 @@ export async function runExtOp(r, name, arg) {
           r.opts.onNeedsFrame?.();
         }
       },
+      syncDecalsState: (active, injectFn) => syncDecalsStateOp(r, active, injectFn),
+      syncWorld: () => r._sync(),
       onNeedsFrame: () => r.opts.onNeedsFrame?.(),
     }));
       return r._ext;
@@ -2308,6 +2341,7 @@ export async function upgradeStubTextures(r, device, baker, stub, pending, needs
   for (const [m, sc, again] of pending) { real.attach(m, sc, again); seen.add(m); }
   if (r._world) {
     for (const m of r._world.bySource.values()) if (!seen.has(m) && needsReal(m)) real.attach(m, r._world.scene, false);
+    for (const m of r._world.decalMaterials ?? []) if (!seen.has(m) && needsReal(m)) real.attach(m, r._world.scene, false);
     r._world.texturesDirty = true;
     r._sync();
   }
@@ -3029,7 +3063,7 @@ export function bootResourcesOp(r, d, s) {
   for (const [k, sz, u, lb] of [
     ['_frameBuffer', FRAME_UNIFORM_BYTES, UNIFORM, 'frame-uniforms'],
     ['_lightMatrixBuffer', MAX_LOCAL_SHADOWS * 64, UNIFORM, 'local-shadow-mats'], ['_lightBuffer', MAX_CLUSTER_LIGHTS * 64, STORAGE, 'cluster-lights'],
-    ['_clusterBuffer', (CLUSTER_COUNT + 2) * 8, STORAGE, 'cluster-grid'], ['_clusterList', CLUSTER_COUNT * CLUSTER_MAX_LIGHTS * 4, GPUBufferUsage.STORAGE, 'cluster-indices'],
+    ['_clusterBuffer', CLUSTER_TOTAL_GRID_ENTRIES * 8, STORAGE, 'cluster-grid'], ['_clusterList', (CLUSTER_PICK_MASK_OFFSET + 1) * 4, STORAGE, 'cluster-indices'],
     ['_pickBuffer', 256, GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST, 'pick-readback'], ['_ddgiFallbackBuf', 144, UNIFORM, 'ddgi-fallback'],
   ]) r[k] = r._buffer(sz, u, null, lb);
   r._blurBuffer = r._bloomBuffer = null;
@@ -3176,27 +3210,11 @@ export function drawShadowOp(r, enc, slot, view, ctx, planes = null, prefiltered
 // ============================================================================
 
 function ensureDomLayoutsOp(r) {
-  const l = r._pipes?.layouts, d = r.device;
-  if (!l || !d) return null;
-  const F = GPUShaderStage.FRAGMENT;
-  const domE = [
-    { binding: 4, visibility: F, buffer: { type: 'uniform' } },
-    { binding: 5, visibility: F, texture: { sampleType: 'float', viewDimension: '2d-array' } },
-    { binding: 6, visibility: F, texture: { sampleType: 'unfilterable-float', viewDimension: '2d-array' } },
-    { binding: 7, visibility: F, sampler: { type: 'filtering' } },
-  ];
-  l.domVis ??= d.createBindGroupLayout({ label: 'dom-vis-bgl', entries: domE });
-  l.lxDomVis ??= d.createBindGroupLayout({
-    label: 'lx-dom-vis-bgl',
-    entries: [
-      { binding: 0, visibility: F, buffer: { type: 'read-only-storage' } },
-      { binding: 1, visibility: F, buffer: { type: 'read-only-storage' } },
-      { binding: 2, visibility: F, texture: { sampleType: 'float', viewDimension: '2d-array' } },
-      { binding: 3, visibility: F, sampler: { type: 'filtering' } },
-      ...domE,
-    ],
-  });
-  return l;
+  const pipes = r._pipes;
+  if (!pipes) return null;
+  pipes.ensureGroup3Layout(2);
+  pipes.ensureGroup3Layout(3);
+  return pipes.layouts;
 }
 
 function getContactDepthViewOp(r) {
@@ -3227,17 +3245,20 @@ export function syncContactShadowStateOp(r) {
   return true;
 }
 
-/** Unified `@group(3)` bind group combining `lightExt` (0..3), 4-layer DOM `domVis` (4..7), and contact-shadow depth (8). */
+/** Unified `@group(3)` bind group combining `lightExt` (0..3), 4-layer DOM `domVis` (4..7), contact-shadow depth (8), surface area lights (9..10), and `u_decals` (11). */
 export function getGroup3BgOp(r, lightExtBit) {
   const bg = r._bg, pipes = r._pipes;
   if (!bg || !pipes || !r.device) return null;
   const useLx = Boolean(bg.lightExt && r._lightCookies && !r._lightCookies.disposed && (pipes.traits & lightExtBit));
   const useSv = Boolean(pipes._sunVisActive && r._strands && !r._strands.disposed);
   const useCs = Boolean(pipes._contactShadowActive);
-  const mode = (useLx ? 1 : 0) | (useSv ? 2 : 0) | (useCs ? 4 : 0);
+  const mgr = r._ext?.state?.areaLights;
+  const useAl = Boolean(r._areaLightsActive && mgr && !mgr.disposed && mgr.count > 0);
+  const useDc = Boolean(pipes._decalsActive && r._ext?.decalUniformBuffer);
+  const mode = (useLx ? 1 : 0) | (useSv ? 2 : 0) | (useCs ? 4 : 0) | (useAl ? (8 | 16) : 0) | (useDc ? 32 : 0);
   if (!mode) return null;
   if (useSv) ensureDomLayoutsOp(r);
-  const layout = pipes._ensureGroup3Layout(mode);
+  const layout = pipes.ensureGroup3Layout(mode);
   return layout ? getGroup3ForLayoutOp(r, layout) : null;
 }
 
@@ -3246,7 +3267,7 @@ export function getGroup3ForLayoutOp(r, layout) {
   const bg = r._bg, pipes = r._pipes;
   if (!layout || !bg || !pipes || !r.device) return null;
   const l = pipes.layouts;
-  const mask = pipes._g3MaskOf?.get(layout) ?? (layout === l.lightExt ? 1 : layout === l.domVis ? 2 : layout === l.lxDomVis ? 3 : layout === l.csVis ? 4 : 0);
+  const mask = pipes._g3MaskOf?.get(layout) ?? (layout === l.lightExt ? 1 : layout === l.domVis ? 2 : layout === l.lxDomVis ? 3 : layout === l.csVis ? 4 : layout === l.decals ? 32 : 0);
   if (!mask) return pipes.getCachedGroup3(layout);
   if (mask === 1) {
     if (!r._lightCookies || r._lightCookies.disposed) return pipes.rememberGroup3(layout, null);
@@ -3254,8 +3275,8 @@ export function getGroup3ForLayoutOp(r, layout) {
     if (cur) { bg.lightExt = cur; return pipes.rememberGroup3(layout, cur); }
     return pipes.getCachedGroup3(layout);
   }
-  const needLx = (mask & 1) !== 0, needSv = (mask & 2) !== 0, needCs = (mask & 4) !== 0, needAl = (mask & 8) !== 0, needAlLut = (mask & 16) !== 0;
-  let lcBg = null, lc = null, domEntries = null, csView = null, alMgr = null, alEntries = null;
+  const needLx = (mask & 1) !== 0, needSv = (mask & 2) !== 0, needCs = (mask & 4) !== 0, needAl = (mask & 8) !== 0, needAlLut = (mask & 16) !== 0, needDc = (mask & 32) !== 0;
+  let lcBg = null, lc = null, domEntries = null, csView = null, alMgr = null, alEntries = null, dcBuf = null;
   if (needLx) {
     if (!r._lightCookies || r._lightCookies.disposed) return pipes.rememberGroup3(layout, null);
     lc = r._lightCookies; lcBg = lc.getBindGroup?.() ?? bg.lightExt ?? null;
@@ -3277,11 +3298,15 @@ export function getGroup3ForLayoutOp(r, layout) {
     alEntries = alMgr.getSurfaceEntries(needAlLut);
     if (!alEntries) return pipes.getCachedGroup3(layout);
   }
+  if (needDc) {
+    dcBuf = r._ext?.decalUniformBuffer ?? null;
+    if (!dcBuf) return pipes.rememberGroup3(layout, null);
+  }
   const cache = (bg._g3Map ??= new Map());
   const prev = cache.get(mask);
   const domRef = needSv ? r._strands : null;
   const alBuf = alMgr?.surfaceBuf ?? null;
-  if (!prev || prev.layout !== layout || prev.lcBg !== lcBg || prev.domRef !== domRef || prev.csView !== csView || prev.alMgr !== alMgr || prev.alBuf !== alBuf) {
+  if (!prev || prev.layout !== layout || prev.lcBg !== lcBg || prev.domRef !== domRef || prev.csView !== csView || prev.alMgr !== alMgr || prev.alBuf !== alBuf || prev.dcBuf !== dcBuf) {
     const entries = [];
     if (needLx) {
       entries.push(
@@ -3294,8 +3319,9 @@ export function getGroup3ForLayoutOp(r, layout) {
     if (needSv) entries.push(...domEntries);
     if (needCs) entries.push({ binding: 8, resource: csView });
     if (needAl) entries.push(...alEntries);
+    if (needDc) entries.push({ binding: 11, resource: { buffer: dcBuf } });
     const created = r.device.createBindGroup({ label: `g3-bg-m${mask}`, layout, entries });
-    cache.set(mask, { bg: created, layout, lcBg, domRef, csView, alMgr, alBuf });
+    cache.set(mask, { bg: created, layout, lcBg, domRef, csView, alMgr, alBuf, dcBuf });
     if (mask === 2) bg.domVis = created;
     else if (mask === 3) bg.lxDomVis = created;
   }
@@ -3329,6 +3355,7 @@ export async function syncAreaLightsStateOp(r, mod = null) {
   const changed = r._areaLightsActive !== wantAl || r._hasAreaShadowCasters !== wantSh;
   r._areaLightsActive = wantAl;
   r._hasAreaShadowCasters = wantSh;
+  if (r._world) r._world._areaLightsActive = wantAl;
   if (r._bg?._g3Map) r._bg._g3Map.clear();
   if (!wantAl && r._pipes?._g3Layouts) {
     for (const [m, lay] of r._pipes._g3Layouts) if (m & 8) r._pipes.rememberGroup3(lay, null);
@@ -3355,14 +3382,68 @@ export async function syncAreaLightsStateOp(r, mod = null) {
   r.opts?.onNeedsFrame?.();
 }
 
+async function syncDecalsStateOp(r, active, injectFn) {
+  if (!r || r.disposed || r.deviceLost || !r._pipes) return;
+  if (injectFn) {
+    r._decalsInject = injectFn;
+    r._pipes.setDecalsInjector(injectFn);
+  }
+  const want = Boolean(active && r._decalsInject);
+  const changed = Boolean(r._pipes._decalsActive) !== want;
+  if (want) r._pipes.ensureGroup3Layout(32);
+  r._pipes.setDecalsActive(want);
+  if (r._bg?._g3Map) r._bg._g3Map.clear();
+  if (!want && r._pipes._g3Layouts) {
+    for (const [m, lay] of r._pipes._g3Layouts) if (m & 32) r._pipes.rememberGroup3(lay, null);
+  }
+  r._dcValid = false;
+  if (!changed) return;
+  r._invalidateBundles();
+  if (r._world?.lists) {
+    const activePipes = r._activeTrimPipes(r._wantHdr());
+    for (const arr of [r._world.lists.blend, r._world.lists.wboit, r._world.lists.overlay]) {
+      if (arr) for (const it of arr) if (it.pipe && r._pipes.isTrimmable(it.pipe) && !activePipes.includes(it.pipe)) activePipes.push(it.pipe);
+    }
+    if (activePipes.length) await r._pipes.ensureTrimmed(activePipes, r._world.traits);
+  }
+}
+
+function syncDecalPickMasksOp(r, w) {
+  if (!w?.hasCustomLayers || typeof w.getPickLayerMasks !== 'function') return 0;
+  const pm = w.getPickLayerMasks();
+  const len = pm?.data?.length ?? 0;
+  if (!len) return 0;
+  const needBytes = (CLUSTER_PICK_MASK_OFFSET + len) * 4;
+  if (!r._clusterList || r._clusterList.size < needBytes) {
+    let cap = Math.max(needBytes, r._clusterList ? r._clusterList.size * 2 : needBytes);
+    cap = Math.ceil(cap / 256) * 256;
+    const old = r._clusterList;
+    r._clusterList = r._buffer(cap, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST, null, 'cluster-indices');
+    try { old?.destroy?.(); } catch { /* gone */ }
+    r._pickMaskVer = -1;
+    r._lcValid = false;
+    r._dcValid = false;
+    r._bind();
+  }
+  if (pm.version !== r._pickMaskVer) {
+    r.device.queue.writeBuffer(r._clusterList, CLUSTER_PICK_MASK_OFFSET * 4, pm.data);
+    r._pickMaskVer = pm.version;
+  }
+  return len;
+}
+
 export function syncFieldExtGroupsOp(r) {
   const w = r?._world, pipes = r?._pipes;
   if (!w || !pipes || !w.hasExtFieldTextures) return false;
   const lx = Boolean((pipes.traits >= 0 && (pipes.traits & traitBits({ LIGHT_EXT: true }))) || r._lightCookies?.active);
   const sv = Boolean(pipes._sunVisActive);
-  if (w._lightExtActive === lx && w._sunVisActive === sv) return false;
+  const cs = Boolean(pipes._contactShadowActive);
+  const al = Boolean(r._areaLightsActive);
+  if (w._lightExtActive === lx && w._sunVisActive === sv && w._contactShadowActive === cs && w._areaLightsActive === al) return false;
   w._lightExtActive = lx;
   w._sunVisActive = sv;
+  w._contactShadowActive = cs;
+  w._areaLightsActive = al;
   pipes.evictFieldExtPipelines();
   const apply = (mod) => {
     if (w.disposed) return;
@@ -3601,7 +3682,7 @@ export async function bootRendererOp(r, loadHdrFrame, textureSlots) {
   r._destroyCaches();
   r._liveTex?.destroy?.(); r._liveTex = null;
   r._planarMirrors?.destroy?.(); r._planarMirrors = null;
-  r._strands?.destroy?.(); r._strands = r._strandsLoading = null; r._freeTargets(); r._inFlight = 0; r._fullWarmed = false; r._scValid = r._lcValid = false; r._localShadowCache.length = 0;
+  r._strands?.destroy?.(); r._strands = r._strandsLoading = null; r._freeTargets(); r._inFlight = 0; r._fullWarmed = false; r._scValid = r._lcValid = r._dcValid = false; r._pickMaskVer = -1; r._localShadowCache.length = 0;
   r._sunShadowDirty = r._sunShadowInvalid = r._localShadowInvalid = true; r._staticSunCount = 0; r._lastShadowVer = -1;
   await r._openDevice();
   r._stillWanted();
@@ -3825,7 +3906,7 @@ export function runCompactMemoryOp(r, opts = null) {
 
   // Also shrink oversized external texture atlas if remaining materials require a smaller resolution
   if (r._textures?.arrays && w.bySource) {
-    const mats = [...w.bySource.values()];
+    const mats = w.decalMaterials?.length ? [...w.bySource.values(), ...w.decalMaterials] : [...w.bySource.values()];
     const usesBase = mats.some((m) => !m.textures && m.look?.texture);
     const wanted = r._textures.wantedSize(usesBase);
     if (wanted < r._textures.arrays.size) {
@@ -4035,7 +4116,7 @@ export function runSetSceneOp(r, input, { asScene, normalizeEnvironment, loadHdr
   r._world.traits = r._computeSceneTraits(r._world);
   r._pipes.traits = r._world.traits;
   r._pipes.simpleFlags = r._computeSimpleFlags(r._world);
-  r._scValid = r._lcValid = false; r._localShadowCache.length = 0;
+  r._scValid = r._lcValid = r._dcValid = false; r._pickMaskVer = -1; r._localShadowCache.length = 0;
   r._taaReset = true; r._hasDepth = false; r._fullWarmed = false; r._sunShadowDirty = r._sunShadowInvalid = r._localShadowInvalid = true; r._staticSunCount = 0; r._lastShadowVer = -1;
   if (r._clipGrids) for (const g of r._clipGrids) g.invalidateAll();
   const owned = (r._sceneOwned ??= new Set()), sceneWaits = [];
@@ -4221,7 +4302,14 @@ export function writeFrameOp(r, cam, time, viewport, rttTarget) {
   const ld = r._lightsDirty;
   if (ld) { r._writeLights(); r._hadLights = s.lights.length > 0; }
   if (ld || r._hadLights) f.set(r._lightData.subarray(0, MAX_UNIFORM_LIGHTS * 16), 128);
-  if (s.lights.length > MAX_UNIFORM_LIGHTS) updateClusterZBounds(r, eyeRel, ahead, near, far, MAX_CLUSTER_LIGHTS, CLUSTER_COUNT);
+  let decalSync = null;
+  if (r._ext?.hasActiveDecals) {
+    const pmLen = syncDecalPickMasksOp(r, r._world);
+    decalSync = r._ext.syncDecalsForFrame(r.device, r._world, useRte ? r._rteOrigin : null, pmLen);
+  }
+  if (s.lights.length > MAX_UNIFORM_LIGHTS || (decalSync && decalSync.count > 0)) {
+    updateClusterZBounds(r, eyeRel, ahead, near, far, MAX_CLUSTER_LIGHTS, CLUSTER_COUNT, decalSync?.f32 ?? null, decalSync?.count ?? 0);
+  }
   f.set(sun0, 256); f.set(sun1, 272);
   const xe = r._ext?.state?.xegtao, prevT = r._aside ? time : r._prevTime;
   // ssaoParams.x: 0 = off, 1 = AO in .r (r8unorm AO-only targets), 2 = AO in .a (rgba16float AO+GI targets) — independent of the GI add gain in .z.

@@ -70,6 +70,7 @@ export const BACKEND_SUPPORT = /* @__PURE__ */ Object.freeze({
   froxelFog: [false, false, 'volumetric fog shafts are omitted'],
   ssrVndf: [false, false, 'only the sky is reflected'],
   gi: [false, false, 'real-time diffuse GI probes are omitted'],
+  decals: [false, false, 'projected decals are not drawn'],
 });
 
 const BACKENDS = ['webgl2', 'software'], TITLES = { webgl2: 'WebGL 2', software: 'software' };
@@ -140,6 +141,7 @@ const scanScene = (backend, scene, opts, hit) => {
   hit({
     lights: opts?.lights ?? scene?.lights,
     areaLights: opts?.areaLights ?? scene?.areaLights,
+    decals: opts?.decals ?? scene?.decals?.some?.((d) => d?.visible !== false),
     skinning: scene?.skins?.length ? true : scene?.objects?.some((o) => o?.mesh?.joints || o?.mesh?.skinOffsets),
     ...(optFeatures(opts) ?? {}),
   });
