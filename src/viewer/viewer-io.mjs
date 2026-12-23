@@ -1808,7 +1808,7 @@ export async function mountViewerImpl(host, sceneOrFactory, opts, loaders) {
     ...Object.fromEntries([
       ...'setUniform setTexture setMaterialTextures updateScatter updateSkinMatrices updateMorphWeights updateMeshVertices updateStrands removeStrands setStrandBuffers resetHistory'.split(' ').map((k) => [k, call(k, false)]),
       ...'whenReady whenTexturesReady setSSR'.split(' ').map((k) => [k, later(k)]),
-      ...'whenHdriReady setOceanIfft bakeShoreBathymetry setGI setVsm setRvt setPlanetAtmosphere setReflectionProbes bakeReflectionProbes setPreSkin addStrands'.split(' ').map((k) => [k, later(k, null)]),
+      ...'whenHdriReady setOceanIfft bakeShoreBathymetry setGI setVsm setRvt setPlanetAtmosphere setAreaLights setReflectionProbes bakeReflectionProbes setPreSkin addStrands'.split(' ').map((k) => [k, later(k, null)]),
       ...'addComputePass addRenderPass addShadowPass addPickPass renderToCubemap'.split(' ').map((k) => [k, call(k, null)]),
       ...'resetTAA removePickPass removeCustomPass clearCustomPasses registerShadowBounds unregisterShadowBounds invalidateSunShadow requestDepthResolve setClipPlanes'.split(' ').map((k) => [k, call(k)]),
       ...'getOceanDebugViews getMainSceneBindGroupLayout getMainSceneBindGroup getFrameBuffer getResolvedDepthView getPrevViewProj getFloatingOrigin getWorldSubsystems'.split(' ').map((k) => [k, () => renderer[k]?.() ?? null]),
