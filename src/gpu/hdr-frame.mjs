@@ -1204,18 +1204,18 @@ export function renderHdrPath(r, c) {
   }
   if (r._motionPass && !r._aside && !r._preSkinActive) snapshotMotionInstancesOp(r, enc, r._world);
   const warmGb = Boolean(pipes._gbufActive && pipes._isGbufKey('pO'));
-  const warmSv = pipes._sunVisActive, warmCs = pipes._contactShadowActive;
-  const warmG3 = (warmSv ? 1 : 0) | (warmCs ? 2 : 0);
+  const warmSv = pipes._sunVisActive, warmCs = pipes._contactShadowActive, warmDc = pipes._decalsActive;
+  const warmG3 = (warmSv ? 1 : 0) | (warmCs ? 2 : 0) | (warmDc ? 4 : 0);
   const warmReady = warmGb ? pipes._gbufReady : pipes.ready;
   const warmBk = `pO${warmG3 ? `\0g${warmG3}` : ''}${warmGb ? '\0gb' : ''}`;
   if (!r._fullWarmed && !r._aside && r._frame >= 1 && lists.main.some((it) => it.pipe === 'pO') && !warmReady.has('pO') && !pipes.building.has(warmBk)) {
     r._fullWarmed = true;
     (async () => {
       if (!(await pipes._ensureDescribed('pO'))) return;
-      const { _c: compute, ...desc } = pipes._desc(pipes.described.pO, pipes.traits, warmSv, warmCs, warmGb);
+      const { _c: compute, ...desc } = pipes._desc(pipes.described.pO, pipes.traits, warmSv, warmCs, warmGb, warmDc);
       const made = await (compute ? pipes.device.createComputePipelineAsync(desc) : pipes.device.createRenderPipelineAsync(desc));
       if (!compute) pipes.tagPipeline(made, desc.layout);
-      if (pipes._sunVisActive === warmSv && pipes._contactShadowActive === warmCs) warmReady.set('pO', made);
+      if (pipes._sunVisActive === warmSv && pipes._contactShadowActive === warmCs && pipes._decalsActive === warmDc) warmReady.set('pO', made);
       pipes.onReady();
     })().catch(() => { /* best-effort background warmup */ });
   }

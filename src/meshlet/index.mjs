@@ -872,13 +872,17 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
         const wantGbP2 = !isD && Boolean(t?.gbufAlbedoMetalView && t?.gbufNormalRoughView);
         let pipe = null, useGbP2 = false;
         if (wantGbP2) {
-          const gbd = curFwd?.gbufDescribed;
+          const gbd = fwdEntry?.gbufDescribed ?? curFwd?.gbufDescribed;
           if (!isMsaa && g.lastGbufPipe) { pipe = g.lastGbufPipe; useGbP2 = true; }
           else if (isMsaa && gbd && device) {
             const ds1 = gbd.depthStencil?.format === 'depth24plus-stencil8'
               ? { format: 'depth32float', depthWriteEnabled: gbd.depthStencil.depthWriteEnabled, depthCompare: gbd.depthStencil.depthCompare, ...(gbd.depthStencil.depthBias ? { depthBias: gbd.depthStencil.depthBias } : null), ...(gbd.depthStencil.depthBiasSlopeScale ? { depthBiasSlopeScale: gbd.depthStencil.depthBiasSlopeScale } : null) }
               : gbd.depthStencil;
-            pipe = (g.p2PGb ??= device.createRenderPipeline({ ...gbd, ...(ds1 ? { depthStencil: ds1 } : null), multisample: { count: 1 } }));
+            if (!g.p2PGb) {
+              g.p2PGb = device.createRenderPipeline({ ...gbd, ...(ds1 ? { depthStencil: ds1 } : null), multisample: { count: 1 } });
+              host?.tagPipeline?.(g.p2PGb, gbd.layout);
+            }
+            pipe = g.p2PGb;
             useGbP2 = Boolean(pipe);
           }
         }
@@ -888,7 +892,12 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
             const ds1 = bd.depthStencil?.format === 'depth24plus-stencil8'
               ? { format: 'depth32float', depthWriteEnabled: bd.depthStencil.depthWriteEnabled, depthCompare: bd.depthStencil.depthCompare, ...(bd.depthStencil.depthBias ? { depthBias: bd.depthStencil.depthBias } : null), ...(bd.depthStencil.depthBiasSlopeScale ? { depthBiasSlopeScale: bd.depthStencil.depthBiasSlopeScale } : null) }
               : bd.depthStencil;
-            pipe = ((g.p2P ??= [])[+isD] ??= device.createRenderPipeline({ ...bd, ...(ds1 ? { depthStencil: ds1 } : null), multisample: { count: 1 } }));
+            g.p2P ??= [];
+            if (!g.p2P[+isD]) {
+              g.p2P[+isD] = device.createRenderPipeline({ ...bd, ...(ds1 ? { depthStencil: ds1 } : null), multisample: { count: 1 } });
+              host?.tagPipeline?.(g.p2P[+isD], bd.layout);
+            }
+            pipe = g.p2P[+isD];
           }
         }
         if (!cv || !dd || !pipe) return;
