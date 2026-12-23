@@ -155,6 +155,8 @@ export interface MeshletDagResult {
   meshletTris: Uint32Array;
   descriptors: Uint32Array;
   descriptorsF32: Float32Array;
+  /** Optional per-cluster monotonic group LOD spheres (`4 * clusterCount` floats: `[cx, cy, cz, r]`), stored apart from tight culling `selfSphere`. */
+  lodSpheres?: Float32Array | null;
   bvhNodes: Uint32Array;
   bvhNodesF32: Float32Array;
   backend: ComputeBackend;

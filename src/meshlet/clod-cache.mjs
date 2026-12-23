@@ -32,6 +32,10 @@ function clodCrc32WithZeroedSlot(bytes, zeroStart, zeroEnd) {
 }
 
 export function serializeClodCacheBlob(dag) {
+  const lsArr = dag.lodSpheres?.length === (dag.clusterCount | 0) * 4
+    ? (dag.lodSpheres instanceof Float32Array ? dag.lodSpheres : new Float32Array(dag.lodSpheres))
+    : null;
+  const arrays = [dag.quantVerts, dag.meshletVerts, dag.meshletTris, dag.descriptors, dag.bvhNodes, ...(lsArr ? [lsArr] : [])];
   const meta = JSON.stringify({
     v: CLOD_CACHE_SCHEMA_VERSION,
     buildBackend: dag.buildBackend ?? (dag.backend === 'wasm' ? 'wasm' : 'js'),
@@ -49,13 +53,11 @@ export function serializeClodCacheBlob(dag) {
     mtLen: dag.meshletTris.length,
     dLen: dag.descriptors.length,
     bLen: dag.bvhNodes.length,
+    ...(lsArr ? { lsLen: lsArr.length } : null),
   });
   const metaBytes = new TextEncoder().encode(meta);
   const metaPad = (metaBytes.byteLength + 3) & ~3;
-  const totalBytes = CLOD_BLOB_HEADER_BYTES + metaPad
-    + dag.quantVerts.byteLength + dag.meshletVerts.byteLength
-    + dag.meshletTris.byteLength + dag.descriptors.byteLength + dag.bvhNodes.byteLength;
-  const out = new Uint8Array(totalBytes);
+  const out = new Uint8Array(CLOD_BLOB_HEADER_BYTES + metaPad + arrays.reduce((s, a) => s + a.byteLength, 0));
   const dv = new DataView(out.buffer);
   dv.setUint32(0, CLOD_BLOB_MAGIC, true);
   dv.setUint32(4, CLOD_CACHE_SCHEMA_VERSION, true);
@@ -63,7 +65,7 @@ export function serializeClodCacheBlob(dag) {
   dv.setUint32(12, 0, true);
   out.set(metaBytes, CLOD_BLOB_HEADER_BYTES);
   let off = CLOD_BLOB_HEADER_BYTES + metaPad;
-  for (const arr of [dag.quantVerts, dag.meshletVerts, dag.meshletTris, dag.descriptors, dag.bvhNodes]) {
+  for (const arr of arrays) {
     out.set(new Uint8Array(arr.buffer, arr.byteOffset, arr.byteLength), off);
     off += arr.byteLength;
   }
@@ -91,7 +93,8 @@ export function deserializeClodCacheBlob(bytes) {
 
     const isSafeLen = (n) => Number.isInteger(n) && n >= 0 && n <= CLOD_MAX_ARRAY_WORDS;
     const { qLen, mvLen, mtLen, dLen, bLen, clusterCount, vertexCount, bvhNodeCount, groupCount, lodLevels } = meta;
-    if (![qLen, mvLen, mtLen, dLen, bLen, clusterCount, vertexCount, bvhNodeCount, groupCount, lodLevels].every(isSafeLen)) {
+    const lsLen = meta.lsLen ?? 0;
+    if (![qLen, mvLen, mtLen, dLen, bLen, lsLen, clusterCount, vertexCount, bvhNodeCount, groupCount, lodLevels].every(isSafeLen)) {
       return null;
     }
     if (!Array.isArray(meta.boundsMin) || meta.boundsMin.length !== 3 || !meta.boundsMin.every(Number.isFinite)) return null;
@@ -99,8 +102,9 @@ export function deserializeClodCacheBlob(bytes) {
     if (dLen !== clusterCount * MESHLET_DESC_WORDS || bLen !== bvhNodeCount * MESHLET_BVH_WORDS || qLen !== vertexCount * 4) {
       return null;
     }
+    if (lsLen !== 0 && lsLen !== clusterCount * 4) return null;
 
-    const payloadBytes = (qLen + mvLen + mtLen + dLen + bLen) * 4;
+    const payloadBytes = (qLen + mvLen + mtLen + dLen + bLen + lsLen) * 4;
     if (CLOD_BLOB_HEADER_BYTES + metaPad + payloadBytes !== u8.byteLength) return null;
 
     let off = CLOD_BLOB_HEADER_BYTES + metaPad;
@@ -115,6 +119,7 @@ export function deserializeClodCacheBlob(bytes) {
     const meshletTris = take(mtLen);
     const descriptors = take(dLen);
     const bvhNodes = take(bLen);
+    const lodSpheres = lsLen > 0 ? new Float32Array(take(lsLen).buffer) : null;
     return {
       backend: 'cache',
       buildBackend: meta.buildBackend ?? 'js',
@@ -132,6 +137,7 @@ export function deserializeClodCacheBlob(bytes) {
       meshletTris,
       descriptors,
       descriptorsF32: new Float32Array(descriptors.buffer, descriptors.byteOffset, descriptors.length),
+      lodSpheres,
       bvhNodes,
     };
   } catch {

@@ -166,29 +166,36 @@ function computeSphere(pos, verts) {
 }
 
 function mergeSpheres(spheres) {
-  if (!spheres.length) return [0, 0, 0, 1e-5];
-  let cx = 0, cy = 0, cz = 0;
-  for (const s of spheres) { cx += s[0]; cy += s[1]; cz += s[2]; }
-  const inv = 1 / spheres.length;
-  cx *= inv; cy *= inv; cz *= inv;
-  let r = 0;
-  for (const s of spheres) {
-    const d = Math.hypot(s[0] - cx, s[1] - cy, s[2] - cz) + s[3];
-    if (d > r) r = d;
+  const n = spheres.length;
+  if (!n) return [0, 0, 0, 1e-5];
+  if (n === 1) return [spheres[0][0], spheres[0][1], spheres[0][2], Math.max(spheres[0][3], 1e-5)];
+  const lim = Math.min(n, 32);
+  let ia = 0, ib = 1, bestSpan = -1;
+  for (let i = 0; i < lim; i++) {
+    const si = spheres[i];
+    for (let j = i + 1; j < lim; j++) {
+      const sj = spheres[j];
+      const sp = Math.hypot(sj[0] - si[0], sj[1] - si[1], sj[2] - si[2]) + si[3] + sj[3];
+      if (sp > bestSpan) { bestSpan = sp; ia = i; ib = j; }
+    }
   }
-  let cur = spheres[0].slice();
-  for (let i = 1; i < spheres.length; i++) {
-    const s = spheres[i];
-    const dx = s[0] - cur[0], dy = s[1] - cur[1], dz = s[2] - cur[2];
-    const d = Math.hypot(dx, dy, dz);
-    if (d + s[3] <= cur[3]) continue;
-    if (d + cur[3] <= s[3]) { cur = s.slice(); continue; }
-    const nr = (d + cur[3] + s[3]) * 0.5;
-    const t = d > 1e-9 ? (nr - cur[3]) / d : 0;
+  let cur = spheres[ia].slice(), cx = 0, cy = 0, cz = 0;
+  const expand = (s) => {
+    const dx = s[0] - cur[0], dy = s[1] - cur[1], dz = s[2] - cur[2], d = Math.hypot(dx, dy, dz);
+    if (d + s[3] <= cur[3]) return;
+    if (d + cur[3] <= s[3]) { cur = s.slice(); return; }
+    const nr = (d + cur[3] + s[3]) * 0.5, t = d > 1e-9 ? (nr - cur[3]) / d : 0;
     cur = [cur[0] + dx * t, cur[1] + dy * t, cur[2] + dz * t, nr];
-  }
-  const best = cur[3] < r ? cur : [cx, cy, cz, r];
-  return [best[0], best[1], best[2], Math.max(best[3] * 1.0002 + 1e-5, 1e-5)];
+  };
+  expand(spheres[ib]);
+  for (const s of spheres) { expand(s); cx += s[0]; cy += s[1]; cz += s[2]; }
+  cx /= n; cy /= n; cz /= n;
+  let cr = 0;
+  for (const s of spheres) cr = Math.max(cr, Math.hypot(s[0] - cx, s[1] - cy, s[2] - cz) + s[3]);
+  const b = cr < cur[3] ? [cx, cy, cz, cr] : cur;
+  let r = 0;
+  for (const s of spheres) r = Math.max(r, Math.hypot(s[0] - b[0], s[1] - b[1], s[2] - b[2]) + s[3]);
+  return [b[0], b[1], b[2], Math.max(r * 1.00001 + 1e-6, 1e-5)];
 }
 
 function computeS2Cone(triNrms) {
@@ -397,6 +404,7 @@ function buildClustersJs(positions, vCount, tris, maxVerts, maxTris, coneWeight,
       tris: cTris,
       uniqueVerts: cVerts,
       selfSphere: sp,
+      lodSphere: sp,
       parentSphere: sp,
       cone: computeS2Cone(cNrms),
       selfError,
@@ -1036,7 +1044,7 @@ export function buildMeshletDagJs(positions, normalsIn, uvsIn, indices, opts = {
       for (const ci of grp) {
         const c = allClusters[ci];
         gTris.push(...c.tris);
-        gSpheres.push(c.selfSphere);
+        gSpheres.push(c.lodSphere);
         if (c.selfError < minChildErr) minChildErr = c.selfError;
         if (c.selfError > maxChildErr) maxChildErr = c.selfError;
         if (!hasSharedSeam) {
@@ -1044,7 +1052,17 @@ export function buildMeshletDagJs(positions, normalsIn, uvsIn, indices, opts = {
         }
       }
       if (!Number.isFinite(minChildErr)) minChildErr = 0;
-      const gSphere = mergeSpheres(gSpheres);
+      let gSphere;
+      if (lodLevel === 0) {
+        const gVerts = [];
+        for (const ci of grp) gVerts.push(...allClusters[ci].uniqueVerts);
+        gSphere = computeSphere(positions, gVerts);
+      } else {
+        gSphere = mergeSpheres(gSpheres);
+        for (const ci of grp) gSpheres.push(allClusters[ci].selfSphere);
+      }
+      gSpheres.push(gSphere);
+      const bvhSphere = mergeSpheres(gSpheres);
       const { tris: simpTris, error: qemErr } = simplifyGroupJs(positions, normals, uvs, gTris, globalLocked, attrWeight, relaxOpen, creaseState, targetReduction);
       if (simpTris.length < gTris.length) levelReduced = true;
       const parentErr = Math.max(maxChildErr + extent * 1e-5, Math.hypot(maxChildErr, qemErr));
@@ -1056,16 +1074,14 @@ export function buildMeshletDagJs(positions, normalsIn, uvsIn, indices, opts = {
           allClusters[ci].parentSphere = gSphere;
           allClusters[ci].parentError = ROOT_PARENT_ERROR;
         }
-        groupsMeta.push({ sphere: gSphere, minError: minChildErr, maxParentError: ROOT_PARENT_ERROR, clusterStart: grp[0], clusterCount: grp.length });
+        groupsMeta.push({ sphere: bvhSphere, minError: minChildErr, maxParentError: ROOT_PARENT_ERROR, clusterStart: grp[0], clusterCount: grp.length });
         continue;
       }
       // Keep tight per-cluster spheres & stronger cone affinity on LOD1+ for high S^2 backface culling!
       const parents = buildClustersJs(positions, vCount, simpTris, maxVerts, maxTris, coneWeight * (1 + nextLevel * 0.75), nextLevel, parentErr, null);
-      const gsp = [gSphere[0], gSphere[1], gSphere[2], gSphere[3]];
+      const gsp = gSphere;
       for (const pc of parents) {
-        const ps = pc.selfSphere;
-        const need = Math.hypot(ps[0] - gsp[0], ps[1] - gsp[1], ps[2] - gsp[2]) + ps[3] * 1.0005;
-        if (need > gsp[3]) gsp[3] = need;
+        pc.lodSphere = gsp;
         nextActive.push(allClusters.length);
         allClusters.push(pc);
       }
@@ -1074,7 +1090,7 @@ export function buildMeshletDagJs(positions, normalsIn, uvsIn, indices, opts = {
         allClusters[ci].parentSphere = gsp;
         allClusters[ci].parentError = parentErr;
       }
-      groupsMeta.push({ sphere: gsp, minError: minChildErr, maxParentError: parentErr, clusterStart: grp[0], clusterCount: grp.length });
+      groupsMeta.push({ sphere: bvhSphere, minError: minChildErr, maxParentError: parentErr, clusterStart: grp[0], clusterCount: grp.length });
     }
     if (!levelReduced) {
       allClusters.length = prevClLen;
@@ -1109,7 +1125,7 @@ export function buildMeshletDagJs(positions, normalsIn, uvsIn, indices, opts = {
         const ci = active[k];
         allClusters[ci].groupId = gid;
         allClusters[ci].parentError = ROOT_PARENT_ERROR;
-        rSpheres.push(allClusters[ci].selfSphere);
+        rSpheres.push(allClusters[ci].lodSphere, allClusters[ci].selfSphere);
         if (allClusters[ci].selfError < minE) minE = allClusters[ci].selfError;
       }
       groupsMeta.push({ sphere: mergeSpheres(rSpheres), minError: Number.isFinite(minE) ? minE : 0, maxParentError: ROOT_PARENT_ERROR, clusterStart: active[idx], clusterCount: end - idx });
@@ -1147,6 +1163,7 @@ export function buildMeshletDagJs(positions, normalsIn, uvsIn, indices, opts = {
 
   const mVertsArr = [], mTrisArr = [];
   const descriptors = new Uint32Array(allClusters.length * MESHLET_DESC_WORDS);
+  const lodSpheres = new Float32Array(allClusters.length * 4);
   const localLut = new Uint8Array(vCount);
   let coneCullable = 0, coarseStart = 0, coarseCnt = 0;
 
@@ -1185,6 +1202,11 @@ export function buildMeshletDagJs(positions, normalsIn, uvsIn, indices, opts = {
     descriptors[base + 15] = tOff >>> 0;
     descriptors[base + 16] = ((c.uniqueVerts.length & 0xff) | ((c.tris.length & 0xff) << 8) | ((c.lodLevel & 0xff) << 16)) >>> 0;
     descriptors[base + 17] = c.groupId >>> 0;
+    const lBase = ni * 4;
+    lodSpheres[lBase] = c.lodSphere[0];
+    lodSpheres[lBase + 1] = c.lodSphere[1];
+    lodSpheres[lBase + 2] = c.lodSphere[2];
+    lodSpheres[lBase + 3] = c.lodSphere[3];
   }
 
   const bvhArr = gCnt ? new Array(MESHLET_BVH_WORDS).fill(0) : [];
@@ -1203,16 +1225,20 @@ export function buildMeshletDagJs(positions, normalsIn, uvsIn, indices, opts = {
     coarseStart, Math.max(1, coarseCnt), leafCount,
     coneCullable / Math.max(1, allClusters.length), 0,
   ]);
-  return formatMeshletDagResult(header, quantVerts, meshletVerts, meshletTris, descriptors, bvhNodes, 'js');
+  return formatMeshletDagResult(header, quantVerts, meshletVerts, meshletTris, descriptors, bvhNodes, 'js', lodSpheres);
 }
 
 /** Format raw typed arrays from WASM or JS into the unified MeshletDag object. */
-export function formatMeshletDagResult(header, quantVerts, meshletVerts, meshletTris, descriptors, bvhNodes, backend) {
+export function formatMeshletDagResult(header, quantVerts, meshletVerts, meshletTris, descriptors, bvhNodes, backend, lodSpheres = null) {
+  const clusterCount = Math.trunc(descriptors.length / MESHLET_DESC_WORDS) || (header[4] | 0);
+  const validLodSpheres = lodSpheres && lodSpheres.length === clusterCount * 4
+    ? (lodSpheres instanceof Float32Array ? lodSpheres : new Float32Array(lodSpheres))
+    : null;
   return {
     header,
     boundsMin: [header[0], header[1], header[2]],
     boundsExtent: header[3],
-    clusterCount: Math.trunc(descriptors.length / MESHLET_DESC_WORDS) || (header[4] | 0),
+    clusterCount,
     groupCount: header[5] | 0,
     bvhNodeCount: Math.trunc(bvhNodes.length / MESHLET_BVH_WORDS) || (header[6] | 0),
     vertexCount: (quantVerts.length >>> 2) || (header[7] | 0),
@@ -1226,6 +1252,7 @@ export function formatMeshletDagResult(header, quantVerts, meshletVerts, meshlet
     meshletTris,
     descriptors,
     descriptorsF32: new Float32Array(descriptors.buffer, descriptors.byteOffset, descriptors.length),
+    lodSpheres: validLodSpheres,
     bvhNodes,
     bvhNodesF32: new Float32Array(bvhNodes.buffer, bvhNodes.byteOffset, bvhNodes.length),
     backend,

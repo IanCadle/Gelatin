@@ -41,6 +41,7 @@ struct Cluster {
     vert_start: u32,
     vert_len: u32,
     self_sphere: [f32; 4],
+    lod_sphere: [f32; 4],
     parent_sphere: [f32; 4],
     cone: [f32; 4],
     self_error: f32,
@@ -486,6 +487,7 @@ struct MeshletState {
     meshlet_verts: Vec<u32>,
     meshlet_tris: Vec<u32>,
     descriptors: Vec<u32>,
+    lod_spheres: Vec<f32>,
     bvh_nodes: Vec<u32>,
     header: [f32; 16],
     target_reduction: f32,
@@ -506,6 +508,7 @@ impl MeshletState {
             meshlet_verts: Vec::new(),
             meshlet_tris: Vec::new(),
             descriptors: Vec::new(),
+            lod_spheres: Vec::new(),
             bvh_nodes: Vec::new(),
             header: [0.0; 16],
             target_reduction: 0.5,
@@ -602,6 +605,16 @@ pub extern "C" fn get_descriptors_ptr() -> *const u32 {
 }
 
 #[no_mangle]
+pub extern "C" fn get_lod_spheres_ptr() -> *const f32 {
+    unsafe { STATE.get_ref().lod_spheres.as_ptr() }
+}
+
+#[no_mangle]
+pub extern "C" fn get_lod_spheres_len() -> u32 {
+    unsafe { STATE.get_ref().lod_spheres.len() as u32 }
+}
+
+#[no_mangle]
 pub extern "C" fn get_bvh_nodes_ptr() -> *const u32 {
     unsafe { STATE.get_ref().bvh_nodes.as_ptr() }
 }
@@ -640,6 +653,7 @@ pub extern "C" fn shrink_meshlet_arena() {
         shrink_vec(&mut st.meshlet_verts);
         shrink_vec(&mut st.meshlet_tris);
         shrink_vec(&mut st.descriptors);
+        shrink_vec(&mut st.lod_spheres);
         shrink_vec(&mut st.bvh_nodes);
         st.pools.shrink();
         st.scratch.shrink();
@@ -795,15 +809,63 @@ fn compute_sphere(positions: &[f32], verts: &[u32]) -> [f32; 4] {
     [cx, cy, cz, (r * 1.0002 + 1e-5).max(1e-5)]
 }
 
-#[inline(never)]
+#[inline(always)]
+fn merge_two_spheres(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let dz = b[2] - a[2];
+    let d = sqrt_f32(dx * dx + dy * dy + dz * dz);
+    if d + b[3] <= a[3] {
+        return a;
+    }
+    if d + a[3] <= b[3] {
+        return b;
+    }
+    let nr = (d + a[3] + b[3]) * 0.5;
+    let t = if d > 1e-9 { (nr - a[3]) / d } else { 0.0 };
+    [a[0] + dx * t, a[1] + dy * t, a[2] + dz * t, nr]
+}
+
 fn merge_spheres(spheres: &[[f32; 4]]) -> [f32; 4] {
-    if spheres.is_empty() {
+    let n = spheres.len();
+    if n == 0 {
         return [0.0, 0.0, 0.0, 1e-5];
     }
+    if n == 1 {
+        let s = spheres[0];
+        return [s[0], s[1], s[2], s[3].max(1e-5)];
+    }
+
+    // Seed with exact diameter pair maximizing dist(c_a, c_b) + r_a + r_b
+    let mut ia = 0usize;
+    let mut ib = 1usize;
+    let mut best_span = -1.0_f32;
+    let lim = n.min(32);
+    for i in 0..lim {
+        let si = spheres[i];
+        for j in (i + 1)..lim {
+            let sj = spheres[j];
+            let dx = sj[0] - si[0];
+            let dy = sj[1] - si[1];
+            let dz = sj[2] - si[2];
+            let span = sqrt_f32(dx * dx + dy * dy + dz * dz) + si[3] + sj[3];
+            if span > best_span {
+                best_span = span;
+                ia = i;
+                ib = j;
+            }
+        }
+    }
+    let mut cur = merge_two_spheres(spheres[ia], spheres[ib]);
+    for &s in spheres {
+        cur = merge_two_spheres(cur, s);
+    }
+
+    // Compare against unweighted centroid candidate
+    let inv = 1.0 / (n as f32);
     let mut cx = 0.0_f32;
     let mut cy = 0.0_f32;
     let mut cz = 0.0_f32;
-    let inv = 1.0 / (spheres.len() as f32);
     for s in spheres {
         cx += s[0];
         cy += s[1];
@@ -812,38 +874,66 @@ fn merge_spheres(spheres: &[[f32; 4]]) -> [f32; 4] {
     cx *= inv;
     cy *= inv;
     cz *= inv;
-
-    let mut r = 0.0_f32;
+    let mut cr = 0.0_f32;
     for s in spheres {
-        let d = sqrt_f32(
-            (s[0] - cx) * (s[0] - cx) + (s[1] - cy) * (s[1] - cy) + (s[2] - cz) * (s[2] - cz),
-        ) + s[3];
-        if d > r {
-            r = d;
+        let dx = s[0] - cx;
+        let dy = s[1] - cy;
+        let dz = s[2] - cz;
+        let d = sqrt_f32(dx * dx + dy * dy + dz * dz) + s[3];
+        if d > cr {
+            cr = d;
         }
     }
-    let mut s_cur = spheres[0];
-    for s in &spheres[1..] {
-        let dx = s[0] - s_cur[0];
-        let dy = s[1] - s_cur[1];
-        let dz = s[2] - s_cur[2];
-        let d = sqrt_f32(dx * dx + dy * dy + dz * dz);
-        if d + s[3] <= s_cur[3] {
-            continue;
+    let mut best = if cr < cur[3] { [cx, cy, cz, cr] } else { cur };
+
+    // 8 damped steps toward farthest protruding sphere to tighten exact enclosing radius
+    let mut wx = best[0];
+    let mut wy = best[1];
+    let mut wz = best[2];
+    for iter in 0..8u32 {
+        let mut far_d = -1.0_f32;
+        let mut far_dx = 0.0_f32;
+        let mut far_dy = 0.0_f32;
+        let mut far_dz = 0.0_f32;
+        let mut far_len = 0.0_f32;
+        for s in spheres {
+            let dx = s[0] - wx;
+            let dy = s[1] - wy;
+            let dz = s[2] - wz;
+            let l = sqrt_f32(dx * dx + dy * dy + dz * dz);
+            let d = l + s[3];
+            if d > far_d {
+                far_d = d;
+                far_dx = dx;
+                far_dy = dy;
+                far_dz = dz;
+                far_len = l;
+            }
         }
-        if d + s_cur[3] <= s[3] {
-            s_cur = *s;
-            continue;
+        if far_d < best[3] {
+            best = [wx, wy, wz, far_d];
         }
-        let nr = (d + s_cur[3] + s[3]) * 0.5;
-        let t = if d > 1e-9 { (nr - s_cur[3]) / d } else { 0.0 };
-        s_cur = [s_cur[0] + dx * t, s_cur[1] + dy * t, s_cur[2] + dz * t, nr];
+        if far_len <= 1e-8 {
+            break;
+        }
+        let step = (far_d - best[3] * 0.5).max(0.0) * (0.35 / (1.0 + (iter as f32) * 0.5));
+        let inv_l = 1.0 / far_len;
+        wx += far_dx * inv_l * step;
+        wy += far_dy * inv_l * step;
+        wz += far_dz * inv_l * step;
     }
-    if s_cur[3] < r {
-        [s_cur[0], s_cur[1], s_cur[2], (s_cur[3] * 1.0002 + 1e-5).max(1e-5)]
-    } else {
-        [cx, cy, cz, (r * 1.0002 + 1e-5).max(1e-5)]
+
+    let mut exact_r = 0.0_f32;
+    for s in spheres {
+        let dx = s[0] - best[0];
+        let dy = s[1] - best[1];
+        let dz = s[2] - best[2];
+        let d = sqrt_f32(dx * dx + dy * dy + dz * dz) + s[3];
+        if d > exact_r {
+            exact_r = d;
+        }
     }
+    [best[0], best[1], best[2], (exact_r * 1.00001 + 1e-6).max(1e-5)]
 }
 
 #[inline(never)]
@@ -1004,6 +1094,7 @@ fn append_clusters_from_tris(
                 vert_start: v_start as u32,
                 vert_len: (pools.verts.len() - v_start) as u32,
                 self_sphere: sp,
+                lod_sphere: sp,
                 parent_sphere: sp,
                 cone: compute_s2_normal_cone(&sc.cl_cnrms),
                 self_error,
@@ -1523,6 +1614,7 @@ fn append_clusters_from_tris(
             vert_start: v_start as u32,
             vert_len: c_vert_cnt as u32,
             self_sphere: sp,
+            lod_sphere: sp,
             parent_sphere: sp,
             cone,
             self_error,
@@ -3113,7 +3205,7 @@ pub extern "C" fn build_meshlet_dag(
                     let ts = c.tri_start as usize;
                     let te = ts + (c.tri_len as usize);
                     sc.g_tris.extend_from_slice(&pools.tris[ts..te]);
-                    sc.g_spheres.push(c.self_sphere);
+                    sc.g_spheres.push(c.lod_sphere);
                     if c.self_error < min_child_err {
                         min_child_err = c.self_error;
                     }
@@ -3130,7 +3222,30 @@ pub extern "C" fn build_meshlet_dag(
                 if !min_child_err.is_finite() {
                     min_child_err = 0.0;
                 }
-                let group_sphere = merge_spheres(&sc.g_spheres);
+                let group_sphere = if lod_level == 0 {
+                    // LOD 0 clusters have self_error == 0 (always pass selfPx < thresh), so LOD 1's
+                    // group LOD sphere only needs to tightly bound the group's vertices instead of
+                    // compounding Ritter sphere-of-spheres slack into every ancestor LOD level.
+                    sc.cl_l2g.clear();
+                    for pi in ps..pe {
+                        let c = pools.clusters[sc.part_grp_cls[pi]];
+                        let vs = c.vert_start as usize;
+                        let ve = vs + (c.vert_len as usize);
+                        sc.cl_l2g.extend_from_slice(&pools.verts[vs..ve]);
+                    }
+                    compute_sphere(positions, &sc.cl_l2g)
+                } else {
+                    merge_spheres(&sc.g_spheres)
+                };
+                let bvh_sphere = {
+                    sc.g_spheres.push(group_sphere);
+                    if lod_level > 0 {
+                        for pi in ps..pe {
+                            sc.g_spheres.push(pools.clusters[sc.part_grp_cls[pi]].self_sphere);
+                        }
+                    }
+                    merge_spheres(&sc.g_spheres)
+                };
                 let orig_tris = sc.g_tris.len();
 
                 let qem_err = simplify_group_simd(positions, normals, uvs, aw, relax_open, st.target_reduction, sc);
@@ -3160,18 +3275,11 @@ pub extern "C" fn build_meshlet_dag(
                         positions, v_count, simp_slice, max_v, max_t, lod_cw, next_level, parent_err,
                         None, sc, pools, &mut next_active,
                     );
-                    // Expand group_sphere to strictly enclose every parent cluster's tight sphere so
-                    // parent.selfPx <= child.parentPx holds mathematically everywhere (0 cracks/holes!).
-                    let mut gsp = group_sphere;
+                    // Share the exact monotonic group sphere (enclosing every child lod_sphere) across
+                    // child.parent_sphere and parent.lod_sphere for bit-identical DAG cuts (0% overlap, 0% holes).
+                    let gsp = group_sphere;
                     for &pci in &next_active[prev_next_len..] {
-                        let psph = pools.clusters[pci].self_sphere;
-                        let dx = psph[0] - gsp[0];
-                        let dy = psph[1] - gsp[1];
-                        let dz = psph[2] - gsp[2];
-                        let need = sqrt_f32(dx * dx + dy * dy + dz * dz) + psph[3] * 1.0005;
-                        if need > gsp[3] {
-                            gsp[3] = need;
-                        }
+                        pools.clusters[pci].lod_sphere = gsp;
                     }
                     (gsp, parent_err)
                 };
@@ -3182,7 +3290,7 @@ pub extern "C" fn build_meshlet_dag(
                     pools.clusters[ci].parent_error = perr;
                 }
                 groups_meta.push(GroupInfo {
-                    sphere: gsp,
+                    sphere: bvh_sphere,
                     min_error: min_child_err,
                     max_parent_error: perr,
                     cluster_start: sc.part_grp_cls[ps] as u32,
@@ -3251,6 +3359,7 @@ pub extern "C" fn build_meshlet_dag(
                 for &ci in &active_indices[idx..end] {
                     pools.clusters[ci].group_id = group_id;
                     pools.clusters[ci].parent_error = ROOT_PARENT_ERROR;
+                    sc.g_spheres.push(pools.clusters[ci].lod_sphere);
                     sc.g_spheres.push(pools.clusters[ci].self_sphere);
                     if pools.clusters[ci].self_error < min_e {
                         min_e = pools.clusters[ci].self_error;
@@ -3311,6 +3420,8 @@ pub extern "C" fn build_meshlet_dag(
         st.meshlet_tris.reserve(pools.tris.len());
         st.descriptors.clear();
         st.descriptors.reserve(total_clusters * DESC_STRIDE_U32);
+        st.lod_spheres.clear();
+        st.lod_spheres.reserve(total_clusters * 4);
         let mut cone_cullable = 0u32;
         let mut final_coarse_start = 0u32;
         let mut final_coarse_cnt = 0u32;
@@ -3370,6 +3481,7 @@ pub extern "C" fn build_meshlet_dag(
                 0,
                 0,
             ]);
+            st.lod_spheres.extend_from_slice(&c.lod_sphere);
         }
 
         let mut g_order: Vec<u32> = (0..g_cnt as u32).collect();

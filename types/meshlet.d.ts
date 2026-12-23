@@ -124,6 +124,8 @@ export interface MeshletAsset {
   readonly clodDescriptorBuffer: ArrayBuffer;
   readonly clodDescriptors: Uint32Array;
   readonly clodDescriptorsF32: Float32Array;
+  /** Optional per-cluster monotonic group LOD spheres (`4 * totalMeshlets` floats: `[cx, cy, cz, r]`), stored apart from tight culling `selfSphere` (`null` on legacy `.g4pack`/cache assets). */
+  readonly lodSpheres?: Float32Array | null;
   readonly bvhNodes: Uint32Array;
   readonly bvhNodeCount: number;
   readonly groups: MeshletGroup[];

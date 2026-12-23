@@ -1559,9 +1559,15 @@ function runMeshletDagWasmOnly(meshOrInputs, opts = {}) {
   const meshletVerts = new Uint32Array(mem, api.get_meshlet_verts_ptr(), mVertCount).slice();
   const meshletTris = new Uint32Array(mem, api.get_meshlet_tris_ptr(), mTriCount).slice();
   const descriptors = new Uint32Array(mem, api.get_descriptors_ptr(), clusterCount * MESHLET_DESC_WORDS).slice();
+  const lodSpheres = (typeof api.get_lod_spheres_ptr === 'function' && typeof api.get_lod_spheres_len === 'function')
+    ? (() => {
+        const len = api.get_lod_spheres_len() >>> 0;
+        return len === clusterCount * 4 ? new Float32Array(mem, api.get_lod_spheres_ptr(), len).slice() : null;
+      })()
+    : null;
   const bvhNodes = new Uint32Array(mem, api.get_bvh_nodes_ptr(), bvhWords).slice();
 
-  return formatMeshletDagResult(header, quantVerts, meshletVerts, meshletTris, descriptors, bvhNodes, 'wasm');
+  return formatMeshletDagResult(header, quantVerts, meshletVerts, meshletTris, descriptors, bvhNodes, 'wasm', lodSpheres);
 }
 
 /**
@@ -1692,8 +1698,8 @@ export async function buildMeshletDagWorker(meshOrInputs, opts = {}) {
       },
     );
     if (res?.__inline) return res.dag;
-    const { header, quantVerts, meshletVerts, meshletTris, descriptors, bvhNodes } = res;
-    return formatMeshletDagResult(header, quantVerts, meshletVerts, meshletTris, descriptors, bvhNodes, 'wasm-worker');
+    const { header, quantVerts, meshletVerts, meshletTris, descriptors, bvhNodes, lodSpheres = null } = res;
+    return formatMeshletDagResult(header, quantVerts, meshletVerts, meshletTris, descriptors, bvhNodes, 'wasm-worker', lodSpheres);
   }
 
   return buildMeshletDagWasm({ positions, normals, uvs, indices }, buildOpts);
