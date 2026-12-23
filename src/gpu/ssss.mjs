@@ -18,7 +18,7 @@
 //   5. Pass 3 (`ssss-blur-v-composite`): 9-tap vertical blur + signed additive delta `(blur(D) - D) * matStrength` onto `rt.h` (`stencil == 1`).
 import { traitBits, traitConstants, filterStageConstants } from './pbr-include.mjs';
 import { bindPipelineGroups23 } from './pipelines.mjs';
-import { patchPreSkinVertexScalarWgsl, VB_PRESKIN, VB_PRESKIN_SCALAR } from './pre-skin.mjs';
+import { patchPreSkinVertexScalarWgsl, VB_PRESKIN, VB_PRESKIN_SCALAR, VB_PRESKIN_MASK } from './pre-skin.mjs';
 
 const KHR_EXT_BIT = traitBits({ KHR_EXT: true });
 const TRIM_FS_RE = /^fs_(pbr|sky|meshlet|glass|wboit_accum|shadow_catcher)/;
@@ -407,12 +407,13 @@ export class SsssPass {
     const canTrim = isCutout && eff >= 0 && TRIM_FS_RE.test(ep);
     const fragConst = canTrim ? filterStageConstants(base.fragment.module, ep, traitConstants(eff)) : base.fragment?.constants;
     const stWrite = { compare: 'always', failOp: 'keep', depthFailOp: 'keep', passOp: 'replace' };
+    const hasMasks = Boolean((base._code ?? fn.code)?.includes('@location(8)sMask:vec4f') || base.vertex?.buffers?.some((b) => b.arrayStride === 4));
     const desc = {
       ...base,
       label: `ssss-msaa-mask:${baseKey}`,
       vertex: {
         ...base.vertex,
-        ...(usePreSkin ? { buffers: VB_PRESKIN } : null),
+        ...(usePreSkin ? { buffers: hasMasks ? [...VB_PRESKIN, VB_PRESKIN_MASK] : VB_PRESKIN } : null),
         ...(vertConst ? { constants: vertConst } : null),
       },
       depthStencil: {
@@ -432,7 +433,7 @@ export class SsssPass {
       delete desc.fragment;
     }
     p = this.device.createRenderPipeline(desc);
-    pipes.tagPipeline?.(p, desc.layout);
+    pipes.tagPipeline?.(p, desc.layout, hasMasks);
     this._msaaMaskPipes.set(key, p);
     return p;
   }
@@ -478,13 +479,15 @@ export class SsssPass {
           },
         ]
       : [{ format: 'rgba16float' }];
+    const hasMasks = Boolean(rawCode.includes('@location(8)sMask:vec4f') || base.vertex?.buffers?.some((b) => b.arrayStride === 4));
+    const psDiffBuffers = hasMasks ? [...(vsPatched ? VB_PRESKIN_SCALAR : VB_PRESKIN), VB_PRESKIN_MASK] : (vsPatched ? VB_PRESKIN_SCALAR : VB_PRESKIN);
     p = this.device.createRenderPipeline({
       ...base,
       label: `ssss-diff:${baseKey}`,
       vertex: {
         ...base.vertex,
         module: mod,
-        ...(usePreSkin ? { buffers: vsPatched ? VB_PRESKIN_SCALAR : VB_PRESKIN } : null),
+        ...(usePreSkin ? { buffers: psDiffBuffers } : null),
         ...(vertConst ? { constants: vertConst } : null),
       },
       fragment: {
@@ -505,7 +508,7 @@ export class SsssPass {
       },
       multisample: { count: 1 },
     });
-    pipes.tagPipeline?.(p, base.layout);
+    pipes.tagPipeline?.(p, base.layout, hasMasks);
     this._diffPipes.set(key, p);
     return p;
   }
@@ -544,6 +547,7 @@ export class SsssPass {
         pass.setBindGroup(1, bg.mi);
         pass.setVertexBuffer(1, w.vertexBuffer, it.mesh.baseVertex * 48);
         pass.setVertexBuffer(2, w.extraBuffer, it.mesh.baseVertex * 16);
+        if (pipes.needsSurfaceMasks?.(pipe)) pass.setVertexBuffer(3, w.ensureSurfaceMasksBuffer(), it.mesh.baseVertex * 4);
         const recs = it.r?.group && !it.r.group.single ? it.r.group.records : [it.r];
         for (let k = 0; k < recs.length; k++) {
           const rec = recs[k];
@@ -564,6 +568,7 @@ export class SsssPass {
           pass.setVertexBuffer(1, w.extraBuffer);
           pass.setBindGroup(1, bg.mi);
         }
+        if (pipes.needsSurfaceMasks?.(pipe)) pass.setVertexBuffer(it.sk ? 3 : 2, w.ensureSurfaceMasksBuffer());
         pass.drawIndexed(it.mesh.count, it.n, it.mesh.firstIndex, it.mesh.baseVertex, it.first);
         calls++;
       }

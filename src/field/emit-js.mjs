@@ -890,6 +890,9 @@ export function emitJS(exprOrMaterial, opts = {}) {
     if (graph.usedInputs.has('uv1')) lines.push('const _uv1 = [0, 0];');
     if (graph.usedInputs.has('localPos')) lines.push('const _localPos = [x, y, z];');
     if (graph.usedInputs.has('vertexScalar')) lines.push('const _vertexScalar = 0;');
+    if (graph.usedInputs.has('sceneAO')) lines.push('const _sceneAO = 1;');
+    if (graph.usedInputs.has('contactProximity')) lines.push('const _contactProximity = 1;');
+    if (graph.usedInputs.has('rainShelter')) lines.push('const _rainShelter = 0;');
     if (graph.usedUniforms.size > 0) {
       lines.push('const _um = null;');
       lines.push('const _u = null;');
@@ -909,6 +912,9 @@ export function emitJS(exprOrMaterial, opts = {}) {
     if (graph.usedInputs.has('uv1')) lines.push('const _uv1 = c.uv1 || c.uv || [0, 0];');
     if (graph.usedInputs.has('localPos')) lines.push('const _localPos = c.localPos || c.pos || c.position || [0, 0, 0];');
     if (graph.usedInputs.has('vertexScalar')) lines.push('const _vertexScalar = c.vertexScalar !== undefined ? c.vertexScalar : 0;');
+    if (graph.usedInputs.has('sceneAO')) lines.push('const _sceneAO = c.sceneAO !== undefined ? c.sceneAO : 1;');
+    if (graph.usedInputs.has('contactProximity')) lines.push('const _contactProximity = c.contactProximity !== undefined ? c.contactProximity : 1;');
+    if (graph.usedInputs.has('rainShelter')) lines.push('const _rainShelter = c.rainShelter !== undefined ? c.rainShelter : 0;');
     if (graph.usedUniforms.size > 0) {
       lines.push('const _um = c.uniforms || null;');
       lines.push('const _u = c;');
@@ -1065,6 +1071,9 @@ export function evalGraphCpu(graph, ctx, opts = null) {
     uv1: c.uv1 || c.uv || [0, 0],
     localPos: c.localPos || c.pos || c.position || [0, 0, 0],
     vertexScalar: c.vertexScalar !== undefined ? c.vertexScalar : 0,
+    sceneAO: c.sceneAO !== undefined ? c.sceneAO : 1,
+    contactProximity: c.contactProximity !== undefined ? c.contactProximity : 1,
+    rainShelter: c.rainShelter !== undefined ? c.rainShelter : 0,
   };
 
   const vals = new Map();

@@ -6,7 +6,7 @@
 
 export * from './core.js';
 
-export { compileSdfCpu, compileVertexField, defineMaterial, MAX_LOOP_ITERATIONS } from './field.js';
+export { compileSdfCpu, compileVertexField, defineMaterial, MAX_LOOP_ITERATIONS, sceneAO, contactProximity, rainShelter } from './field.js';
 export type {
   Expr,
   ExprInput,

@@ -353,7 +353,7 @@ export class Pipelines {
     this._gbufInject = null; this._gbufClearInject = null; this._gbufActive = false;
     this._extLayouts = new Map(); this._g3Layouts = new Map(); this._g3MaskOf = new WeakMap(); this._cacheGen = 0;
     if (this.layouts?.lightExt) { this._g3Layouts.set(1, this.layouts.lightExt); this._g3MaskOf.set(this.layouts.lightExt, 1); }
-    this._pipeGroups = new WeakMap(); this._group3Cache = new Map();
+    this._pipeGroups = new WeakMap(); this._pipeMasks = new WeakSet(); this._group3Cache = new Map();
     const built = makeBuilders(device, this.layouts, msaa, swapFormat, () => this.ddgiWgsl, depthFormat);
     this.described = built.described; this._mod = built.mod; this._plGroups = built.plGroups;
     this._regPost = built.registerPost; this._regTrans = built.registerTrans; this._regExtra = built.registerExtra;
@@ -476,11 +476,14 @@ export class Pipelines {
     }
     return ext;
   }
-  tagPipeline(pipe, layout) {
+  tagPipeline(pipe, layout, descOrMasks = false) {
     const g = pipe && layout ? (this._plGroups.get(layout) ?? layout.bindGroupLayouts) : null;
     if (g) this._pipeGroups.set(pipe, g);
+    const hasMasks = typeof descOrMasks === 'boolean' ? descOrMasks : Boolean(descOrMasks?.vertex?.buffers?.some((b) => b.arrayStride === 4));
+    if (pipe && hasMasks) this._pipeMasks.add(pipe);
     return pipe;
   }
+  needsSurfaceMasks(pipe) { return Boolean(pipe && this._pipeMasks.has(pipe)); }
   group3LayoutOf(pipe) { return this._pipeGroups.get(pipe)?.[3] ?? null; }
   ownsGroup2(pipe) { const g2 = this._pipeGroups.get(pipe)?.[2]; return Boolean(g2 && g2 !== this.layouts.empty); }
   rememberGroup3(layout, bg) { if (!layout) return bg ?? null; if (bg) this._group3Cache.set(layout, bg); else this._group3Cache.delete(layout); return bg ?? null; }
@@ -690,7 +693,7 @@ export class Pipelines {
           if (!ok) { this.building.delete(bk); return; }
           const { _c: compute, ...desc } = this._desc(this.described[k], this.traits, sv, cs, gb, dc);
           const made = await (compute ? this.device.createComputePipelineAsync(desc) : this.device.createRenderPipelineAsync(desc));
-          if (!compute) { this.tagPipeline(made, desc.layout); await this._probeDepthBundle(desc, made); }
+          if (!compute) { this.tagPipeline(made, desc.layout, desc); await this._probeDepthBundle(desc, made); }
           if (this._sunVisActive === sv && this._contactShadowActive === cs && this._decalsActive === dc) (gb ? this._gbufReady : this.ready).set(k, made);
           this.building.delete(bk); this.onReady();
         })().catch(async (e) => {
@@ -717,7 +720,7 @@ export class Pipelines {
       const desc = lean ?? this._desc(this.described[k], traits, sv, cs, gb, dc);
       const canTrim = !lean && eff >= 0 && TRIM_FS_RE.test(desc.fragment?.entryPoint);
       const target = lean ?? (canTrim ? trimDesc(desc, eff) : desc);
-      const made = this.tagPipeline(await this.device.createRenderPipelineAsync(target), target.layout);
+      const made = this.tagPipeline(await this.device.createRenderPipelineAsync(target), target.layout, target);
       await this._probeDepthBundle(target, made);
       if (background && (generation !== background.generation || !background.live())) { this.building.delete(bKey); return; }
       (gb ? this._gbufSmall : this.small).set(key, made);
@@ -870,7 +873,7 @@ export class Pipelines {
       target = canTrimEp ? trimDesc(desc, eff) : desc;
     }
     this.building.set(bId, this.device.createRenderPipelineAsync(target)
-      .then((m) => { this.tagPipeline(m, target.layout); smallMap.set(id, m); if (this._sunVisActive === sv && this._contactShadowActive === cs && this._decalsActive === dc) lastMap.set(name, m); this.onReady(); }, (e) => console.warn(`[Gelatin] The short version of the shader "${name}" does not compile, so the full one stays in use: ${e.message}`))
+      .then((m) => { this.tagPipeline(m, target.layout, target); smallMap.set(id, m); if (this._sunVisActive === sv && this._contactShadowActive === cs && this._decalsActive === dc) lastMap.set(name, m); this.onReady(); }, (e) => console.warn(`[Gelatin] The short version of the shader "${name}" does not compile, so the full one stays in use: ${e.message}`))
       .finally(() => this.building.delete(bId)));
     return full;
   }
@@ -894,12 +897,12 @@ export class Pipelines {
       const raw = lean ? null : this._desc(this.described[k], this.traits, this._sunVisActive, this._contactShadowActive, gb, this._decalsActive);
       if (lean || (!raw._c && this.traits >= 0 && TRIM_FS_RE.test(raw.fragment?.entryPoint))) {
         const target = lean ?? trimDesc(raw, this._effTraits(k, this.traits));
-        p = this.tagPipeline(this.device.createRenderPipeline(target), target.layout);
+        p = this.tagPipeline(this.device.createRenderPipeline(target), target.layout, target);
         smallMap.set(key, p); lastMap.set(k, p);
         return p;
       }
       const { _c: compute, ...desc } = raw;
-      p = compute ? this.device.createComputePipeline(desc) : this.tagPipeline(this.device.createRenderPipeline(desc), desc.layout);
+      p = compute ? this.device.createComputePipeline(desc) : this.tagPipeline(this.device.createRenderPipeline(desc), desc.layout, desc);
       readyMap.set(k, p);
     }
     return p ?? lastMap.get(k) ?? null;
@@ -937,7 +940,7 @@ export class Pipelines {
         ...(tb.fragment ? { fragment: { ...tb.fragment, targets: baseTargets.map((t, idx) => ({ ...t, ...(idx === 0 && opts?.colorFormat ? { format: opts.colorFormat } : null), ...(idx === 0 && blend ? { blend } : null), writeMask: cw === 0 || (idx > 0 && blend && !isWgTrans) ? 0 : (t.writeMask ?? cw) })) } } : null),
         ...(ds0 ? { depthStencil: { ...ds0, format: dsFmt, depthWriteEnabled: dw, depthCompare: dc, ...(bias || slope ? { depthBias: bias, depthBiasSlopeScale: slope } : null), ...(st ? { stencilFront: st.front, stencilBack: st.back, stencilReadMask: st.readMask, stencilWriteMask: st.writeMask } : null) } } : null),
         multisample: { count: sc },
-      }), tb.layout);
+      }), tb.layout, tb);
       this._stateVariants.set(vKey, p);
     }
     return p;
@@ -972,7 +975,7 @@ export class Pipelines {
         ...(base.depthStencil ? { depthStencil: { ...base.depthStencil, format: 'depth32float' } } : {}),
         fragment: { ...base.fragment, entryPoint: ep, targets: [{ format }], ...(consts ? { constants: consts } : {}) },
         multisample: { count: 1 },
-      }), base.layout);
+      }), base.layout, base);
       this.rtts.set(key, p);
     }
     return p;

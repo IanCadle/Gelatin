@@ -86,6 +86,7 @@ export function buildDisplacedVertexWgsl(compiledOrMat, { pass = 'pbr', includeF
   const needDpUv = extraList.some((k) => k === 'dpUv' || k === 'duvDx' || k === 'duvDy');
   const SURF_EXTRA_DEFAULTS = {
     uv1: 'in.uv', localPos: 'in.worldPos', vertexScalar: '0.0',
+    sceneAO: '1.0', contactProximity: '1.0', rainShelter: '0.0',
     curvature: '0.0', cavity: '1.0', thickness: '1.0',
     viewDir: 'vec3<f32>(0.0, 0.0, 1.0)', cameraPos: 'vec3<f32>(0.0, 0.0, 3.0)',
     dpPos: 'sqrt(g4_dx * g4_dx + g4_dy * g4_dy)',

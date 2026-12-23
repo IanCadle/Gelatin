@@ -33,25 +33,25 @@ function recomputeNormalsCpu(src, vc) {
   }
 }
 
-let vScr = null, eScr = null;
+let vScr = null, eScr = null, mScr = null;
 
 /** Shared in-place dynamic vertex streamer for `GpuScene`, WebGL 2, and Software backends (`0` index writes, `0` bundle invalidation). */
-export function streamVertices(w, ref, patch, opts = null, packV = null, packE = null) {
+export function streamVertices(w, ref, patch, opts = null, packV = null, packE = null, packM = null) {
   if (!w || !patch || typeof patch !== 'object') return refuse('updateMeshVertices needs a patch object.');
   const rec = (ref != null && typeof ref !== 'object') ? w.records.find(ref) : null;
   let e = (ref && typeof ref === 'object') ? (ref.source && ref.vertices != null ? ref : w.meshes.get(ref)) : (rec?.mesh ?? w.scatter.find((s) => s.id === ref || s.name === ref)?.mesh);
   if (!e) return refuse(`Unknown mesh "${typeof ref === 'object' ? 'mesh' : ref}" in updateMeshVertices.`);
   const pos = patch.positions ?? patch.pos, nrm = patch.normals ?? patch.norm, uv = patch.uvs ?? patch.uv, uv1 = patch.uvs1;
-  const attr = patch.attributes ?? patch.attr, col = patch.colors ?? patch.col, tan = patch.tangents, sz = patch.sizes, rN = Boolean(opts?.recomputeNormals);
-  if (!pos && !nrm && !uv && !uv1 && !attr && !col && !tan && !sz && !rN) return refuse('updateMeshVertices: empty patch.');
+  const attr = patch.attributes ?? patch.attr, col = patch.colors ?? patch.col, tan = patch.tangents, sz = patch.sizes, sm = patch.surfaceMasks, rN = Boolean(opts?.recomputeNormals);
+  if (!pos && !nrm && !uv && !uv1 && !attr && !col && !tan && !sz && !sm && !rN) return refuse('updateMeshVertices: empty patch.');
   if (opts?.isolate && rec && e.users > 1) {
     const s = e.source, cl = { ...s };
-    for (const k of ['positions', 'normals', 'uvs', 'uvs1', 'attributes', 'colors', 'tangents', 'sizes']) if (s[k]?.slice) cl[k] = s[k].slice();
+    for (const k of ['positions', 'normals', 'uvs', 'uvs1', 'attributes', 'colors', 'tangents', 'sizes', 'surfaceMasks']) if (s[k]?.slice) cl[k] = s[k].slice();
     w.setMesh(rec, cl); e = rec.mesh;
   }
   const src = e.source, vc = e.vertices ?? src.vertexCount ?? Math.floor(src.positions.length / 3), start = opts?.startVertex ?? 0;
   if (!Number.isInteger(start) || start < 0 || start >= vc) return refuse(`updateMeshVertices: startVertex ${start} out of bounds [0, ${vc}).`);
-  const rem = vc - start, inf = pos ? pos.length / 3 : nrm ? nrm.length / 3 : uv ? uv.length / 2 : uv1 ? uv1.length / 2 : attr ? attr.length / 4 : tan ? tan.length / 4 : sz ? sz.length : col ? col.length / (src.colors ? (src.colors.length >= vc * 4 ? 4 : 3) : col.length === rem * 4 ? 4 : col.length === rem * 3 ? 3 : (col instanceof Uint8Array || col instanceof Uint8ClampedArray) ? 4 : (col.length % 4 === 0 ? 4 : 3)) : rem;
+  const rem = vc - start, inf = pos ? pos.length / 3 : nrm ? nrm.length / 3 : uv ? uv.length / 2 : uv1 ? uv1.length / 2 : attr ? attr.length / 4 : tan ? tan.length / 4 : sz ? sz.length : sm ? sm.length / (sm.length === rem * 4 ? 4 : sm.length === rem * 3 ? 3 : sm.length % 4 === 0 ? 4 : 3) : col ? col.length / (src.colors ? (src.colors.length >= vc * 4 ? 4 : 3) : col.length === rem * 4 ? 4 : col.length === rem * 3 ? 3 : (col instanceof Uint8Array || col instanceof Uint8ClampedArray) ? 4 : (col.length % 4 === 0 ? 4 : 3)) : rem;
   const count = opts?.vertexCount ?? Math.floor(inf);
   if (!Number.isInteger(count) || count <= 0 || start + count > vc) return refuse(`updateMeshVertices: slice [${start}, ${start + count}) exceeds ${vc}.`);
   if (pos && w.device && w.makeBuffer && (opts?.motionActive || w.motionActive)) {
@@ -87,6 +87,21 @@ export function streamVertices(w, ref, patch, opts = null, packV = null, packE =
       d[(start + i) * dS + k] = dU8 === pU8 ? v : dU8 ? clamp(Math.round(v * 255), 0, 255) : v / 255;
     }
   }
+  if (sm && src.surfaceMasks !== sm) {
+    const pU8 = sm instanceof Uint8Array || sm instanceof Uint8ClampedArray, pS = sm.length >= count * 4 ? 4 : 3;
+    let d = src.surfaceMasks;
+    if (!(d instanceof Uint8Array) || d.length < vc * 4) {
+      d = src.surfaceMasks = new Uint8Array(vc * 4);
+      for (let i = 0; i < vc; i++) { d[i * 4] = 255; d[i * 4 + 1] = 255; }
+    }
+    for (let i = 0; i < count; i++) {
+      const o = (start + i) * 4, k = i * pS;
+      d[o] = pU8 ? sm[k] : clamp(Math.round(sm[k] * 255), 0, 255);
+      d[o + 1] = pU8 ? sm[k + 1] : clamp(Math.round(sm[k + 1] * 255), 0, 255);
+      d[o + 2] = pU8 ? sm[k + 2] : clamp(Math.round(sm[k + 2] * 255), 0, 255);
+      d[o + 3] = pS === 4 ? (pU8 ? sm[k + 3] : clamp(Math.round(sm[k + 3] * 255), 0, 255)) : 255;
+    }
+  }
   if (rN) recomputeNormalsCpu(src, vc);
   let moved = false;
   if (opts?.bounds) {
@@ -114,7 +129,7 @@ export function streamVertices(w, ref, patch, opts = null, packV = null, packE =
     }
     moved = true;
   }
-  const mask = ((pos || nrm || uv || attr || sz || rN) ? 1 : 0) | ((col || uv1 || tan || (uv && !src.uvs1)) ? 2 : 0);
+  const mask = ((pos || nrm || uv || attr || sz || rN) ? 1 : 0) | ((col || uv1 || tan || (uv && !src.uvs1)) ? 2 : 0) | (sm ? 4 : 0);
   const s0 = rN ? 0 : start, c0 = rN ? vc : count;
   if (w.put && packV && packE) {
     if (mask & 1) {
@@ -126,6 +141,12 @@ export function streamVertices(w, ref, patch, opts = null, packV = null, packE =
       const en = c0 * 4;
       if (!eScr || eScr.length < en) eScr = new Float32Array(Math.max(en, 256));
       w.put(w.extraBuffer, (e.baseVertex + s0) * 16, packE(src, c0, eScr.subarray(0, en), s0));
+    }
+    if ((mask & 4) && packM && w.ensureSurfaceMasksBuffer) {
+      const had = Boolean(w.surfaceMasksBuffer), mn = c0 * 4;
+      if (!mScr || mScr.length < mn) mScr = new Uint8Array(Math.max(mn, 256));
+      w.put(w.ensureSurfaceMasksBuffer(), (e.baseVertex + s0) * 4, packM(src, c0, mScr.subarray(0, mn), s0));
+      if (!had) w.bundlesDirty = true;
     }
     w.cullDirty = true;
   } else w.verticesUpdated?.(e, s0, c0, mask);
@@ -221,6 +242,27 @@ export function runWebGl2StreamMesh(gl, s, e, start, count, mask, fns) {
     }
     if (e.source.uvs1) sub('uvs1', e.source.uvs1 instanceof Float32Array ? e.source.uvs1 : Float32Array.from(e.source.uvs1), 2, 9);
     if (e.source.tangents) sub('tangents', e.source.tangents instanceof Float32Array ? e.source.tangents : Float32Array.from(e.source.tangents), 4, 10);
+  }
+  if ((mask & 4) && e.source.surfaceMasks) {
+    const raw = e.source.surfaceMasks, st = raw.length >= gm.vc * 4 ? 4 : 3, isU8 = raw instanceof Uint8Array || raw instanceof Uint8ClampedArray;
+    const u8 = isU8 && st === 4 && raw.length >= gm.vc * 4 ? raw : (() => {
+      const out = new Uint8Array(gm.vc * 4);
+      for (let i = 0; i < gm.vc; i++) {
+        const k = i * st;
+        out[i * 4] = isU8 ? raw[k] : clamp(Math.round(raw[k] * 255), 0, 255);
+        out[i * 4 + 1] = isU8 ? raw[k + 1] : clamp(Math.round(raw[k + 1] * 255), 0, 255);
+        out[i * 4 + 2] = isU8 ? raw[k + 2] : clamp(Math.round(raw[k + 2] * 255), 0, 255);
+        out[i * 4 + 3] = st === 4 ? (isU8 ? raw[k + 3] : clamp(Math.round(raw[k + 3] * 255), 0, 255)) : 255;
+      }
+      return out;
+    })();
+    if (gm.surfaceMasks) { gl.bindBuffer(gl.ARRAY_BUFFER, gm.surfaceMasks); gl.bufferSubData(gl.ARRAY_BUFFER, start * 4, u8.subarray(start * 4, (start + count) * 4)); }
+    else {
+      gm.surfaceMasks = fns.buf(gm.own, gl.ARRAY_BUFFER, u8);
+      fns.bindVao(gl, s.st, gm.vao); fns.attr(11, 4, gm.surfaceMasks, gl.UNSIGNED_BYTE, true);
+      if (gm.bVao) { fns.bindVao(gl, s.st, gm.bVao); fns.attr(11, 4, gm.surfaceMasks, gl.UNSIGNED_BYTE, true); }
+      fns.bindVao(gl, s.st, null);
+    }
   }
   for (const it of s.items) if (it.gm === gm) { it.radius = e.bounds.radius; fns.place(it); if (gm.targets.length) fns.morph(it); }
 }

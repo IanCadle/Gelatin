@@ -113,6 +113,8 @@ export interface MeshData {
   normals: Float32Array;
   /** Two per vertex: u runs left to right, v from the top row of a picture (0) to the bottom (1). */
   uvs: Float32Array;
+  /** Optional per-vertex baked surface masks (`Uint8Array(vc * 4)` or `Float32Array`: `[sceneAO, contactProximity, rainShelter, 255]`). */
+  surfaceMasks?: Uint8Array | Float32Array | ArrayLike<number> | null;
   /** Second set, for textures with `texCoord: 1`. */
   uvs1?: Float32Array;
   /** 3 (RGB) or 4 (RGBA) linear values per vertex, multiplied with the material colour. */
@@ -811,6 +813,8 @@ export interface SceneAddOptions extends TransformInput {
   movable?: boolean;
   /** Set `false` to exclude this static object from `bakeLighting()`. */
   bakeLighting?: boolean;
+  /** Set `false` to exclude this static object from `contactProximity` occlusion in `bakeSurfaceMasks()`. */
+  contactOccluder?: boolean;
   /** Tell the scene checker this object may touch others, is the ground, or may float. */
   allowOverlap?: boolean;
   isGround?: boolean;
@@ -834,6 +838,7 @@ export interface SceneObjectEntry {
   dynamic?: boolean;
   movable?: boolean;
   bakeLighting?: boolean;
+  contactOccluder?: boolean;
   /**
    * Where it is: `{ pos, rot, scale }`, or `{ matrix }` for a skewed matrix. Nothing else holds the place. Set it, or a part of it, before
    * the scene is shown or give the scene to `viewer.setScene` again; `viewer.updateTransform` moves it on screen and here.
@@ -897,6 +902,7 @@ export interface SceneScatterEntry {
   dynamic?: boolean;
   movable?: boolean;
   bakeLighting?: boolean;
+  contactOccluder?: boolean;
   layer: RenderLayer;
   /** 32-byte records from `packCompactScatter`. */
   records: ArrayBuffer;

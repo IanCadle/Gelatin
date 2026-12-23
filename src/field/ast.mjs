@@ -40,6 +40,9 @@ export const INPUT_TYPES = /* @__PURE__ */ Object.freeze({
   uv1: 'vec2',
   localPos: 'vec3',
   vertexScalar: 'f32',
+  sceneAO: 'f32',
+  contactProximity: 'f32',
+  rainShelter: 'f32',
 });
 
 const OP_SELF_COST = /* @__PURE__ */ Object.freeze({
@@ -606,6 +609,9 @@ export const worldTan = tangent;
 export const uv1 = /* @__PURE__ */ input('uv1', 'vec2');
 export const localPos = /* @__PURE__ */ input('localPos', 'vec3');
 export const vertexScalar = /* @__PURE__ */ input('vertexScalar', 'f32');
+export const sceneAO = /* @__PURE__ */ input('sceneAO', 'f32');
+export const contactProximity = /* @__PURE__ */ input('contactProximity', 'f32');
+export const rainShelter = /* @__PURE__ */ input('rainShelter', 'f32');
 
 export function tag(expr, label, file = null, line = null) {
   return asExpr(expr).tag(label, file, line);
@@ -1595,6 +1601,9 @@ export function createBuilderContext() {
     uv1: { value: uv1 },
     localPos: { value: localPos },
     vertexScalar: { value: vertexScalar },
+    sceneAO: { value: sceneAO },
+    contactProximity: { value: contactProximity },
+    rainShelter: { value: rainShelter },
     fwidth: { value: dual0or1(fwidth) },
     dpdx: { value: dual0or1(dpdx) },
     dpdy: { value: dual0or1(dpdy) },

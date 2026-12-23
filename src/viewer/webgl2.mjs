@@ -115,7 +115,7 @@ if(sun){float k=max(dot(d,SUN),0.),k2=k*k,k4=k2*k2,k16=k4*k4*k4*k4;
 c+=E[3].w==3.?vec3(.78,.86,1.)*(smoothstep(.9991,.99965,k)*4.5+k16*k16*k16*.28):E[2].rgb*(smoothstep(.99935,.99982,k)*28.+k16*k16*k16*k16*2.2)*max(E[1].w*.35,.4);}return c;}
 `;
 
-const LIGHT = `in vec3 wp,wn,wr,lpos;in vec4 at,vc,wt;flat in float sd,rs,wSc;out vec4 fc;uniform int A;uniform sampler2DShadow sm;uniform mat4 LM;uniform vec3 ST;
+const LIGHT = `in vec3 wp,wn,wr,lpos,sMk;in vec4 at,vc,wt;flat in float sd,rs,wSc;out vec4 fc;uniform int A;uniform sampler2DShadow sm;uniform mat4 LM;uniform vec3 ST;
 vec3 vDir(vec3 p){return E[14].w>.5?normalize(cross(E[14].xyz,E[15].xyz)):normalize(E[0].xyz-p);}
 vec3 air(vec3 c){if(STUDIO||E[4].w<=1e-5)return c;vec3 t=wp-E[0].xyz;float s=length(t);vec3 d=t/max(s,1e-4);float h=exp(-max(wp.y-E[6].x,0.)*max(E[5].w,.002));
 return mix(c,fastEnv(normalize(vec3(d.x,max(d.y,.005),d.z)),false),clamp(1.-exp(-s*E[4].w*(.35+.65*h)),0.,.96));}
@@ -332,12 +332,12 @@ wp=(W*vec4(p,1.)).xyz;if(M[10].z>1e-5)wp=sway(wp,aa.z*M[10].z,far.w,float(pid&10
 gl_Position=VP*vec4(wp,1.);}`;
 
 const vs = (mode, water, ubo) => `${head(ubo, false)}uniform mat4 VP;uniform vec4 far;uniform vec4 PT;
-layout(location=0)in vec3 ap;layout(location=1)in vec3 an;layout(location=2)in vec2 au;layout(location=3)in vec4 aa;layout(location=8)in vec4 ac;layout(location=9)in vec2 ab;layout(location=10)in vec4 atg;
+layout(location=0)in vec3 ap;layout(location=1)in vec3 an;layout(location=2)in vec2 au;layout(location=3)in vec4 aa;layout(location=8)in vec4 ac;layout(location=9)in vec2 ab;layout(location=10)in vec4 atg;layout(location=11)in vec4 asMk;
 ${mode === 'scatter' ? SCATTER_INPUT
     : mode === 'batch' ? 'layout(location=4)in mat4 iW;uniform float shaded;'
     : `layout(location=4)in vec4 aj;layout(location=5)in vec4 aw;uniform mat4 W;uniform mat3 NM;uniform int joints;uniform sampler2D jt;uniform float shaded;
 mat4 joint(float j){int i=clamp(int(j+.5),0,joints-1),x=(i<<2)&1023,y=i>>8;return mat4(texelFetch(jt,ivec2(x,y),0),texelFetch(jt,ivec2(x+1,y),0),texelFetch(jt,ivec2(x+2,y),0),texelFetch(jt,ivec2(x+3,y),0));}`}
-out vec3 wp,wn,wr,lpos;out vec2 uv0,uv1;out vec4 at,vc,wt;flat out float sd,rs,wSc;
+out vec3 wp,wn,wr,lpos,sMk;out vec2 uv0,uv1;out vec4 at,vc,wt;flat out float sd,rs,wSc;
 vec3 sway(vec3 p,float w,float fq,float seed){if(w<=1e-5)return p;float t=TIME*max(fq,.4)*(.65+.055*E[6].y);vec3 d=vec3(E[6].z,0.,E[6].w),q=vec3(-d.z,0.,d.x);float s=dot(p.xz,d.xz)*.22+seed*TAU,g=sin(t*1.15+s)*.65+sin(t*2.45+s*1.9+p.y*.5)*.35,m=clamp(E[6].y*.11,.15,2.5);
 vec3 o=(d*(g+.22)+q*(sin(t*5.7+p.x*2.3+p.z*1.7+seed*13.)*.18))*(w*m);return p+vec3(o.x,-abs(g)*w*.12*m,o.z);}
 void main(){vec3 p=ap,n=an,tg=atg.xyz;at=aa;uv0=au;uv1=ab;gl_PointSize=1.;
@@ -352,7 +352,7 @@ vec3 t3=m3*tg;wt=vec4(dot(t3,t3)>1e-8?normalize(t3):vec3(0.),atg.w*ds);if(M[10].
     : `float sds=1.;if(joints>0){float w=aw.x+aw.y+aw.z+aw.w;if(w>1e-5){mat4 s=(joint(aj.x)*aw.x+joint(aj.y)*aw.y+joint(aj.z)*aw.z+joint(aj.w)*aw.w)/w;p=(s*vec4(p,1.)).xyz;mat3 s3=mat3(s);vec3 sc0=cross(s3[1],s3[2]),sc1=cross(s3[2],s3[0]),sc2=cross(s3[0],s3[1]);sds=dot(s3[0],sc0)<0.?-1.:1.;vec3 sn=(sc0*n.x+sc1*n.y+sc2*n.z)*sds,ln=s3*n;n=dot(sn,sn)>1e-24?normalize(sn):(dot(ln,ln)>1e-12?normalize(ln):n);tg=s3*tg;}}
 mat3 w3=mat3(W);wp=(W*vec4(p,1.)).xyz;wn=normalize(NM*n);wr=w3*(p-n*dot(p,n));vc=ac;sd=0.;rs=shaded;wSc=(length(w3[0])+length(w3[1])+length(w3[2]))/3.;
 vec3 t3=w3*tg;t3-=wn*dot(t3,wn);wt=vec4(dot(t3,t3)>1e-8?normalize(t3):vec3(0.),atg.w*sds*(dot(w3[0],cross(w3[1],w3[2]))<0.?-1.:1.));${water && glIoMod ? glIoMod.GL_WATER_VS : 'if(M[10].z>1e-5)wp=sway(wp,aa.z*M[10].z,far.w,float(pid&1023u)/1024.);'}`}
-lpos=p;gl_Position=VP*vec4(wp,1.);
+lpos=p;sMk=${mode === 'scatter' ? 'vec3(1.,1.,0.)' : 'asMk.xyz'};gl_Position=VP*vec4(wp,1.);
 if(PT.z>.5){float psz=max(PT.x*max(aa.w,0.),1.);gl_PointSize=clamp(PT.z>1.5?psz*PT.w/max(gl_Position.w,.01):psz,1.,256.);}}`;
 
 const FRAGS = { plain: () => TEX + SKY + LIGHT + SURFACE + FS_PLAIN, water: () => TEX + SKY + LIGHT + (glIoMod?.GL_WATER_FS ?? SURFACE + FS_PLAIN), glass: () => TEX + SKY + LIGHT + (glIoMod?.GL_GLASS_FS ?? SURFACE + FS_PLAIN), shadow: () => TEX + FS_SHADOW, pick: () => TEX + FS_PICK };
@@ -539,6 +539,7 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     }
     gl.vertexAttrib4f(8, 1, 1, 1, 1);
     gl.vertexAttrib4f(10, 0, 0, 0, 0);
+    gl.vertexAttrib4f(11, 1, 1, 0, 0);
     this._lightsDirty = true;
   }
 
@@ -674,8 +675,8 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
   whenHdriReady() { return this._h.ready; }
 
   _buf(owner, target, data, usage = this.gl.STATIC_DRAW) { const b = this._mk('Buffer', owner); this.gl.bindBuffer(target, b); this.gl.bufferData(target, data, usage); return b; }
-  _attr(loc, sz, buf, str = 0, off = 0, type = this.gl.FLOAT, div = 0) {
-    const gl = this.gl; gl.bindBuffer(gl.ARRAY_BUFFER, buf); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, sz, type, false, str, off);
+  _attr(loc, sz, buf, str = 0, off = 0, type = this.gl.FLOAT, div = 0, norm = false) {
+    const gl = this.gl; gl.bindBuffer(gl.ARRAY_BUFFER, buf); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, sz, type, norm, str, off);
     if (div) gl.vertexAttribDivisor(loc, div);
   }
 
@@ -689,12 +690,28 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     const vc = mesh.vertexCount ?? Math.floor(mesh.positions.length / 3);
     const vertices = packVerts(mesh), weights = mesh.weights ?? mesh.joints?.map((_, i) => Number(i % 4 === 0));
     const colInfo = mesh.colors ? (glPrimMod ? glPrimMod.normColorFloat(mesh.colors, vc) : { data: mesh.colors instanceof Float32Array ? mesh.colors : Float32Array.from(mesh.colors), stride: mesh.colors.length >= vc * 4 ? 4 : 3 }) : null;
+    let smU8 = null;
+    if (mesh.surfaceMasks?.length) {
+      const raw = mesh.surfaceMasks, st = raw.length >= vc * 4 ? 4 : 3, isU8 = raw instanceof Uint8Array || raw instanceof Uint8ClampedArray;
+      if (isU8 && st === 4 && raw.length >= vc * 4) smU8 = raw;
+      else {
+        smU8 = new Uint8Array(vc * 4);
+        for (let i = 0; i < vc; i++) {
+          const k = i * st;
+          smU8[i * 4] = isU8 ? raw[k] : clamp(Math.round(raw[k] * 255), 0, 255);
+          smU8[i * 4 + 1] = isU8 ? raw[k + 1] : clamp(Math.round(raw[k + 1] * 255), 0, 255);
+          smU8[i * 4 + 2] = isU8 ? raw[k + 2] : clamp(Math.round(raw[k + 2] * 255), 0, 255);
+          smU8[i * 4 + 3] = st === 4 ? (isU8 ? raw[k + 3] : clamp(Math.round(raw[k + 3] * 255), 0, 255)) : 255;
+        }
+      }
+    }
     m = {
       id: ++s.uid, own, source: mesh, vc, vertices, count: mesh.indexCount ?? indices.length, targets: mesh.morphTargets ?? [],
       hasCsrSkin: Boolean(mesh.skinOffsets && mesh.skinJointIds && mesh.skinJointWeights),
       hasCsrMorph: Boolean(mesh.morphOffsets && mesh.morphTargetIds && mesh.morphPosDeltas),
       vbo: buf(vertices), ibo: this._buf(own, gl.ELEMENT_ARRAY_BUFFER, indices), joints: buf(mesh.joints, Uint16Array), weights: buf(mesh.joints && weights),
-      colors: colInfo ? this._buf(own, gl.ARRAY_BUFFER, colInfo.data) : null, colorSize: colInfo?.stride ?? 0, uvs1: buf(mesh.uvs1), tangents: buf(mesh.tangents), bVao: null, bBuf: null, bOff: -1,
+      colors: colInfo ? this._buf(own, gl.ARRAY_BUFFER, colInfo.data) : null, colorSize: colInfo?.stride ?? 0, uvs1: buf(mesh.uvs1), tangents: buf(mesh.tangents),
+      surfaceMasks: smU8 ? this._buf(own, gl.ARRAY_BUFFER, smU8) : null, bVao: null, bBuf: null, bOff: -1,
     };
     m.vao = this._vao(own, m, m.vbo);
     s.mesh.set(mesh, m);
@@ -716,7 +733,7 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
   addSprite(a, b = null) { return glPrimMod ? glPrimMod.runFallbackAddSprite(this, this._world, a, b) : null; }
 
   _streamMesh(e, start, count, mask) {
-    if (this._live && glPrimMod) glPrimMod.runWebGl2StreamMesh(this.gl, this._s, e, start, count, mask, { bindVao, packVerts, buf: (o, t, d) => this._buf(o, t, d), attr: (l, z, b) => this._attr(l, z, b), place: (it) => this._place(it), morph: (it) => this._morph(it) });
+    if (this._live && glPrimMod) glPrimMod.runWebGl2StreamMesh(this.gl, this._s, e, start, count, mask, { bindVao, packVerts, buf: (o, t, d) => this._buf(o, t, d), attr: (l, z, b, ty = this.gl.FLOAT, nm = false) => this._attr(l, z, b, 0, 0, ty, 0, nm), place: (it) => this._place(it), morph: (it) => this._morph(it) });
   }
 
   _vao(owner, m, vbo, inst = null, batch = false, tan = m.tangents) {
@@ -727,6 +744,7 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     if (m.colors) this._attr(8, m.colorSize, m.colors);
     if (m.uvs1) this._attr(9, 2, m.uvs1);
     if (tan) this._attr(10, 4, tan);
+    if (m.surfaceMasks) this._attr(11, 4, m.surfaceMasks, 0, 0, gl.UNSIGNED_BYTE, 0, true);
     if (batch && inst) for (let c = 0; c < 4; c++) this._attr(4 + c, 4, inst, 64, c * 16, gl.FLOAT, 1);
     else if (inst) for (let i = 0; i < 4; i++) this._attr(4 + i, i < 3 ? 4 : 2, inst, 56, i * 16, gl.FLOAT, 1);
     else if (m.joints) { this._attr(4, 4, m.joints, 0, 0, gl.UNSIGNED_SHORT); this._attr(5, 4, m.weights); }

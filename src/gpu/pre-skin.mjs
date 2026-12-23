@@ -182,11 +182,16 @@ export const VB_PRESKIN_SCALAR = /* @__PURE__ */ Object.freeze([
   VB_PRESKIN[2],
 ]);
 
+export const VB_PRESKIN_MASK = /* @__PURE__ */ Object.freeze({
+  arrayStride: 4, stepMode: 'vertex',
+  attributes: [{ shaderLocation: 8, offset: 0, format: 'unorm8x4' }],
+});
+
 /** Patch a `defineMaterial` mesh vertex shader reading `vertexScalar` so pre-skinned draws stream `outCur.norm.w` (offset 28) at `@location(7)`. */
 export function patchPreSkinVertexScalarWgsl(code) {
   if (!code || !code.includes('let g4_vs=0.0;')) return null;
   return code
-    .replace('@location(6)tangent:vec4f};', '@location(6)tangent:vec4f,@location(7)vScalar:f32};')
+    .replace('@location(6)tangent:vec4f', '@location(6)tangent:vec4f,@location(7)vScalar:f32')
     .replace('let g4_vs=0.0;', 'let g4_vs=v.vScalar;');
 }
 
@@ -491,16 +496,18 @@ export class PreSkinSystem {
       };
     }
 
+    const hasMasks = Boolean(rawCode?.includes('@location(8)sMask:vec4f'));
+    const psBuffers = hasMasks ? [...(scalarMod ? VB_PRESKIN_SCALAR : VB_PRESKIN), VB_PRESKIN_MASK] : (scalarMod ? VB_PRESKIN_SCALAR : VB_PRESKIN);
     const desc = {
       ...baseDesc,
       label: `preskin:${baseKey}`,
-      vertex: { ...baseDesc.vertex, ...(scalarMod ? { module: scalarMod } : null), buffers: scalarMod ? VB_PRESKIN_SCALAR : VB_PRESKIN, ...(vertConst ? { constants: vertConst } : null) },
+      vertex: { ...baseDesc.vertex, ...(scalarMod ? { module: scalarMod } : null), buffers: psBuffers, ...(vertConst ? { constants: vertConst } : null) },
       ...(baseDesc.fragment ? { fragment: { ...baseDesc.fragment, ...(scalarMod ? { module: scalarMod } : null), entryPoint: ep, targets, ...(fragConst ? { constants: fragConst } : null) } } : null),
       ...(depthStencil ? { depthStencil } : null),
       multisample: { count: rttFormat ? 1 : sc },
     };
     p = this.device.createRenderPipeline(desc);
-    pipes.tagPipeline?.(p, desc.layout);
+    pipes.tagPipeline?.(p, desc.layout, hasMasks);
     this._drawPipes.set(cacheKey, p);
     return p;
   }
@@ -533,6 +540,7 @@ export class PreSkinSystem {
     for (let pIdx = 0; pIdx < madePipes.length; pIdx++) {
       const mp = madePipes[pIdx];
       if (!bindPipelineGroups23(pass, pipes, mp, it.uniforms, opts?.emptyBg, getG3)) continue;
+      if (pipes.needsSurfaceMasks?.(mp)) pass.setVertexBuffer(3, world.ensureSurfaceMasksBuffer(), it.mesh.baseVertex * 4);
       pass.setPipeline(mp);
       if (setSt) {
         pass.setStencilReference?.((look.stencil.reference ?? 0) & 0xff);

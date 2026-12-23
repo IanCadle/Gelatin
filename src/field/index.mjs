@@ -41,6 +41,9 @@ import {
   uv1,
   localPos,
   vertexScalar,
+  sceneAO,
+  contactProximity,
+  rainShelter,
   tag,
   add,
   sub,
@@ -170,6 +173,9 @@ export {
   uv1,
   localPos,
   vertexScalar,
+  sceneAO,
+  contactProximity,
+  rainShelter,
   tag,
   add,
   sub,
@@ -653,6 +659,9 @@ export const field = /* @__PURE__ */ (() => {
     uv1,
     localPos,
     vertexScalar,
+    sceneAO,
+    contactProximity,
+    rainShelter,
     input,
     uniform,
     float,
@@ -786,6 +795,9 @@ function buildControlFlowMaterialCode(compiledVtx, surfaceKeys, target = 'wgsl')
   const hasUv1 = compiledVtx.usedInputs.includes('uv1');
   const hasLocal = compiledVtx.usedInputs.includes('localPos');
   const hasVScalar = compiledVtx.usedInputs.includes('vertexScalar');
+  const hasSceneAO = compiledVtx.usedInputs.includes('sceneAO');
+  const hasContactProx = compiledVtx.usedInputs.includes('contactProximity');
+  const hasRainShelter = compiledVtx.usedInputs.includes('rainShelter');
   const surfExtra = compiledVtx.surfExtraInputs ?? [];
   const EXTRA_IN_TYPES = {
     dpPos: ['vec3<f32>', 'vec3'], dpUv: ['vec2<f32>', 'vec2'], dpLocalPos: ['vec3<f32>', 'vec3'],
@@ -797,7 +809,7 @@ function buildControlFlowMaterialCode(compiledVtx, surfaceKeys, target = 'wgsl')
   const optKeys = [...Object.keys(OPTIONAL_MATERIAL_CHANNELS).filter((k) => has(k)), ...(has('opacity') ? ['opacity'] : [])];
 
   if (isWgsl) {
-    let extraIn = `${hasVCol ? '  vCol: vec4<f32>,\n' : ''}${hasTan ? '  tangent: vec4<f32>,\n' : ''}${hasUv1 ? '  uv1: vec2<f32>,\n' : ''}${hasLocal ? '  localPos: vec3<f32>,\n' : ''}${hasVScalar ? '  vertexScalar: f32,\n' : ''}`;
+    let extraIn = `${hasVCol ? '  vCol: vec4<f32>,\n' : ''}${hasTan ? '  tangent: vec4<f32>,\n' : ''}${hasUv1 ? '  uv1: vec2<f32>,\n' : ''}${hasLocal ? '  localPos: vec3<f32>,\n' : ''}${hasVScalar ? '  vertexScalar: f32,\n' : ''}${hasSceneAO ? '  sceneAO: f32,\n' : ''}${hasContactProx ? '  contactProximity: f32,\n' : ''}${hasRainShelter ? '  rainShelter: f32,\n' : ''}`;
     for (const k of surfExtra) if (k in EXTRA_IN_TYPES) extraIn += `  ${k}: ${EXTRA_IN_TYPES[k][0]},\n`;
     const inputStruct = extraIn ? FIELD_INPUT_STRUCT_WGSL.replace('};', `${extraIn}};`) : FIELD_INPUT_STRUCT_WGSL;
     const optFields = optKeys.map((k) => `  ${k}: ${WGSL_TYPE[OPTIONAL_MATERIAL_CHANNELS[k]?.type ?? 'f32']},`).join('\n');
@@ -845,7 +857,7 @@ function buildControlFlowMaterialCode(compiledVtx, surfaceKeys, target = 'wgsl')
   }
 
   const baseGlsl = compiledVtx.glsl.replace(/^#version\s+300\s+es\s*\n(?:precision\s+\w+\s+\w+;\s*\n)*/m, '').trim();
-  let extraIn = `${hasVCol ? '  vec4 vCol;\n' : ''}${hasTan ? '  vec4 tangent;\n' : ''}${hasUv1 ? '  vec2 uv1;\n' : ''}${hasLocal ? '  vec3 localPos;\n' : ''}${hasVScalar ? '  float vertexScalar;\n' : ''}`;
+  let extraIn = `${hasVCol ? '  vec4 vCol;\n' : ''}${hasTan ? '  vec4 tangent;\n' : ''}${hasUv1 ? '  vec2 uv1;\n' : ''}${hasLocal ? '  vec3 localPos;\n' : ''}${hasVScalar ? '  float vertexScalar;\n' : ''}${hasSceneAO ? '  float sceneAO;\n' : ''}${hasContactProx ? '  float contactProximity;\n' : ''}${hasRainShelter ? '  float rainShelter;\n' : ''}`;
   for (const k of surfExtra) if (k in EXTRA_IN_TYPES) extraIn += `  ${EXTRA_IN_TYPES[k][1]} ${k};\n`;
   const inputStruct = `struct G4FieldInput {\n  vec3 pos;\n  vec3 normal;\n  vec2 uv;\n  float time;\n  float curvature;\n  float cavity;\n  float thickness;\n  vec3 viewDir;\n  vec3 cameraPos;\n${extraIn}};`;
   const optFields = optKeys.map((k) => `  ${GLSL_CH_TYPE[OPTIONAL_MATERIAL_CHANNELS[k]?.type ?? 'f32']} ${k};`).join('\n');
@@ -996,6 +1008,7 @@ export function defineMaterial(builderOrName, maybeBuilderOrOpts = {}, maybeOpts
   const sampleIn = {
     pos: [0, 0, 0], normal: [0, 1, 0], uv: [0.5, 0.5], time: 0, curvature: 0, cavity: 1, thickness: 1,
     viewDir: [0, 0, 1], cameraPos: [0, 0, 2], tangent: [1, 0, 0, 1], uv1: [0.5, 0.5], localPos: [0, 0, 0], vertexScalar: 0,
+    sceneAO: 1, contactProximity: 1, rainShelter: 0,
     ...(cpuTexSamplers ? cpuTexSamplers : null),
   };
   const chFlags = (has) => ({

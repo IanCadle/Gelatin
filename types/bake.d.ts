@@ -339,8 +339,76 @@ export interface BakeLightingOptions {
   sunIndex?: number;
   /** Initial per-layer sun blend weights when `sunDirections` has multiple entries. */
   sunWeights?: readonly number[];
+  /** Also bake per-vertex surface masks (`sceneAO`, `contactProximity`, `rainShelter`) alongside baked lighting. */
+  masks?: boolean | BakeSurfaceMasksOptions;
   /** Optional scene override when calling `renderer.bakeLighting()` / `viewer.bakeLighting()`. */
   scene?: GelatinScene | RenderSceneInput | null;
+}
+
+export interface BakeSurfaceMasksOptions {
+  /** Compute backend: `'auto'` (GPU when `device` supplied, else CPU), `'gpu'`, or `'cpu'`. */
+  backend?: 'auto' | 'gpu' | 'cpu';
+  /** WebGPU device for GPU compute baking (must satisfy baseline WebGPU 1.0 limits). */
+  device?: GPUDevice | null;
+  /** Base ray samples per vertex (default `64`). */
+  samples?: number;
+  /** Override hemisphere sample count for `sceneAO`. */
+  aoSamples?: number;
+  /** Override upward-cone sample count for `rainShelter` (default `min(samples, 32)`). */
+  rainSamples?: number;
+  /** Override short-ray sample count for `contactProximity` (default `clamp(samples, 32, 64)`). */
+  contactSamples?: number;
+  /** Ambient occlusion hemisphere search radius in metres (default `4.0`). */
+  aoRadius?: number;
+  /** Maximum solid contact proximity distance in metres mapped to `[0, 1]` (default `1.0`). */
+  maxContactDist?: number;
+  /** Unit vector toward overhead rain source (default `[0, 1, 0]`). */
+  rainDir?: Vec3Input;
+  /** Half-angle in degrees of the upward rain cone (default `15`). */
+  rainAngleDeg?: number;
+  /** Enable surface-aware bilateral vertex denoising on `sceneAO` and `rainShelter` (default `true`). */
+  denoise?: boolean;
+  /** Number of bilateral denoiser iterations (default `2`). */
+  denoisePasses?: number;
+  /** Also lightly denoise `contactProximity` (default `false` to keep base seams crisp). */
+  denoiseContact?: boolean;
+  /** Optional world-space AABB restricting which static objects receive baked surface masks. */
+  region?: BakeLightingRegion | null;
+  /** Clone meshes shared across multiple objects (`true`, default) or skip with a warning (`false`). */
+  cloneSharedMeshes?: boolean;
+  /** Include static scatter layers as `sceneAO`/`rainShelter` occluders (`contactProximity` always excludes plants/scatter; default `false`). */
+  includeScatter?: boolean;
+  /** Deterministic PRNG seed (default `1337`). */
+  seed?: number;
+  /** Progress callback fired during baking and on completion (`fraction === 1`). */
+  onProgress?: (progress: BakeLightingProgress) => void;
+  /** Optional `AbortSignal` to cancel cleanly without mutating the scene. */
+  signal?: AbortSignal | null;
+  /** Immediately write baked masks into `mesh.surfaceMasks` (default `true`). */
+  apply?: boolean;
+  /** Optional scene override when calling `renderer.bakeSurfaceMasks()` / `viewer.bakeSurfaceMasks()`. */
+  scene?: GelatinScene | RenderSceneInput | null;
+}
+
+export interface BakedSurfaceMasksEntry {
+  objectId: string;
+  objectIndex: number;
+  meshIndex: number;
+  vertexCount: number;
+  /** Packed `Uint8Array(vertexCount * 4)` holding `[sceneAO, contactProximity, rainShelter, 255]`. */
+  vertexMasks: Uint8Array;
+}
+
+export interface BakedSurfaceMasksResult {
+  version: number;
+  flags: number;
+  backend: 'cpu' | 'gpu' | 'g4pack';
+  samples: number;
+  aoRadius: number;
+  maxContactDist: number;
+  rainAngleDeg: number;
+  clonedMeshes: number;
+  entries: BakedSurfaceMasksEntry[];
 }
 
 export interface BakedLightingEntry {
@@ -349,12 +417,12 @@ export interface BakedLightingEntry {
   meshIndex: number;
   vertexCount: number;
   /** Packed IEEE `rgb9e5ufloat` static incident irradiance (emissives + static lamps + bounced sky). */
-  staticIrr: Uint32Array;
+  staticIrr?: Uint32Array;
   /** Quantized `Uint16` direct sky visibility in `[0, 65535]` (`0..1`). */
-  skyVis: Uint16Array;
+  skyVis?: Uint16Array;
   /** Optional per-sun-direction `rgb9e5ufloat` sun-bounce irradiance layers. */
   sunLayers?: Uint32Array[];
-  /** Optional reserved binary vertex-mask payload for Stage 4.6. */
+  /** Optional packed `Uint8Array(vertexCount * 4)` surface masks `[sceneAO, contactProximity, rainShelter, 255]`. */
   vertexMasks?: Uint8Array;
 }
 
@@ -398,7 +466,11 @@ export declare function packRgb9e5(r: number, g: number, b: number): number;
 export declare function unpackRgb9e5(packed: number, out?: number[], offset?: number): number[];
 /** Bake multi-bounce indirect lighting + direct sky visibility into static scene vertices (lazy-loaded). */
 export declare function bakeLighting(scene: GelatinScene | RenderSceneInput, opts?: BakeLightingOptions): Promise<BakedLightingResult>;
-/** Unpack a `BakedLightingResult` into `mesh.attributes` & `material.vertexIrradiance`. */
+/** Bake per-vertex `sceneAO`, `contactProximity`, and `rainShelter` surface masks into `mesh.surfaceMasks` (lazy-loaded). */
+export declare function bakeSurfaceMasks(scene: GelatinScene | RenderSceneInput, opts?: BakeSurfaceMasksOptions): Promise<BakedSurfaceMasksResult>;
+/** Unpack a `BakedLightingResult` into `mesh.attributes` & `material.vertexIrradiance` (and `mesh.surfaceMasks` when present). */
 export declare function applyBakedLighting(scene: GelatinScene | RenderSceneInput, baked: BakedLightingResult, opts?: BakedSunLayerOptions): AppliedBakedLightingResult;
+/** Apply baked surface masks (`mesh.surfaceMasks`) without modifying `mesh.attributes` or enabling `vertexIrradiance`. */
+export declare function applySurfaceMasks(scene: GelatinScene | RenderSceneInput, baked: BakedSurfaceMasksResult | BakedLightingResult, opts?: BakedSunLayerOptions): AppliedBakedLightingResult;
 /** Switch or blend baked sun-bounce layers on a scene without re-baking. */
 export declare function setBakedSunLayer(scene: GelatinScene | RenderSceneInput, bakedOrOpts?: BakedLightingResult | BakedSunLayerOptions, opts?: BakedSunLayerOptions): AppliedBakedLightingResult;

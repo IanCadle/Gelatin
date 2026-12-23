@@ -833,10 +833,10 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     const camMask = (passOpts?.layerMask ?? this._activeLayerMask ?? 1) >>> 0;
     const filterL = Boolean(w.hasCustomLayers || camMask !== 1);
     const getG3 = !isShadow && !isPick ? (l) => this._getGroup3ForLayout(l) : null;
-    let pipe = null, skinned = null, calls = 0, vbBound = false, curIdxFmt = null, ribSlot = 0, ptSlot = 0, spSlot = 0;
+    let pipe = null, skinned = null, calls = 0, vbBound = false, curIdxFmt = null, maskSlot = -1, ribSlot = 0, ptSlot = 0, spSlot = 0;
     const ex = this._asideExclude, inB = Boolean(passOpts?.isBundle);
     const specialize = this.opts.gpuCull === 'bounds' && !dr && !isShadow && !isPick && !inB && !this._oceanIfft;
-    const rst = () => { pipe = skinned = curIdxFmt = null; vbBound = false; };
+    const rst = () => { pipe = skinned = curIdxFmt = null; vbBound = false; maskSlot = -1; };
     for (const it of items) {
       if (!it.n || (filterL && (((it.layerMask ?? 1) & camMask) === 0))) continue;
       if (!inB && it.n === 1 && it.r?.visible === false) continue;
@@ -864,7 +864,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
       const idxFmt = it.mesh.indexFormat ?? 'uint32';
       if (idxFmt !== curIdxFmt) { curIdxFmt = idxFmt; pass.setIndexBuffer(idxFmt === 'uint16' ? w.indexBuffer16 : w.indexBuffer, idxFmt); }
       if (it.sk !== skinned) {
-        skinned = it.sk;
+        skinned = it.sk; maskSlot = -1;
         if (skinned) { pass.setVertexBuffer(1, w.skinBuffer); pass.setVertexBuffer(2, w.extraBuffer); }
         else { pass.setVertexBuffer(1, w.extraBuffer); pass.setBindGroup(1, this._bg.mi); }
       }
@@ -887,6 +887,10 @@ export class WebGpuCinemaRenderer extends SceneEdits {
           continue;
         }
         if (made !== pipe) { pipe = made; pass.setPipeline(made); }
+        if (this._pipes.needsSurfaceMasks?.(made)) {
+          const msSlot = skinned ? 3 : 2;
+          if (maskSlot !== msSlot) { pass.setVertexBuffer(msSlot, w.ensureSurfaceMasksBuffer()); maskSlot = msSlot; }
+        }
         if (customState && look.stencil && dsFmt === 'depth24plus-stencil8') {
           pass.setStencilReference?.((look.stencil.reference ?? 0) & 0xff);
           if (!passOpts?.isTransparent && look.stencil.writeMask) this._opaqueStencilMask |= (look.stencil.writeMask & 0xff);
@@ -1284,6 +1288,33 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     });
     if (opts?.apply !== false && !this.disposed && !this.deviceLost) {
       await this.setScene(scene);
+    }
+    return result;
+  }
+
+  /** Lazy-loaded static surface masks baker (`sceneAO`, `contactProximity`, `rainShelter`; 0 KB cold-boot impact). */
+  async bakeSurfaceMasks(opts = {}) {
+    if (this.disposed) return null;
+    const scene = opts?.scene ?? this._sourceScene ?? null;
+    if (!scene) throw new Error('renderer.bakeSurfaceMasks: call setScene() first or pass { scene }.');
+    const mod = await import('../bake/lighting.mjs');
+    const backend = opts?.backend ?? (this.device && !this.deviceLost ? 'gpu' : 'cpu');
+    const result = await mod.bakeSurfaceMasks(scene, {
+      ...opts,
+      backend,
+      device: opts?.device ?? this.device,
+    });
+    if (opts?.apply !== false && !this.disposed && !this.deviceLost) {
+      let needReload = Boolean(result?.clonedMeshes);
+      if (!needReload && Array.isArray(result?.entries)) {
+        for (let i = 0; i < result.entries.length; i++) {
+          const e = result.entries[i], obj = scene.objects?.[e.objectIndex];
+          if (obj?.id && obj.mesh?.surfaceMasks) {
+            if (!this.updateMeshVertices(obj.id, { surfaceMasks: obj.mesh.surfaceMasks })) { needReload = true; break; }
+          }
+        }
+      }
+      if (needReload) await this.setScene(scene);
     }
     return result;
   }

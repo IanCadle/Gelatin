@@ -20,7 +20,7 @@ import type {
   GPUTexture, GPUTextureView, GPUVertexBufferLayout,
 } from './webgpu.js';
 import type { FloatingOrigin64 } from './world.js';
-import type { AppliedBakedLightingResult, BakedLightingResult, BakedSunLayerOptions, BakeLightingOptions } from './bake.js';
+import type { AppliedBakedLightingResult, BakedLightingResult, BakedSurfaceMasksResult, BakedSunLayerOptions, BakeLightingOptions, BakeSurfaceMasksOptions } from './bake.js';
 
 export type AOVModeName =
   | 'beauty'
@@ -979,6 +979,7 @@ export interface MeshVertexPatch {
   col?: Float32Array | Uint8Array | ArrayLike<number>;
   tangents?: Float32Array | ArrayLike<number>;
   sizes?: Float32Array | ArrayLike<number>;
+  surfaceMasks?: Uint8Array | Float32Array | ArrayLike<number>;
 }
 
 export interface UpdateMeshVerticesOptions {
@@ -1592,6 +1593,8 @@ export declare class WebGpuCinemaRenderer {
   runGpuBenchmark(frames?: number, camera?: RenderCameraInput | null): Promise<GpuBenchmarkResult>;
   /** Lazy-loaded static multi-bounce vertex radiosity baker (GPU compute or CPU; 0 KB cold-boot impact). */
   bakeLighting(opts?: BakeLightingOptions): Promise<BakedLightingResult | null>;
+  /** Lazy-loaded static surface masks baker (`sceneAO`, `contactProximity`, `rainShelter`; 0 KB cold-boot impact). */
+  bakeSurfaceMasks(opts?: BakeSurfaceMasksOptions): Promise<BakedSurfaceMasksResult | null>;
   /** Switch or blend baked sun-bounce layers in-place on GPU without re-baking. */
   setBakedSunLayer(opts?: BakedSunLayerOptions): Promise<AppliedBakedLightingResult | null>;
   dispose(): void;

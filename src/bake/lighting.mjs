@@ -19,6 +19,8 @@ import {
 } from '../core/index.mjs';
 import {
   applyBakedLightingSync,
+  applySurfaceMasksSync,
+  BAKED_LIGHTING_FLAG_VERTEX_MASKS,
   cloneMeshForBake,
   computeSunLayerWeights,
   normalizeDir3,
@@ -643,14 +645,18 @@ fn bake_cosine_hemi(n: vec3<f32>, u1: f32, u2: f32) -> vec3<f32> {
   return bake_safe_norm(t * (r * cos(phi)) + b * (r * sin(phi)) + n * z, n);
 }
 
-fn bake_hit_world_normal(hit: CwbvhRayHit, rayDir: vec3<f32>) -> vec3<f32> {
+fn bake_hit_outward_normal(hit: CwbvhRayHit) -> vec3<f32> {
   let i0 = indices[hit.triIndex * 3u];
   let i1 = indices[hit.triIndex * 3u + 1u];
   let i2 = indices[hit.triIndex * 3u + 2u];
   let w0 = 1.0 - hit.u - hit.v;
   let ln = vertices[i0].normal * w0 + vertices[i1].normal * hit.u + vertices[i2].normal * hit.v;
   let inst = tlasInstances[min(hit.instanceIndex, max(arrayLength(&tlasInstances), 1u) - 1u)];
-  var wn = bake_safe_norm(inst.invRow0.xyz * ln.x + inst.invRow1.xyz * ln.y + inst.invRow2.xyz * ln.z, vec3<f32>(0.0, 1.0, 0.0));
+  return bake_safe_norm(inst.invRow0.xyz * ln.x + inst.invRow1.xyz * ln.y + inst.invRow2.xyz * ln.z, vec3<f32>(0.0, 1.0, 0.0));
+}
+
+fn bake_hit_world_normal(hit: CwbvhRayHit, rayDir: vec3<f32>) -> vec3<f32> {
+  var wn = bake_hit_outward_normal(hit);
   if (dot(wn, rayDir) > 0.0) { wn = -wn; }
   return wn;
 }
@@ -825,6 +831,122 @@ fn cs_bake_lighting(@builtin(global_invocation_id) gid: vec3<u32>) {
     bakeWork[slot] = vec4<f32>(prevSun.xyz + sunSum[si], 0.0);
   }
 }
+
+@compute @workgroup_size(64, 1, 1)
+fn cs_bake_masks(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let idx = gid.x;
+  let targetCount = u_bake.counts.x;
+  if (idx >= targetCount) { return; }
+
+  let stride = u_bake.strideInfo.x;
+  let base = idx * stride;
+  let orig = bakeWork[base].xyz;
+  let N = bake_safe_norm(bakeWork[base + 1u].xyz, vec3<f32>(0.0, 1.0, 0.0));
+  let instCount = u_bake.counts.y;
+  let aoSamples = max(u_bake.counts.z, 1u);
+  let rainSamples = max(u_bake.counts.w, 1u);
+  let contactSamples = max(u_bake.params.x, 16u);
+  let passFlags = u_bake.params.y;
+  let seed = u_bake.params.w;
+  let aoRadius = max(u_bake.biasParams.y, 0.05);
+  let maxContactDist = max(u_bake.biasParams.z, 0.05);
+  let rainCosMax = clamp(u_bake.biasParams.w, 0.05, 1.0);
+  let rainDir = bake_safe_norm(u_bake.sunColor.xyz, vec3<f32>(0.0, 1.0, 0.0));
+
+  var rngState: u32 = (idx * 2654435761u + seed * 2246822519u + 1u) | 1u;
+  let rotA1 = pcg_next(&rngState);
+  let rotA2 = pcg_next(&rngState);
+  let rotR1 = pcg_next(&rngState);
+  let rotR2 = pcg_next(&rngState);
+  let rotC1 = pcg_next(&rngState);
+  let rotC2 = pcg_next(&rngState);
+
+  var outVal = bakeWork[base + 2u];
+
+  if ((passFlags & 1u) != 0u) {
+    var aoOcc = 0.0;
+    let aoFadeStart = aoRadius * 0.6;
+    for (var s: u32 = 0u; s < aoSamples; s = s + 1u) {
+      let u1 = fract((f32(s) + 0.5) / f32(aoSamples) + rotA1);
+      let u2 = fract(f32(s) * 0.61803398875 + rotA2);
+      let rd = bake_cosine_hemi(N, u1, u2);
+      let hit = tlas_trace_scene(orig, rd, aoRadius, instCount, false);
+      if (hit.hit != 0u) {
+        aoOcc = aoOcc + (1.0 - smoothstep(aoFadeStart, aoRadius, hit.t));
+      }
+    }
+    outVal.x = clamp(1.0 - aoOcc / f32(aoSamples), 0.0, 1.0);
+
+    let rUp = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(rainDir.y) > 0.92);
+    let rT = bake_safe_norm(cross(rUp, rainDir), vec3<f32>(1.0, 0.0, 0.0));
+    let rB = cross(rainDir, rT);
+    var rainBlocked = 0.0;
+    for (var s: u32 = 0u; s < rainSamples; s = s + 1u) {
+      let u1 = fract((f32(s) + 0.5) / f32(rainSamples) + rotR1);
+      let u2 = fract(f32(s) * 0.61803398875 + rotR2);
+      let cosTh = mix(rainCosMax, 1.0, u1);
+      let sinTh = sqrt(max(0.0, 1.0 - cosTh * cosTh));
+      let phi = TWO_PI * u2;
+      let rd = bake_safe_norm(rT * (sinTh * cos(phi)) + rB * (sinTh * sin(phi)) + rainDir * cosTh, rainDir);
+      if (dot(rd, N) <= 0.0) {
+        rainBlocked = rainBlocked + 1.0;
+      } else {
+        let occ = tlas_trace_scene(orig, rd, 1e18, instCount, true);
+        if (occ.hit != 0u) {
+          rainBlocked = rainBlocked + 1.0;
+        }
+      }
+    }
+    outVal.z = clamp(rainBlocked / f32(rainSamples), 0.0, 1.0);
+  }
+
+  if ((passFlags & 2u) != 0u) {
+    let nUp = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(N.y) > 0.92);
+    let nT = bake_safe_norm(cross(nUp, N), vec3<f32>(1.0, 0.0, 0.0));
+    let nB = cross(N, nT);
+    let nRing = max(16u, contactSamples >> 1u);
+    let nHemi = select(0u, contactSamples - nRing, contactSamples > nRing);
+    var minDist = maxContactDist;
+    var backHits: u32 = 0u;
+    var totalRays: u32 = 0u;
+
+    for (var s: u32 = 0u; s < nRing; s = s + 1u) {
+      let phi = TWO_PI * fract((f32(s) + 0.5) / f32(nRing) + rotC1);
+      let sinEl = mix(0.04, 0.16, fract(f32(s) * 0.61803398875 + rotC2));
+      let cosEl = sqrt(max(0.0, 1.0 - sinEl * sinEl));
+      let rd = bake_safe_norm(nT * (cosEl * cos(phi)) + nB * (cosEl * sin(phi)) + N * sinEl, N);
+      let hit = tlas_trace_scene(orig, rd, maxContactDist, instCount, false);
+      totalRays = totalRays + 1u;
+      if (hit.hit != 0u) {
+        if (hit.t < minDist) { minDist = hit.t; }
+        let outN = bake_hit_outward_normal(hit);
+        if (dot(rd, outN) > 0.0) { backHits = backHits + 1u; }
+      }
+    }
+    for (var s: u32 = 0u; s < nHemi; s = s + 1u) {
+      let u1 = fract((f32(s) + 0.5) / f32(max(nHemi, 1u)) + rotC2);
+      let u2 = fract(f32(s) * 0.61803398875 + rotC1);
+      let cosTh = mix(0.16, 1.0, u1);
+      let sinTh = sqrt(max(0.0, 1.0 - cosTh * cosTh));
+      let phi = TWO_PI * u2;
+      let rd = bake_safe_norm(nT * (sinTh * cos(phi)) + nB * (sinTh * sin(phi)) + N * cosTh, N);
+      let hit = tlas_trace_scene(orig, rd, maxContactDist, instCount, false);
+      totalRays = totalRays + 1u;
+      if (hit.hit != 0u) {
+        if (hit.t < minDist) { minDist = hit.t; }
+        let outN = bake_hit_outward_normal(hit);
+        if (dot(rd, outN) > 0.0) { backHits = backHits + 1u; }
+      }
+    }
+    if (totalRays > 0u && f32(backHits) >= f32(totalRays) * 0.85) {
+      minDist = 0.0;
+    }
+    outVal.y = clamp(minDist / maxContactDist, 0.0, 1.0);
+  }
+
+  outVal.w = 1.0;
+  bakeWork[base + 2u] = outVal;
+}
 `;
 
 // ============================================================================
@@ -860,17 +982,55 @@ function isObjectDynamic(obj) {
   return false;
 }
 
-function resolveObjMaterialLook(scene, obj) {
+function resolveObjRawMaterial(scene, obj) {
   let desc = obj?.material;
   if (Array.isArray(desc)) desc = desc[0];
   if ((!desc || typeof desc !== 'object') && Array.isArray(scene?.materials)) {
     if (typeof obj?.materialIndex === 'number' && scene.materials[obj.materialIndex]) {
       desc = scene.materials[obj.materialIndex];
     } else if (typeof desc === 'string') {
-      desc = scene.materials.find((m) => m && (m.id === desc || m.name === desc)) ?? {};
+      desc = scene.materials.find((m) => m && (m.id === desc || m.name === desc)) ?? null;
     }
   }
-  return normalizeMaterial(desc && typeof desc === 'object' ? desc : {});
+  return desc && typeof desc === 'object' ? desc : null;
+}
+
+function resolveObjMaterialLook(scene, obj) {
+  let desc = resolveObjRawMaterial(scene, obj);
+  if (desc && 'contactOccluder' in desc) {
+    const clean = { ...desc };
+    delete clean.contactOccluder;
+    desc = clean;
+  }
+  return normalizeMaterial(desc ?? {});
+}
+
+function isSolidContactOccluder(scene, obj) {
+  if (isObjectDynamic(obj)) return false;
+  if (obj.contactOccluder === false || obj.isPlant === true || obj.isFoliage === true) return false;
+  if (
+    obj.layer === 'water'
+    || obj.layer === 'glass'
+    || obj.layer === 'blend'
+    || obj.layer === 'wboit'
+    || obj.layer === 'overlay'
+    || obj.layer === 'shadow-catcher'
+  ) return false;
+  const rawMat = resolveObjRawMaterial(scene, obj);
+  if (rawMat?.contactOccluder === false) return false;
+  const look = resolveObjMaterialLook(scene, obj);
+  if (
+    look.unlit
+    || look.alphaCutoff > 1e-3
+    || look.wind > 1e-3
+    || look.leafLighting
+    || look.scatterCollapse
+    || look.transmission > 0.1
+    || look.opacity < 0.99
+  ) {
+    return false;
+  }
+  return true;
 }
 
 function canReceiveBakedLighting(scene, obj) {
@@ -2041,7 +2201,7 @@ export async function bakeLighting(scene, opts = {}) {
 
   const result = {
     version: 1,
-    flags: sunDirections.length > 0 ? 1 : 0,
+    flags: (sunDirections.length > 0 ? 1 : 0) | (opts.masks ? BAKED_LIGHTING_FLAG_VERTEX_MASKS : 0),
     backend: useGpu ? 'gpu' : 'cpu',
     samples,
     bounces,
@@ -2050,6 +2210,31 @@ export async function bakeLighting(scene, opts = {}) {
     activeSunWeights,
     entries,
   };
+
+  if (opts.masks) {
+    const maskOpts = typeof opts.masks === 'object' && opts.masks !== null ? opts.masks : {};
+    const maskRes = await bakeSurfaceMasks(scene, {
+      ...maskOpts,
+      backend: maskOpts.backend ?? backendReq,
+      device: maskOpts.device ?? device,
+      samples: maskOpts.samples ?? Math.min(samples, 64),
+      denoise: maskOpts.denoise ?? doDenoise,
+      denoisePasses: maskOpts.denoisePasses ?? denoisePasses,
+      region: maskOpts.region ?? region,
+      cloneSharedMeshes: false,
+      seed: maskOpts.seed ?? seed,
+      signal,
+      apply: shouldApply,
+    });
+    const byIdx = new Map();
+    for (let i = 0; i < (maskRes?.entries?.length ?? 0); i++) {
+      byIdx.set(maskRes.entries[i].objectIndex, maskRes.entries[i].vertexMasks);
+    }
+    for (let i = 0; i < entries.length; i++) {
+      const vm = byIdx.get(entries[i].objectIndex);
+      if (vm) entries[i].vertexMasks = vm;
+    }
+  }
 
   if (shouldApply) {
     applyBakedLightingSync(scene, result, { sunWeights: activeSunWeights });
@@ -2060,4 +2245,727 @@ export async function bakeLighting(scene, opts = {}) {
   return result;
 }
 
-export { applyBakedLightingSync as applyBakedLighting, setBakedSunLayerSync as setBakedSunLayer };
+// ============================================================================
+// Surface Masks Baker (`sceneAO`, `contactProximity`, `rainShelter`)
+// ============================================================================
+
+function smoothstep01(edge0, edge1, x) {
+  const t = clamp((x - edge0) / Math.max(edge1 - edge0, 1e-6), 0, 1);
+  return t * t * (3 - 2 * t);
+}
+
+function buildTangentBasis(nx, ny, nz) {
+  const ux = Math.abs(ny) > 0.92 ? 1 : 0;
+  const uy = Math.abs(ny) > 0.92 ? 0 : 1;
+  let tx = uy * nz;
+  let ty = -ux * nz;
+  let tz = ux * ny - uy * nx;
+  const tl = Math.hypot(tx, ty, tz) || 1;
+  tx /= tl; ty /= tl; tz /= tl;
+  const bx = ny * tz - nz * ty;
+  const by = nz * tx - nx * tz;
+  const bz = nx * ty - ny * tx;
+  return [tx, ty, tz, bx, by, bz];
+}
+
+/** Surface-aware bilateral denoiser for per-vertex `[sceneAO, contactProximity, rainShelter]` masks. */
+export function denoiseSurfaceMasks(positions, normals, indices, masksF32, opts = {}) {
+  const vc = Math.floor((positions?.length ?? 0) / 3);
+  if (vc <= 1 || !masksF32) return masksF32;
+  const passes = Math.max(0, (opts.passes ?? 2) | 0);
+  if (passes === 0) return masksF32;
+
+  const normalCosMin = opts.normalCosMin ?? 0.90;
+  const denoiseContact = Boolean(opts.denoiseContact);
+  const adjSets = Array.from({ length: vc }, () => new Set());
+  const triCount = indices ? ((indices.length / 3) | 0) : ((vc / 3) | 0);
+  for (let t = 0; t < triCount; t++) {
+    const a = indices ? indices[t * 3] : t * 3;
+    const b = indices ? indices[t * 3 + 1] : t * 3 + 1;
+    const c = indices ? indices[t * 3 + 2] : t * 3 + 2;
+    if (a >= vc || b >= vc || c >= vc) continue;
+    adjSets[a].add(b); adjSets[a].add(c);
+    adjSets[b].add(a); adjSets[b].add(c);
+    adjSets[c].add(a); adjSets[c].add(b);
+  }
+  const adj = adjSets.map((s) => Array.from(s));
+  const avgEdge = new Float32Array(vc);
+  for (let i = 0; i < vc; i++) {
+    const nbs = adj[i];
+    if (nbs.length === 0) { avgEdge[i] = 1; continue; }
+    let sum = 0;
+    const ix = positions[i * 3], iy = positions[i * 3 + 1], iz = positions[i * 3 + 2];
+    for (let k = 0; k < nbs.length; k++) {
+      const j = nbs[k];
+      sum += Math.hypot(positions[j * 3] - ix, positions[j * 3 + 1] - iy, positions[j * 3 + 2] - iz);
+    }
+    avgEdge[i] = Math.max(sum / nbs.length, 1e-4);
+  }
+
+  let cur = new Float32Array(masksF32);
+  let nxt = new Float32Array(vc * 3);
+  for (let p = 0; p < passes; p++) {
+    for (let i = 0; i < vc; i++) {
+      const nbs = adj[i], i3 = i * 3;
+      const px = positions[i3], py = positions[i3 + 1], pz = positions[i3 + 2];
+      const nx = normals[i3], ny = normals[i3 + 1], nz = normals[i3 + 2];
+      const ao0 = cur[i3], cp0 = cur[i3 + 1], rs0 = cur[i3 + 2];
+      const sigmaSp = Math.max(avgEdge[i] * 1.15, 1e-4);
+      const invSp2 = 1 / (2 * sigmaSp * sigmaSp);
+      const sigmaPl = Math.max(avgEdge[i] * 0.08, 0.01);
+      const invPl2 = 1 / (sigmaPl * sigmaPl);
+
+      let wAoSum = 1, aoSum = ao0;
+      let wRsSum = 1, rsSum = rs0;
+      let wCpSum = 1, cpSum = cp0;
+
+      for (let k = 0; k < nbs.length; k++) {
+        const j = nbs[k], j3 = j * 3;
+        const nDot = nx * normals[j3] + ny * normals[j3 + 1] + nz * normals[j3 + 2];
+        if (nDot < normalCosMin) continue;
+        const dx = positions[j3] - px, dy = positions[j3 + 1] - py, dz = positions[j3 + 2] - pz;
+        const dist2 = dx * dx + dy * dy + dz * dz;
+        const planeD = Math.abs(dx * nx + dy * ny + dz * nz);
+        if (planeD > sigmaPl * 3.0) continue;
+        const wSp = Math.exp(-dist2 * invSp2 - planeD * planeD * invPl2);
+        if (wSp <= 1e-5) continue;
+
+        const dAo = cur[j3] - ao0;
+        const wAo = wSp * Math.exp(-(dAo * dAo) / 0.04);
+        wAoSum += wAo; aoSum += cur[j3] * wAo;
+
+        const dRs = cur[j3 + 2] - rs0;
+        const wRs = wSp * Math.exp(-(dRs * dRs) / 0.04);
+        wRsSum += wRs; rsSum += cur[j3 + 2] * wRs;
+
+        if (denoiseContact) {
+          const dCp = cur[j3 + 1] - cp0;
+          const wCp = wSp * Math.exp(-(dCp * dCp) / 0.015);
+          wCpSum += wCp; cpSum += cur[j3 + 1] * wCp;
+        }
+      }
+      nxt[i3] = clamp(aoSum / wAoSum, 0, 1);
+      nxt[i3 + 1] = denoiseContact ? clamp(cpSum / wCpSum, 0, 1) : cp0;
+      nxt[i3 + 2] = clamp(rsSum / wRsSum, 0, 1);
+    }
+    const tmp = cur; cur = nxt; nxt = tmp;
+  }
+  return cur;
+}
+
+async function runCpuMasksBake({
+  packedScene,
+  contactPackedScene,
+  traceRay,
+  targets,
+  aoSamples,
+  rainSamples,
+  contactSamples,
+  aoRadius,
+  maxContactDist,
+  rainDir,
+  rainCosMax,
+  seed,
+  onProgress,
+  signal,
+}) {
+  const totalVerts = targets.reduce((acc, t) => acc + t.vertexCount, 0);
+  const aoFadeStart = aoRadius * 0.6;
+  const [rTx, rTy, rTz, rBx, rBy, rBz] = buildTangentBasis(rainDir[0], rainDir[1], rainDir[2]);
+  const nRing = Math.max(16, contactSamples >> 1);
+  const nHemi = Math.max(0, contactSamples - nRing);
+
+  let doneVerts = 0;
+  let lastReport = 0;
+  const report = (force = false) => {
+    if (!onProgress) return;
+    if (!force && doneVerts - lastReport < Math.max(16, Math.floor(totalVerts / 16))) return;
+    lastReport = doneVerts;
+    onProgress({
+      phase: 'trace',
+      completedVertices: doneVerts,
+      totalVertices: totalVerts,
+      fraction: totalVerts > 0 ? Math.min(0.95, (doneVerts / totalVerts) * 0.95) : 0.95,
+    });
+  };
+  report(true);
+
+  const rawResults = [];
+  for (let ti = 0; ti < targets.length; ti++) {
+    const tgt = targets[ti];
+    const vc = tgt.vertexCount;
+    const masksF32 = new Float32Array(vc * 3);
+
+    for (let v = 0; v < vc; v++) {
+      if ((v & 15) === 0) checkAborted(signal);
+      const p3 = v * 3;
+      const orig = [tgt.rayOrig[p3], tgt.rayOrig[p3 + 1], tgt.rayOrig[p3 + 2]];
+      const nx = tgt.worldNorm[p3], ny = tgt.worldNorm[p3 + 1], nz = tgt.worldNorm[p3 + 2];
+
+      const rng = makeRng(((ti + 1) * 73856093) ^ ((v + 1) * 19349663) ^ (seed * 83492791));
+      const rotA1 = rng(), rotA2 = rng();
+      const rotR1 = rng(), rotR2 = rng();
+      const rotC1 = rng(), rotC2 = rng();
+
+      // 1. sceneAO: cosine-weighted upper-hemisphere occlusion within aoRadius
+      let aoOcc = 0;
+      for (let s = 0; s < aoSamples; s++) {
+        const u1 = ((s + 0.5) / aoSamples + rotA1) % 1;
+        const u2 = (s * 0.6180339887498949 + rotA2) % 1;
+        const rd = cosineHemiDir(nx, ny, nz, u1, u2);
+        const hit = traceRay(packedScene, orig, rd, aoRadius, false);
+        if (hit.hit) aoOcc += 1 - smoothstep01(aoFadeStart, aoRadius, hit.t);
+      }
+      const sceneAO = clamp(1 - aoOcc / aoSamples, 0, 1);
+
+      // 2. rainShelter: upward cone around rainDir
+      let rainBlocked = 0;
+      for (let s = 0; s < rainSamples; s++) {
+        const u1 = ((s + 0.5) / rainSamples + rotR1) % 1;
+        const u2 = (s * 0.6180339887498949 + rotR2) % 1;
+        const cosTh = rainCosMax + (1 - rainCosMax) * u1;
+        const sinTh = Math.sqrt(Math.max(0, 1 - cosTh * cosTh));
+        const phi = TWO_PI * u2;
+        const cp = Math.cos(phi), sp = Math.sin(phi);
+        let dx = rTx * (sinTh * cp) + rBx * (sinTh * sp) + rainDir[0] * cosTh;
+        let dy = rTy * (sinTh * cp) + rBy * (sinTh * sp) + rainDir[1] * cosTh;
+        let dz = rTz * (sinTh * cp) + rBz * (sinTh * sp) + rainDir[2] * cosTh;
+        const dl = Math.hypot(dx, dy, dz) || 1;
+        dx /= dl; dy /= dl; dz /= dl;
+        if (dx * nx + dy * ny + dz * nz <= 0) {
+          rainBlocked++;
+        } else {
+          const occ = traceRay(packedScene, orig, [dx, dy, dz], 1e18, true);
+          if (occ.hit) rainBlocked++;
+        }
+      }
+      const rainShelter = clamp(rainBlocked / rainSamples, 0, 1);
+
+      // 3. contactProximity: short solid-only rays (low-elevation grazing ring + upper hemisphere)
+      let minDist = maxContactDist;
+      let backHits = 0;
+      let totalRays = 0;
+      if (contactPackedScene && contactPackedScene.instanceCount > 0) {
+        const [nTx, nTy, nTz, nBx, nBy, nBz] = buildTangentBasis(nx, ny, nz);
+        for (let s = 0; s < nRing; s++) {
+          const phi = TWO_PI * (((s + 0.5) / nRing + rotC1) % 1);
+          const sinEl = 0.04 + 0.12 * ((s * 0.6180339887498949 + rotC2) % 1);
+          const cosEl = Math.sqrt(Math.max(0, 1 - sinEl * sinEl));
+          const cp = Math.cos(phi), sp = Math.sin(phi);
+          let dx = nTx * (cosEl * cp) + nBx * (cosEl * sp) + nx * sinEl;
+          let dy = nTy * (cosEl * cp) + nBy * (cosEl * sp) + ny * sinEl;
+          let dz = nTz * (cosEl * cp) + nBz * (cosEl * sp) + nz * sinEl;
+          const dl = Math.hypot(dx, dy, dz) || 1;
+          dx /= dl; dy /= dl; dz /= dl;
+          const hit = traceRay(contactPackedScene, orig, [dx, dy, dz], maxContactDist, false);
+          totalRays++;
+          if (hit.hit) {
+            if (hit.t < minDist) minDist = hit.t;
+            if (hit.normal[0] * dx + hit.normal[1] * dy + hit.normal[2] * dz > 0) backHits++;
+          }
+        }
+        for (let s = 0; s < nHemi; s++) {
+          const u1 = ((s + 0.5) / nHemi + rotC2) % 1;
+          const u2 = (s * 0.6180339887498949 + rotC1) % 1;
+          const cosTh = 0.16 + 0.84 * u1;
+          const sinTh = Math.sqrt(Math.max(0, 1 - cosTh * cosTh));
+          const phi = TWO_PI * u2;
+          const cp = Math.cos(phi), sp = Math.sin(phi);
+          let dx = nTx * (sinTh * cp) + nBx * (sinTh * sp) + nx * cosTh;
+          let dy = nTy * (sinTh * cp) + nBy * (sinTh * sp) + ny * cosTh;
+          let dz = nTz * (sinTh * cp) + nBz * (sinTh * sp) + nz * cosTh;
+          const dl = Math.hypot(dx, dy, dz) || 1;
+          dx /= dl; dy /= dl; dz /= dl;
+          const hit = traceRay(contactPackedScene, orig, [dx, dy, dz], maxContactDist, false);
+          totalRays++;
+          if (hit.hit) {
+            if (hit.t < minDist) minDist = hit.t;
+            if (hit.normal[0] * dx + hit.normal[1] * dy + hit.normal[2] * dz > 0) backHits++;
+          }
+        }
+        if (totalRays > 0 && backHits >= totalRays * 0.85) minDist = 0;
+      }
+      const contactProximity = clamp(minDist / maxContactDist, 0, 1);
+
+      masksF32[p3] = sceneAO;
+      masksF32[p3 + 1] = contactProximity;
+      masksF32[p3 + 2] = rainShelter;
+
+      doneVerts++;
+      report(false);
+    }
+    rawResults.push({ tgt, masksF32 });
+  }
+  return rawResults;
+}
+
+async function runGpuMasksBake({
+  device,
+  packedScene,
+  contactPackedScene,
+  targets,
+  aoSamples,
+  rainSamples,
+  contactSamples,
+  aoRadius,
+  maxContactDist,
+  rainDir,
+  rainCosMax,
+  rayBias,
+  seed,
+  onProgress,
+  signal,
+}) {
+  checkGpuBakeLimits(device);
+  checkAborted(signal);
+
+  const totalVerts = targets.reduce((acc, t) => acc + t.vertexCount, 0);
+  const workStrideVec4 = 3;
+  const workFloats = Math.max(workStrideVec4 * 4, totalVerts * workStrideVec4 * 4);
+  const workData = new Float32Array(workFloats);
+  let cursor = 0;
+  for (let ti = 0; ti < targets.length; ti++) {
+    const tgt = targets[ti];
+    for (let v = 0; v < tgt.vertexCount; v++) {
+      const base = cursor * workStrideVec4 * 4;
+      const p3 = v * 3;
+      workData[base] = tgt.rayOrig[p3];
+      workData[base + 1] = tgt.rayOrig[p3 + 1];
+      workData[base + 2] = tgt.rayOrig[p3 + 2];
+      workData[base + 3] = rayBias;
+      workData[base + 4] = tgt.worldNorm[p3];
+      workData[base + 5] = tgt.worldNorm[p3 + 1];
+      workData[base + 6] = tgt.worldNorm[p3 + 2];
+      workData[base + 7] = 0;
+      workData[base + 8] = 1.0;
+      workData[base + 9] = 1.0;
+      workData[base + 10] = 0.0;
+      workData[base + 11] = 1.0;
+      cursor++;
+    }
+  }
+
+  const sameScene = contactPackedScene === packedScene;
+  const gpuScene = packedScene.uploadToGpu(device);
+  const gpuContact = sameScene ? gpuScene : (contactPackedScene && contactPackedScene.instanceCount > 0 ? contactPackedScene.uploadToGpu(device) : null);
+
+  const C = GPUShaderStage.COMPUTE;
+  const bgl0 = device.createBindGroupLayout({
+    label: 'bake-masks-scene-bgl',
+    entries: [
+      { binding: 0, visibility: C, buffer: { type: 'read-only-storage' } },
+      { binding: 1, visibility: C, buffer: { type: 'read-only-storage' } },
+      { binding: 2, visibility: C, buffer: { type: 'read-only-storage' } },
+      { binding: 3, visibility: C, buffer: { type: 'read-only-storage' } },
+      { binding: 4, visibility: C, buffer: { type: 'read-only-storage' } },
+      { binding: 5, visibility: C, buffer: { type: 'read-only-storage' } },
+      { binding: 6, visibility: C, buffer: { type: 'read-only-storage' } },
+    ],
+  });
+  const bgl1 = device.createBindGroupLayout({
+    label: 'bake-masks-work-bgl',
+    entries: [
+      { binding: 0, visibility: C, buffer: { type: 'uniform' } },
+      { binding: 1, visibility: C, buffer: { type: 'storage' } },
+      { binding: 2, visibility: C, texture: { sampleType: 'float', viewDimension: '2d-array' } },
+      { binding: 3, visibility: C, texture: { sampleType: 'float', viewDimension: '2d-array' } },
+      { binding: 4, visibility: C, sampler: { type: 'filtering' } },
+      { binding: 5, visibility: C, buffer: { type: 'uniform' } },
+    ],
+  });
+
+  const pipe = device.createComputePipeline({
+    label: 'bake-masks-compute',
+    layout: device.createPipelineLayout({ bindGroupLayouts: [bgl0, bgl1] }),
+    compute: {
+      module: device.createShaderModule({ label: 'bake-masks-wgsl', code: BAKE_LIGHTING_WGSL }),
+      entryPoint: 'cs_bake_masks',
+    },
+  });
+
+  let dummyTex = null;
+  let albedoView = gpuScene.albedoView;
+  let extAlbedoView = gpuScene.extAlbedoView ?? albedoView;
+  let texSampler = gpuScene.texSampler;
+  if (!albedoView) {
+    dummyTex = device.createTexture({
+      label: 'bake-masks-dummy-albedo',
+      size: [1, 1, 1],
+      format: 'rgba8unorm-srgb',
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+    });
+    device.queue.writeTexture({ texture: dummyTex }, new Uint8Array([255, 255, 255, 255]), { bytesPerRow: 4 }, [1, 1, 1]);
+    albedoView = dummyTex.createView({ dimension: '2d-array', baseArrayLayer: 0, arrayLayerCount: 1 });
+    extAlbedoView = albedoView;
+  }
+  if (!texSampler) {
+    texSampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'repeat', addressModeV: 'repeat' });
+  }
+
+  const workByteSize = Math.max(16, workData.byteLength);
+  const workBuf = device.createBuffer({
+    label: 'bake-masks-work',
+    size: workByteSize,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+  });
+  device.queue.writeBuffer(workBuf, 0, workData);
+
+  const uniBytes = (8 + MAX_GPU_SUN_LAYERS_PER_PASS) * 16;
+  const uniBuf = device.createBuffer({
+    label: 'bake-masks-uniforms',
+    size: uniBytes,
+    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+  });
+  const lightsBuf = device.createBuffer({
+    label: 'bake-masks-lights-stub',
+    size: MAX_GPU_STATIC_LIGHTS * 16 * 4,
+    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+  });
+  const readBuf = device.createBuffer({
+    label: 'bake-masks-readback',
+    size: workByteSize,
+    usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+  });
+
+  const makeBg0 = (gs) => device.createBindGroup({
+    layout: bgl0,
+    entries: [
+      { binding: 0, resource: { buffer: gs.vertexBuffer } },
+      { binding: 1, resource: { buffer: gs.indexBuffer } },
+      { binding: 2, resource: { buffer: gs.materialBuffer } },
+      { binding: 3, resource: { buffer: gs.blasNodesBuffer } },
+      { binding: 4, resource: { buffer: gs.blasTriIndicesBuffer } },
+      { binding: 5, resource: { buffer: gs.tlasNodesBuffer } },
+      { binding: 6, resource: { buffer: gs.instancesBuffer } },
+    ],
+  });
+  const bg0Main = makeBg0(gpuScene);
+  const bg0Contact = gpuContact ? (sameScene ? bg0Main : makeBg0(gpuContact)) : null;
+  const bg1 = device.createBindGroup({
+    layout: bgl1,
+    entries: [
+      { binding: 0, resource: { buffer: uniBuf } },
+      { binding: 1, resource: { buffer: workBuf } },
+      { binding: 2, resource: albedoView },
+      { binding: 3, resource: extAlbedoView },
+      { binding: 4, resource: texSampler },
+      { binding: 5, resource: { buffer: lightsBuf } },
+    ],
+  });
+
+  const wgCount = Math.max(1, Math.ceil(totalVerts / 64));
+  const dispatchMaskPass = async (bg0, instCount, passFlags, copyOut) => {
+    const uniArr = new ArrayBuffer(uniBytes);
+    const u32 = new Uint32Array(uniArr);
+    const f32 = new Float32Array(uniArr);
+    u32[0] = totalVerts >>> 0;
+    u32[1] = instCount >>> 0;
+    u32[2] = aoSamples >>> 0;
+    u32[3] = rainSamples >>> 0;
+    u32[4] = contactSamples >>> 0;
+    u32[5] = passFlags >>> 0;
+    u32[6] = 0;
+    u32[7] = seed >>> 0;
+    u32[8] = workStrideVec4 >>> 0;
+    f32[12] = rayBias;
+    f32[13] = aoRadius;
+    f32[14] = maxContactDist;
+    f32[15] = rainCosMax;
+    f32[16] = rainDir[0]; f32[17] = rainDir[1]; f32[18] = rainDir[2]; f32[19] = 0;
+    device.queue.writeBuffer(uniBuf, 0, uniArr);
+
+    const enc = device.createCommandEncoder({ label: 'bake-masks-enc' });
+    const pass = enc.beginComputePass({ label: 'bake-masks-pass' });
+    pass.setPipeline(pipe);
+    pass.setBindGroup(0, bg0);
+    pass.setBindGroup(1, bg1);
+    pass.dispatchWorkgroups(wgCount, 1, 1);
+    pass.end();
+    if (copyOut) enc.copyBufferToBuffer(workBuf, 0, readBuf, 0, workByteSize);
+    device.queue.submit([enc.finish()]);
+    if (typeof device.queue.onSubmittedWorkDone === 'function') {
+      await device.queue.onSubmittedWorkDone();
+    }
+  };
+
+  try {
+    onProgress?.({ phase: 'trace', completedVertices: 0, totalVertices: totalVerts, fraction: 0 });
+    if (sameScene && bg0Contact) {
+      await dispatchMaskPass(bg0Main, packedScene.instanceCount, 3, true);
+    } else if (bg0Contact) {
+      await dispatchMaskPass(bg0Main, packedScene.instanceCount, 1, false);
+      onProgress?.({ phase: 'trace', completedVertices: Math.round(totalVerts * 0.5), totalVertices: totalVerts, fraction: 0.48 });
+      checkAborted(signal);
+      await dispatchMaskPass(bg0Contact, contactPackedScene.instanceCount, 2, true);
+    } else {
+      await dispatchMaskPass(bg0Main, packedScene.instanceCount, 1, true);
+    }
+    onProgress?.({ phase: 'trace', completedVertices: totalVerts, totalVertices: totalVerts, fraction: 0.95 });
+
+    checkAborted(signal);
+    await readBuf.mapAsync(GPUMapMode.READ);
+    const mapped = new Float32Array(readBuf.getMappedRange().slice(0));
+    readBuf.unmap();
+
+    const rawResults = [];
+    let vCur = 0;
+    for (let ti = 0; ti < targets.length; ti++) {
+      const tgt = targets[ti];
+      const vc = tgt.vertexCount;
+      const masksF32 = new Float32Array(vc * 3);
+      for (let v = 0; v < vc; v++) {
+        const base = vCur * workStrideVec4 * 4;
+        const p3 = v * 3;
+        masksF32[p3] = clamp(mapped[base + 8], 0, 1);
+        masksF32[p3 + 1] = clamp(mapped[base + 9], 0, 1);
+        masksF32[p3 + 2] = clamp(mapped[base + 10], 0, 1);
+        vCur++;
+      }
+      rawResults.push({ tgt, masksF32 });
+    }
+    return rawResults;
+  } finally {
+    for (const r of [workBuf, uniBuf, lightsBuf, readBuf, dummyTex]) {
+      try { r?.destroy(); } catch { /* temporary GPU resource already released with device */ }
+    }
+  }
+}
+
+/**
+ * Bake per-vertex `sceneAO`, `contactProximity`, and `rainShelter` surface masks into static scene meshes
+ * (`mesh.surfaceMasks` as compact `Uint8Array(vc * 4)` — zero collision with `mesh.attributes` / `vertexIrradiance`).
+ */
+export async function bakeSurfaceMasks(scene, opts = {}) {
+  const signal = opts.signal ?? null;
+  checkAborted(signal);
+  if (!scene || typeof scene !== 'object') {
+    throw new TypeError('bakeSurfaceMasks: requires a Gelatin scene.');
+  }
+
+  const backendReq = opts.backend ?? 'auto';
+  const device = opts.device ?? null;
+  if (backendReq === 'gpu') checkGpuBakeLimits(device);
+  const useGpu = backendReq === 'gpu' || (backendReq === 'auto' && device != null);
+  if (useGpu) checkGpuBakeLimits(device);
+
+  const samples = Math.max(1, Math.min(2048, (opts.samples ?? 64) | 0));
+  const aoSamples = Math.max(1, Math.min(2048, (opts.aoSamples ?? samples) | 0));
+  const rainSamples = Math.max(1, Math.min(256, (opts.rainSamples ?? Math.min(samples, 32)) | 0));
+  const contactSamples = Math.max(16, Math.min(256, (opts.contactSamples ?? Math.max(32, Math.min(samples, 64))) | 0));
+  const aoRadius = Number.isFinite(opts.aoRadius) ? Math.max(0.05, opts.aoRadius) : 4.0;
+  const maxContactDist = Number.isFinite(opts.maxContactDist) ? Math.max(0.05, opts.maxContactDist) : 1.0;
+  const rainDir = normalizeDir3(opts.rainDir ?? [0, 1, 0], [0, 1, 0]);
+  const rainAngleDeg = Number.isFinite(opts.rainAngleDeg) ? clamp(opts.rainAngleDeg, 0, 85) : 15;
+  const rainCosMax = Math.cos((rainAngleDeg * PI) / 180);
+  const doDenoise = opts.denoise !== false;
+  const denoisePasses = Math.max(0, (opts.denoisePasses ?? 2) | 0);
+  const cloneSharedMeshes = opts.cloneSharedMeshes !== false;
+  const seed = (opts.seed ?? 1337) >>> 0;
+  const region = opts.region ?? null;
+  const onProgress = typeof opts.onProgress === 'function' ? opts.onProgress : null;
+  const shouldApply = opts.apply !== false;
+
+  const objects = Array.isArray(scene.objects) ? scene.objects : [];
+  const meshRefCounts = new Map();
+  for (let i = 0; i < objects.length; i++) {
+    const m = objects[i]?.mesh;
+    if (m) meshRefCounts.set(m, (meshRefCounts.get(m) ?? 0) + 1);
+  }
+
+  const staticSceneObjects = [];
+  const solidContactObjects = [];
+  const targetDescs = [];
+  let sMinX = Infinity, sMinY = Infinity, sMinZ = Infinity;
+  let sMaxX = -Infinity, sMaxY = -Infinity, sMaxZ = -Infinity;
+
+  for (let i = 0; i < objects.length; i++) {
+    const obj = objects[i];
+    if (isObjectDynamic(obj)) continue;
+    staticSceneObjects.push(obj);
+    if (isSolidContactOccluder(scene, obj)) solidContactObjects.push(obj);
+
+    let wm;
+    try {
+      wm = entryTransform(obj, `bakeSurfaceMasks("${obj.id ?? i}")`).matrix;
+    } catch {
+      /* degenerate object transform falls back to identity */
+      wm = mat4.identity();
+    }
+    const localBounds = obj.mesh.bounds ?? computeBounds(obj.mesh.positions);
+    const wb = transformBounds(localBounds, wm);
+    if (wb.min[0] < sMinX) sMinX = wb.min[0]; if (wb.min[1] < sMinY) sMinY = wb.min[1]; if (wb.min[2] < sMinZ) sMinZ = wb.min[2];
+    if (wb.max[0] > sMaxX) sMaxX = wb.max[0]; if (wb.max[1] > sMaxY) sMaxY = wb.max[1]; if (wb.max[2] > sMaxZ) sMaxZ = wb.max[2];
+
+    if (!canReceiveBakedLighting(scene, obj)) continue;
+    if (!aabbIntersectsRegion(wb, region)) continue;
+
+    const shared = (meshRefCounts.get(obj.mesh) ?? 0) > 1;
+    if (shared && !cloneSharedMeshes) {
+      warnOnce(
+        `bakeSurfaceMasks: skipped object "${obj.id ?? i}" because it uses a shared mesh (pass cloneSharedMeshes: true to clone per object).`,
+      );
+      continue;
+    }
+    targetDescs.push({
+      obj,
+      objectIndex: i,
+      objectId: String(obj.id ?? `obj_${i}`),
+      needsMeshClone: shared,
+      worldMatrix: wm,
+      invMatrix: mat4.invert(wm),
+    });
+  }
+
+  if (targetDescs.length === 0) {
+    const empty = {
+      version: 1,
+      flags: BAKED_LIGHTING_FLAG_VERTEX_MASKS,
+      backend: useGpu ? 'gpu' : 'cpu',
+      samples,
+      aoRadius,
+      maxContactDist,
+      rainAngleDeg,
+      clonedMeshes: 0,
+      entries: [],
+    };
+    onProgress?.({ phase: 'done', completedVertices: 0, totalVertices: 0, fraction: 1 });
+    return empty;
+  }
+
+  checkAborted(signal);
+  const sceneDiag = Number.isFinite(sMinX) ? Math.hypot(sMaxX - sMinX, sMaxY - sMinY, sMaxZ - sMinZ) : 10;
+  const rayBias = clamp(sceneDiag * 2e-4, 1e-3, 0.01);
+
+  const sceneBuffersMod = await import('../gpu/scene-buffers.mjs');
+  checkAborted(signal);
+
+  const includeScatterForAo = opts.includeScatter === true;
+  const packedScene = sceneBuffersMod.sceneToBuffers({
+    objects: staticSceneObjects,
+    materials: scene.materials ?? [],
+    scatterLayers: includeScatterForAo ? (scene.scatterLayers ?? []) : [],
+    textures: scene.textures,
+  }, { includeHidden: false, includeScatter: includeScatterForAo });
+
+  // Solid-only contact CWBVH: NEVER includes scatterLayers or cutout/wind/foliage objects!
+  const sameContactScene = !includeScatterForAo && solidContactObjects.length === staticSceneObjects.length;
+  const contactPackedScene = sameContactScene
+    ? packedScene
+    : (solidContactObjects.length > 0
+      ? sceneBuffersMod.sceneToBuffers({
+        objects: solidContactObjects,
+        materials: scene.materials ?? [],
+        scatterLayers: [],
+        textures: scene.textures,
+      }, { includeHidden: false, includeScatter: false })
+      : null);
+
+  const targets = targetDescs.map((td) => ({
+    ...td,
+    ...buildTargetVertices(td.obj.mesh, td.worldMatrix, td.invMatrix, rayBias),
+  }));
+
+  let rawResults;
+  try {
+    rawResults = useGpu
+      ? await runGpuMasksBake({
+        device,
+        packedScene,
+        contactPackedScene,
+        targets,
+        aoSamples,
+        rainSamples,
+        contactSamples,
+        aoRadius,
+        maxContactDist,
+        rainDir,
+        rainCosMax,
+        rayBias,
+        seed,
+        onProgress,
+        signal,
+      })
+      : await runCpuMasksBake({
+        packedScene,
+        contactPackedScene,
+        traceRay: sceneBuffersMod.traceSceneRayCpu,
+        targets,
+        aoSamples,
+        rainSamples,
+        contactSamples,
+        aoRadius,
+        maxContactDist,
+        rainDir,
+        rainCosMax,
+        seed,
+        onProgress,
+        signal,
+      });
+  } finally {
+    if (contactPackedScene && contactPackedScene !== packedScene) contactPackedScene.destroy();
+    packedScene.destroy();
+  }
+
+  checkAborted(signal);
+
+  const entries = [];
+  const pendingClones = [];
+  for (let i = 0; i < rawResults.length; i++) {
+    checkAborted(signal);
+    const { tgt, masksF32: rawMasks } = rawResults[i];
+    const masksF32 = doDenoise && denoisePasses > 0
+      ? denoiseSurfaceMasks(tgt.worldPos, tgt.worldNorm, tgt.obj.mesh.indices, rawMasks, { passes: denoisePasses, denoiseContact: Boolean(opts.denoiseContact) })
+      : rawMasks;
+
+    const vc = tgt.vertexCount;
+    const packed = new Uint8Array(vc * 4);
+    for (let v = 0; v < vc; v++) {
+      const p3 = v * 3, p4 = v * 4;
+      packed[p4] = clamp(Math.round(masksF32[p3] * 255), 0, 255);
+      packed[p4 + 1] = clamp(Math.round(masksF32[p3 + 1] * 255), 0, 255);
+      packed[p4 + 2] = clamp(Math.round(masksF32[p3 + 2] * 255), 0, 255);
+      packed[p4 + 3] = 255;
+    }
+
+    if (tgt.needsMeshClone) pendingClones.push(tgt.obj);
+    entries.push({
+      objectId: tgt.objectId,
+      objectIndex: tgt.objectIndex,
+      meshIndex: Number.isInteger(tgt.obj.meshIndex) ? tgt.obj.meshIndex : -1,
+      vertexCount: vc,
+      vertexMasks: packed,
+    });
+  }
+
+  checkAborted(signal);
+
+  let clonedMeshes = 0;
+  if (shouldApply) {
+    for (let i = 0; i < pendingClones.length; i++) {
+      const obj = pendingClones[i];
+      if (obj?.mesh) { obj.mesh = cloneMeshForBake(obj.mesh); clonedMeshes++; }
+    }
+  }
+
+  const result = {
+    version: 1,
+    flags: BAKED_LIGHTING_FLAG_VERTEX_MASKS,
+    backend: useGpu ? 'gpu' : 'cpu',
+    samples,
+    aoRadius,
+    maxContactDist,
+    rainAngleDeg,
+    clonedMeshes,
+    entries,
+  };
+
+  if (shouldApply) {
+    applySurfaceMasksSync(scene, result);
+  }
+
+  const totalVerts = targets.reduce((acc, t) => acc + t.vertexCount, 0);
+  onProgress?.({ phase: 'done', completedVertices: totalVerts, totalVertices: totalVerts, fraction: 1 });
+  return result;
+}
+
+export { applyBakedLightingSync as applyBakedLighting, applySurfaceMasksSync as applySurfaceMasks, setBakedSunLayerSync as setBakedSunLayer };

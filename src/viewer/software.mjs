@@ -12,8 +12,8 @@ import { FallbackRenderer, indicesOf, isFilled, isMirrored, isSolid, isTwoSided,
 import { createLight, toneMap } from './software-light.mjs';
 import { sampleCpuFieldTex, loadCpuFieldTex, wrappedCoord as wrapped } from '../field/cpu-tex.mjs';
 
-// What a vertex carries: clip (4), world pos (3), normal (3), uv (2), image uv (2), curvature, cavity, thickness, colour (4), tangent (4), uv1 (2), localPos (3), vertexIrradiance (4).
-const STRIDE = 34, IMAGE_U = 12, CURVATURE = 14, CAVITY = 15, THICKNESS = 16, COLOR = 17, TAN = 21, UV1 = 25, LPOS = 27, VIRR = 30;
+// What a vertex carries: clip (4), world pos (3), normal (3), uv (2), image uv (2), curvature, cavity, thickness, colour (4), tangent (4), uv1 (2), localPos (3), vertexIrradiance (4), surfaceMasks (3).
+const STRIDE = 37, IMAGE_U = 12, CURVATURE = 14, CAVITY = 15, THICKNESS = 16, COLOR = 17, TAN = 21, UV1 = 25, LPOS = 27, VIRR = 30, SMASK = 34;
 const LINEAR = /* @__PURE__ */ Float32Array.from({ length: 256 }, (_, i) => srgbToLinear(i / 255));
 const WHITE = [1, 1, 1, 1], WATER_AOV = [0.03, 0.24, 0.34];
 // Reusable module-level scratch buffers for zero-GC vertex placement, near-plane clipping, and rasterization.
@@ -92,7 +92,9 @@ const skinMat = (sc, e) => {
 
 /** Everything that moves one copy of a mesh to the screen. `copy` is an instance of a scatter layer, or null. */
 function placeVertices(item, copy, env, cam, time, height = 240, scene = null) {
-  const { entry } = item, { mesh } = entry, { positions: pos, normals: nrm, uvs, uvs1, attributes: attr, colors, tangents } = mesh, look = item.material;
+  const { entry } = item, { mesh } = entry, { positions: pos, normals: nrm, uvs, uvs1, attributes: attr, colors, tangents, surfaceMasks } = mesh, look = item.material;
+  const smSt = surfaceMasks?.length >= Math.floor(pos.length / 3) * 4 ? 4 : 3;
+  const smScale = (surfaceMasks instanceof Uint8Array || surfaceMasks instanceof Uint8ClampedArray) ? 1 / 255 : 1;
   const m = copy?.matrix ?? (look.billboard && swPrimMod ? swPrimMod.buildBillboardMatrix(item, cam, null, height, BB_SCRATCH) : item.matrix);
   const count = Math.floor(pos.length / 3), need = (count + 4) * STRIDE; // four more for a triangle cut by the near plane
   if (SCRATCH_VERTS.length < need) SCRATCH_VERTS = new Float64Array(need);
@@ -191,6 +193,10 @@ function placeVertices(item, copy, env, cam, time, height = 240, scene = null) {
     out[o + CURVATURE] = curvature; out[o + CAVITY] = attr && !hasVI ? attr[i * 4 + 1] : 1; out[o + THICKNESS] = attr && !hasVI ? attr[i * 4 + 3] : 1;
     if (hasVI) { out[o + VIRR] = attr[i * 4]; out[o + VIRR + 1] = attr[i * 4 + 1]; out[o + VIRR + 2] = attr[i * 4 + 2]; out[o + VIRR + 3] = attr[i * 4 + 3]; }
     else { out[o + VIRR] = 0; out[o + VIRR + 1] = 0; out[o + VIRR + 2] = 0; out[o + VIRR + 3] = 0; }
+    if (!copy && surfaceMasks && (i + 1) * smSt <= surfaceMasks.length) {
+      const k = i * smSt;
+      out[o + SMASK] = surfaceMasks[k] * smScale; out[o + SMASK + 1] = surfaceMasks[k + 1] * smScale; out[o + SMASK + 2] = surfaceMasks[k + 2] * smScale;
+    } else { out[o + SMASK] = 1; out[o + SMASK + 1] = 1; out[o + SMASK + 2] = 0; }
     for (let k = 0; k < 4; k++) { const base = k < channels && !copy ? colors[i * channels + k] * colScale : 1; out[o + COLOR + k] = k < 3 && tintLin ? base * tintLin[k] : base; }
   }
   return { data: out, count };
@@ -315,6 +321,7 @@ export function renderSoftware(input, camera = null, opts = {}) {
   };
   const fieldInput = {
     pos: [0, 0, 0], normal: [0, 0, 0], uv: [0, 0], uv1: [0, 0], tangent: [0, 0, 0, 0], localPos: [0, 0, 0], vertexScalar: 0,
+    sceneAO: 1, contactProximity: 1, rainShelter: 0,
     dpPos: [0, 0, 0], dpUv: [0, 0], dpLocalPos: [0, 0, 0],
     time, curvature: 0, cavity: 1, thickness: 1, viewDir: [0, 0, 1], cameraPos: cam.eye, uniforms: null, sampleTexture: null, loadTexture: null,
   };
@@ -398,6 +405,7 @@ export function renderSoftware(input, camera = null, opts = {}) {
       fieldInput.uv1[0] = P[UV1]; fieldInput.uv1[1] = P[UV1 + 1];
       fieldInput.localPos[0] = P[LPOS]; fieldInput.localPos[1] = P[LPOS + 1]; fieldInput.localPos[2] = P[LPOS + 2];
       fieldInput.curvature = curvature; fieldInput.cavity = P[CAVITY]; fieldInput.thickness = P[THICKNESS];
+      fieldInput.sceneAO = P[SMASK]; fieldInput.contactProximity = P[SMASK + 1]; fieldInput.rainShelter = P[SMASK + 2];
       fieldInput.viewDir[0] = dx / far; fieldInput.viewDir[1] = dy / far; fieldInput.viewDir[2] = dz / far;
       fieldInput.uniforms = m.uniforms;
       fieldInput.sampleTexture = fg.textures ? (nm, u, v, lOrW, lod) => sampleCpuFieldTex(fg.textures, nm, u, v, lOrW, lod) : null;
