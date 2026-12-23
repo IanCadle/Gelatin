@@ -191,6 +191,11 @@ export class HugeWorldPasses {
     this._ddgiXformKey = '';
     this._ddgiTopoRecs = [];
     this._ddgiObjScratch = [];
+    this._ddgiScatterVer = -1;
+    this._ddgiScatterCount = 0;
+    this._ddgiTexRebuild = -1;
+    this._ddgiRteEpoch = -1;
+    this._ddgiHasWorldField = false;
     this._ddgiTlasBuilder = null;
     this._ddgiLastHdri = undefined;
     this.ddgiBvhRebuilds = 0;
@@ -244,6 +249,11 @@ export class HugeWorldPasses {
     this._ddgiXformKey = '';
     this._ddgiTopoRecs = [];
     this._ddgiObjScratch = [];
+    this._ddgiScatterVer = -1;
+    this._ddgiScatterCount = 0;
+    this._ddgiTexRebuild = -1;
+    this._ddgiRteEpoch = -1;
+    this._ddgiHasWorldField = false;
     this._ddgiTlasBuilder?.destroy?.();
     this._ddgiTlasBuilder = null;
     this._ddgiLastHdri = undefined;
@@ -475,7 +485,10 @@ export class HugeWorldPasses {
     if (!w || !this._sceneBufMod?.sceneToBuffers || !r.device) return null;
     if (w._dirtyPosPlans?.size) w.flushPendingPositions();
     const ox = rte64[0] || 0, oy = rte64[1] || 0, oz = rte64[2] || 0;
-    const xformKey = `${w.shadowVersion}:${r._floatingOrigin.epoch}`;
+    const rteEpoch = r._floatingOrigin.epoch;
+    const xformKey = `${w.shadowVersion}:${rteEpoch}`;
+    const texRebuild = r._textures?.rebuildCount ?? 0;
+    const scatterVer = w.scatterVersion ?? 0;
     const list = w.records.list;
 
     const isValidDdgiMesh = (src) => {
@@ -486,79 +499,196 @@ export class HugeWorldPasses {
       return true;
     };
 
-    // Fast topology check: same visible records, mesh sources, and material slots -> incremental TLAS refit (0 BLAS rebuilds!)
+    const matSig = (mat) => {
+      if (!mat) return '-1:-1:0:0:';
+      const lk = mat.look;
+      const im = mat.images;
+      const fg = lk?.fieldGraph;
+      const uStr = fg && lk?.uniforms ? JSON.stringify(lk.uniforms) : '';
+      return `${mat.slot ?? -1}:${im?.layer ?? -1}:${im?.flags ?? 0}:${lk?.alphaCutoff ?? 0}:${fg?.hash ?? ''}:${uStr}`;
+    };
+
+    // Count visible scatter layers
+    const scatterList = w.scatter ?? [];
+    let visibleScatterLayers = 0;
+    for (let si = 0; si < scatterList.length; si++) {
+      const s = scatterList[si];
+      if (!s || s.hidden || !(s.count > 0) || !isValidDdgiMesh(s.mesh?.source)) continue;
+      visibleScatterLayers++;
+    }
+
+    // Fast topology check: same visible records/subRecords, meshes, material slots/textures/fieldGraphs, and scatter version
     let visCount = 0;
-    let topoSame = Boolean(this._ddgiBvh && this._ddgiTopoRecs.length > 0);
+    let topoSame = Boolean(
+      this._ddgiBvh
+      && (this._ddgiTopoRecs.length > 0 || this._ddgiScatterCount > 0)
+      && this._ddgiTexRebuild === texRebuild
+      && this._ddgiScatterVer === scatterVer
+      && this._ddgiScatterCount === visibleScatterLayers
+      && !(this._ddgiScatterCount > 0 && this._ddgiRteEpoch !== rteEpoch)
+      && !this._ddgiHasWorldField
+    );
     for (let i = 0; i < list.length; i++) {
       const rec = list[i];
       if (!rec.visible || !isValidDdgiMesh(rec.mesh?.source)) continue;
-      if (topoSame) {
-        const prev = this._ddgiTopoRecs[visCount];
-        if (!prev || prev.rec !== rec || prev.mesh !== rec.mesh.source || prev.matSlot !== (rec.material?.slot ?? -1)) topoSame = false;
+      if (rec.subRecords?.length) {
+        for (let k = 0; k < rec.subRecords.length; k++) {
+          const sub = rec.subRecords[k];
+          if (topoSame) {
+            const prev = this._ddgiTopoRecs[visCount];
+            if (!prev || prev.rec !== rec || prev.mesh !== rec.mesh.source || prev.sliceStart !== sub.sliceStart || prev.sliceCount !== sub.sliceCount || prev.matSig !== matSig(sub.material)) {
+              topoSame = false;
+            }
+          }
+          visCount++;
+        }
+      } else {
+        if (topoSame) {
+          const prev = this._ddgiTopoRecs[visCount];
+          if (!prev || prev.rec !== rec || prev.mesh !== rec.mesh.source || prev.sliceStart !== -1 || prev.matSig !== matSig(rec.material)) {
+            topoSame = false;
+          }
+        }
+        visCount++;
       }
-      visCount++;
     }
-    if (visCount === 0) { if (this._ddgiBvh) this._freeDdgiBvh(); return null; }
+    if (visCount === 0 && visibleScatterLayers === 0) { if (this._ddgiBvh) this._freeDdgiBvh(); return null; }
     if (topoSame && visCount !== this._ddgiTopoRecs.length) topoSame = false;
 
     if (topoSame) {
       if (this._ddgiXformKey === xformKey) return this._ddgiBvh;
-      for (let i = 0; i < visCount; i++) {
-        const rec = this._ddgiTopoRecs[i].rec;
-        const m = this._ddgiObjScratch[i].matrix;
-        m.set(rec.matrix);
-        m[12] = rec.pos64[0] - ox;
-        m[13] = rec.pos64[1] - oy;
-        m[14] = rec.pos64[2] - oz;
+      if (this._ddgiScatterCount === 0) {
+        for (let i = 0; i < visCount; i++) {
+          const rec = this._ddgiTopoRecs[i].rec;
+          const m = this._ddgiObjScratch[i].matrix;
+          m.set(rec.matrix);
+          m[12] = rec.pos64[0] - ox;
+          m[13] = rec.pos64[1] - oy;
+          m[14] = rec.pos64[2] - oz;
+        }
+        if (enc && this._sceneBufMod.GpuTlasBuilder && !this._ddgiTlasBuilder) {
+          this._ddgiTlasBuilder = new this._sceneBufMod.GpuTlasBuilder(r.device, { initialCapacity: visCount });
+        }
+        const refitted = this._sceneBufMod.refitPackedSceneTransforms(this._ddgiBvh, this._ddgiObjScratch, {
+          device: r.device,
+          encoder: enc,
+          tlasBuilder: this._ddgiTlasBuilder,
+        });
+        if (refitted) {
+          this._ddgiXformKey = xformKey;
+          this._ddgiRteEpoch = rteEpoch;
+          this.ddgiTlasRefits++;
+          return this._ddgiBvh;
+        }
       }
-      if (enc && this._sceneBufMod.GpuTlasBuilder && !this._ddgiTlasBuilder) {
-        this._ddgiTlasBuilder = new this._sceneBufMod.GpuTlasBuilder(r.device, { initialCapacity: visCount });
-      }
-      const refitted = this._sceneBufMod.refitPackedSceneTransforms(this._ddgiBvh, this._ddgiObjScratch, {
-        device: r.device,
-        encoder: enc,
-        tlasBuilder: this._ddgiTlasBuilder,
-      });
-      if (refitted) {
-        this._ddgiXformKey = xformKey;
-        this.ddgiTlasRefits++;
-        return this._ddgiBvh;
-      }
-      // Refit returned null (e.g., instance count mismatch) -> fall through to full CWBVH rebuild!
+      // Refit returned null or scatter layers require RTE rebase -> fall through to full CWBVH rebuild!
     }
 
-    // Topology changed (added/removed/mesh swapped/material changed): full CWBVH BLAS + TLAS build.
+    // Topology / texture / scatter / world-space field changed: full CWBVH BLAS + TLAS build.
+    const hadPrevTex = this._ddgiTexRebuild >= 0 && this._ddgiTexRebuild !== texRebuild;
     this._freeDdgiBvh();
     const topoRecs = [];
     const objects = [];
+    const materialImages = new Map();
+    const normalizedMaterials = new Set();
+    const registerGpuMat = (mat) => {
+      if (!mat) return undefined;
+      const desc = mat.look ?? mat.source ?? {};
+      if (mat.look) normalizedMaterials.add(mat.look);
+      if (mat.images && !materialImages.has(desc)) materialImages.set(desc, mat.images);
+      return desc;
+    };
+    let hasWorldField = false;
+    const checkWorldField = (mat) => {
+      const fg = mat?.look?.fieldGraph;
+      if (!fg) return;
+      const used = fg.usedInputs;
+      if (!used || (Array.isArray(used) ? (used.includes('pos') || used.includes('normal')) : (used.has?.('pos') || used.has?.('normal')))) {
+        hasWorldField = true;
+      }
+    };
+
     for (let i = 0; i < list.length; i++) {
       const rec = list[i];
       if (!rec.visible || !isValidDdgiMesh(rec.mesh?.source)) continue;
-      const m = new Float32Array(rec.matrix);
-      m[12] = rec.pos64[0] - ox;
-      m[13] = rec.pos64[1] - oy;
-      m[14] = rec.pos64[2] - oz;
-      const lk = rec.material?.look;
-      topoRecs.push({ rec, mesh: rec.mesh.source, matSlot: rec.material?.slot ?? -1 });
-      objects.push({
-        id: rec.id,
-        mesh: rec.mesh.source,
-        matrix: m,
-        material: lk ? {
-          color: lk.color,
-          roughness: lk.roughness,
-          metallic: lk.metallic,
-          emissive: lk.emissive,
-          emissiveIntensity: lk.emissiveStrength ?? lk.emissiveIntensity ?? 0,
-        } : undefined,
+      if (rec.subRecords?.length) {
+        for (let k = 0; k < rec.subRecords.length; k++) {
+          const sub = rec.subRecords[k];
+          const m = new Float32Array(rec.matrix);
+          m[12] = rec.pos64[0] - ox;
+          m[13] = rec.pos64[1] - oy;
+          m[14] = rec.pos64[2] - oz;
+          checkWorldField(sub.material);
+          topoRecs.push({ rec, mesh: rec.mesh.source, sliceStart: sub.sliceStart, sliceCount: sub.sliceCount, matSig: matSig(sub.material) });
+          objects.push({
+            id: `${rec.id}:g${k}`,
+            mesh: rec.mesh.source,
+            matrix: m,
+            sliceStart: sub.sliceStart,
+            sliceCount: sub.sliceCount,
+            material: registerGpuMat(sub.material),
+          });
+        }
+      } else {
+        const m = new Float32Array(rec.matrix);
+        m[12] = rec.pos64[0] - ox;
+        m[13] = rec.pos64[1] - oy;
+        m[14] = rec.pos64[2] - oz;
+        checkWorldField(rec.material);
+        topoRecs.push({ rec, mesh: rec.mesh.source, sliceStart: -1, sliceCount: -1, matSig: matSig(rec.material) });
+        objects.push({
+          id: rec.id,
+          mesh: rec.mesh.source,
+          matrix: m,
+          material: registerGpuMat(rec.material),
+        });
+      }
+    }
+
+    const scatterLayers = [];
+    for (let si = 0; si < scatterList.length; si++) {
+      const s = scatterList[si];
+      if (!s || s.hidden || !(s.count > 0) || !isValidDdgiMesh(s.mesh?.source)) continue;
+      const namedMaterials = new Map();
+      if (s.named) {
+        for (const [idx, mat] of s.named) {
+          namedMaterials.set(idx, registerGpuMat(mat));
+        }
+      }
+      scatterLayers.push({
+        id: s.id,
+        mesh: s.mesh.source,
+        material: registerGpuMat(s.material),
+        records: s.words,
+        castShadow: s.castShadow,
+        visible: true,
+        _namedMaterials: namedMaterials,
       });
     }
-    const packed = this._sceneBufMod.sceneToBuffers({ objects }, { device: r.device });
+
+    const packed = this._sceneBufMod.sceneToBuffers(
+      { objects, scatterLayers, textures: w.scene?.textures, images: w.scene?.images },
+      {
+        device: r.device,
+        materialImages,
+        normalizedMaterials,
+        customLayerMap: w.baker?.customLayerMap ?? null,
+        rteOrigin: rte64,
+      },
+    );
     this._ddgiBvh = packed;
     this._ddgiTopoRecs = topoRecs;
     this._ddgiObjScratch = objects;
     this._ddgiXformKey = xformKey;
+    this._ddgiScatterVer = scatterVer;
+    this._ddgiScatterCount = visibleScatterLayers;
+    this._ddgiTexRebuild = texRebuild;
+    this._ddgiRteEpoch = rteEpoch;
+    this._ddgiHasWorldField = hasWorldField;
     this.ddgiBvhRebuilds++;
+    if (hadPrevTex) {
+      this.ddgi?.invalidateAllProbes?.();
+    }
     return packed;
   }
 
@@ -880,7 +1010,14 @@ export class HugeWorldPasses {
         packedLightCount: r._settings.lights.length,
       });
       if (bvh?.gpu) {
-        this.ddgi.encodeTracePass(enc, bvh.gpu, this.vsmActive ? this.vsm : null, envSrc);
+        const texViews = r._textures?.views?.();
+        const plainAlb = r._plain?.albedo?.view ?? null;
+        const matTex = texViews ? {
+          albedoView: texViews.main?.albedoView ?? plainAlb,
+          extAlbedoView: texViews.ext?.albedoView ?? plainAlb,
+          sampler: r._sRep ?? null,
+        } : null;
+        this.ddgi.encodeTracePass(enc, bvh.gpu, this.vsmActive ? this.vsm : null, envSrc, matTex);
       }
       this.ddgi.encodeUpdatePass(enc);
     }

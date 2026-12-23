@@ -268,7 +268,19 @@ export function evaluateHdriPdfCpu(table, dir) {
 }
 
 // ============================================================================
-// Compact Baseline WGSL 1.0 Path Tracer (7 Storage Buffers + 4 Sampled + 1 rgba16float Storage Tex)
+// Compact Baseline WGSL 1.0 Path Tracer — Explicit Compute Stage Slot Tables:
+//
+// PATHTRACE_WGSL (`cs_pathtrace_slice`):
+//   Group 0: b0 ptUni (uniform 1/12), b1..7 CWBVH scene (storage 7/8)
+//   Group 1: b0..2 HDRI (sampled 3), b3 accumPrev (sampled 4), b4 accumOut (storageTex 1/4),
+//            b5 sceneAlbedoTex (sampled 5), b6 sceneExtAlbedoTex (sampled 6/16), b7 sceneTexSampler (sampler 1/16)
+//   Totals : 7/8 storage, 6/16 sampled tex, 1/4 storage tex, 1/12 uniform, 1/16 sampler, 0 B LDS
+//
+// PATHTRACE_PROBES_WGSL (`cs_pathtrace_probes`):
+//   Group 0: b0 ptUni (uniform 1), b1..7 CWBVH scene (storage 7)
+//   Group 1: b0..2 HDRI (sampled 3), b3 probeUni (uniform 2/12), b4 outRayRadianceDist (storage 8/8),
+//            b5 sceneAlbedoTex (sampled 4), b6 sceneExtAlbedoTex (sampled 5/16), b7 sceneTexSampler (sampler 1/16)
+//   Totals : 8/8 storage, 5/16 sampled tex, 0/4 storage tex, 2/12 uniform, 1/16 sampler, 0 B LDS
 // ============================================================================
 
 const PATHTRACE_CORE_WGSL = `${CWBVH_TRAVERSE_WGSL}
@@ -299,6 +311,9 @@ struct PtUniforms {
 @group(1) @binding(0) var hdriTex: texture_2d<f32>;
 @group(1) @binding(1) var hdriMarginalTex: texture_2d<f32>;
 @group(1) @binding(2) var hdriCondTex: texture_2d<f32>;
+@group(1) @binding(5) var sceneAlbedoTex: texture_2d_array<f32>;
+@group(1) @binding(6) var sceneExtAlbedoTex: texture_2d_array<f32>;
+@group(1) @binding(7) var sceneTexSampler: sampler;
 
 fn pt_pcg(state: ptr<function, u32>) -> f32 {
   let old = *state;
@@ -498,11 +513,11 @@ fn pt_trace_path(rayOriginIn: vec3<f32>, rayDirIn: vec3<f32>, rng: ptr<function,
     }
 
     let hitPos = ro + rd * hit.t;
-    let mat = materials[hit.materialId];
-    let albedo = mat.baseColorRoughness.rgb;
-    let rough = max(0.04, mat.baseColorRoughness.w);
-    let metallic = clamp(mat.metalIorTransOpacity.x, 0.0, 1.0);
-    let emissive = mat.emissiveIntensity.rgb * mat.emissiveIntensity.w;
+    let surf = cwbvh_eval_hit_surface(hit);
+    let albedo = surf.albedo;
+    let rough = surf.roughness;
+    let metallic = surf.metallic;
+    let emissive = surf.emissive;
 
     radiance = radiance + throughput * emissive;
 
@@ -760,13 +775,14 @@ export function traceRayMisCpu(sceneOrTracer, hdriTable, origin, dir, opts = {})
     const mat = hit.material
       ?? (sceneOrTracer?.materialList?.[hit.materialId])
       ?? { color: [0.8, 0.8, 0.8], roughness: 1.0, metallic: 0.0, emissive: [0, 0, 0], emissiveIntensity: 0 };
-    const albedo = mat.color ?? [0.8, 0.8, 0.8];
-    const emissive = mat.emissive ?? [0, 0, 0];
-    const emInt = mat.emissiveIntensity ?? 0;
+    const albedo = hit.albedo ?? mat.color ?? [0.8, 0.8, 0.8];
+    const emissive = hit.emissive ?? (mat.emissive
+      ? [mat.emissive[0] * (mat.emissiveIntensity ?? 0), mat.emissive[1] * (mat.emissiveIntensity ?? 0), mat.emissive[2] * (mat.emissiveIntensity ?? 0)]
+      : [0, 0, 0]);
 
-    radR += tpR * emissive[0] * emInt;
-    radG += tpG * emissive[1] * emInt;
-    radB += tpB * emissive[2] * emInt;
+    radR += tpR * emissive[0];
+    radG += tpG * emissive[1];
+    radB += tpB * emissive[2];
 
     const hitPos = hit.pos ?? [ro[0] + rd[0] * hit.t, ro[1] + rd[1] * hit.t, ro[2] + rd[2] * hit.t];
     const offsetPos = [hitPos[0] + nx * 1e-3, hitPos[1] + ny * 1e-3, hitPos[2] + nz * 1e-3];
@@ -851,6 +867,7 @@ export class BoundedPathTracer {
     this.ping = 0;
     this.packedScene = null;
     this.hdriTable = null;
+    this.materialTextures = null;
 
     this.uniformBuf = null;
     this.probeUniformBuf = null;
@@ -860,6 +877,9 @@ export class BoundedPathTracer {
     this.stillPipe = this.probePipe = null;
     this.accumTex = null;
     this.hdriTex = this.hdriMarginalTex = this.hdriCondTex = null;
+    this._dummyAlbedoTex = null;
+    this._dummyAlbedoView = null;
+    this._dummyAlbedoSamp = null;
 
     if (this.device) {
       this.initGpu(this.device);
@@ -890,6 +910,9 @@ export class BoundedPathTracer {
         { binding: 2, visibility: C, texture: { sampleType: 'unfilterable-float', viewDimension: '2d' } },
         { binding: 3, visibility: C, texture: { sampleType: 'float', viewDimension: '2d' } },
         { binding: 4, visibility: C, storageTexture: { access: 'write-only', format: 'rgba16float', viewDimension: '2d' } },
+        { binding: 5, visibility: C, texture: { sampleType: 'float', viewDimension: '2d-array' } },
+        { binding: 6, visibility: C, texture: { sampleType: 'float', viewDimension: '2d-array' } },
+        { binding: 7, visibility: C, sampler: { type: 'filtering' } },
       ],
     });
     this.probeBgl = device.createBindGroupLayout({
@@ -899,8 +922,27 @@ export class BoundedPathTracer {
         { binding: 2, visibility: C, texture: { sampleType: 'unfilterable-float', viewDimension: '2d' } },
         { binding: 3, visibility: C, buffer: { type: 'uniform', hasDynamicOffset: true } },
         { binding: 4, visibility: C, buffer: { type: 'storage' } },
+        { binding: 5, visibility: C, texture: { sampleType: 'float', viewDimension: '2d-array' } },
+        { binding: 6, visibility: C, texture: { sampleType: 'float', viewDimension: '2d-array' } },
+        { binding: 7, visibility: C, sampler: { type: 'filtering' } },
       ],
     });
+
+    this._dummyAlbedoTex = device.createTexture({
+      label: 'pt-dummy-albedo-array',
+      size: [1, 1, 1],
+      format: 'rgba8unorm',
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+    });
+    device.queue.writeTexture({ texture: this._dummyAlbedoTex }, new Uint8Array([255, 255, 255, 255]), { bytesPerRow: 4, rowsPerImage: 1 }, [1, 1, 1]);
+    this._dummyAlbedoView = this._dummyAlbedoTex.createView({ dimension: '2d-array', baseArrayLayer: 0, arrayLayerCount: 1 });
+    this._dummyAlbedoSamp = device.createSampler?.({
+      label: 'pt-dummy-albedo-samp',
+      magFilter: 'linear',
+      minFilter: 'linear',
+      addressModeU: 'repeat',
+      addressModeV: 'repeat',
+    }) ?? null;
 
     this.stillPipe = device.createComputePipeline({
       layout: device.createPipelineLayout({ bindGroupLayouts: [this.sceneBgl, this.stillBgl] }),
@@ -992,6 +1034,19 @@ export class BoundedPathTracer {
       packedScene.uploadToGpu(this.device);
     }
     this.reset();
+  }
+
+  /** Bind external MaterialTextures albedo views (`{ albedoView, extAlbedoView, sampler }`) from a live renderer. */
+  setMaterialTextures(matTex) {
+    this.materialTextures = matTex ?? null;
+  }
+
+  _resolveMatTexBindings(gpu, overrideTex = null) {
+    const src = overrideTex ?? this.materialTextures;
+    const albedoView = src?.albedoView ?? gpu?.albedoView ?? this._dummyAlbedoView;
+    const extAlbedoView = src?.extAlbedoView ?? gpu?.extAlbedoView ?? albedoView ?? this._dummyAlbedoView;
+    const sampler = src?.sampler ?? gpu?.texSampler ?? this._dummyAlbedoSamp;
+    return { albedoView, extAlbedoView, sampler };
   }
 
   setHdri(rgba32f, width, height) {
@@ -1130,6 +1185,7 @@ export class BoundedPathTracer {
       [this.width, this.height, 1],
     );
 
+    const matTex = this._resolveMatTexBindings(gpu, opts.materialTextures);
     const stillBg = this.device.createBindGroup({
       layout: this.stillBgl,
       entries: [
@@ -1138,6 +1194,9 @@ export class BoundedPathTracer {
         { binding: 2, resource: this.hdriCondTex.createView() },
         { binding: 3, resource: this.accumTex[srcIdx].createView() },
         { binding: 4, resource: this.accumTex[dstIdx].createView() },
+        { binding: 5, resource: matTex.albedoView },
+        { binding: 6, resource: matTex.extAlbedoView },
+        { binding: 7, resource: matTex.sampler },
       ],
     });
 
@@ -1228,6 +1287,7 @@ export class BoundedPathTracer {
         { binding: 7, resource: { buffer: gpu.instancesBuffer } },
       ],
     });
+    const matTex = this._resolveMatTexBindings(gpu, opts.materialTextures);
     const probeBg = this.device.createBindGroup({
       layout: this.probeBgl,
       entries: [
@@ -1236,6 +1296,9 @@ export class BoundedPathTracer {
         { binding: 2, resource: this.hdriCondTex.createView() },
         { binding: 3, resource: { buffer: this.probeUniformBuf, offset: 0, size: PT_PROBE_UNIFORM_BYTES } },
         { binding: 4, resource: { buffer: outRayRadianceDistBuffer } },
+        { binding: 5, resource: matTex.albedoView },
+        { binding: 6, resource: matTex.extAlbedoView },
+        { binding: 7, resource: matTex.sampler },
       ],
     });
 
@@ -1272,9 +1335,13 @@ export class BoundedPathTracer {
       this.hdriTex,
       this.hdriMarginalTex,
       this.hdriCondTex,
+      this._dummyAlbedoTex,
     ];
     for (const r of all) {
       try { r?.destroy(); } catch { /* already freed with device */ }
     }
+    this._dummyAlbedoTex = null;
+    this._dummyAlbedoView = null;
+    this._dummyAlbedoSamp = null;
   }
 }

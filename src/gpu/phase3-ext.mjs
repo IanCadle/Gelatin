@@ -533,13 +533,26 @@ export class Phase3Extension {
       const scene = opts.scene ?? this.host.getScene() ?? { objects: [] };
       const w = Math.max(1, (opts.width ?? targets.width) | 0);
       const h = Math.max(1, (opts.height ?? targets.height) | 0);
-      const worldVer = r?._world?.shadowVersion ?? 0;
+      const worldVer = `${r?._world?.shadowVersion ?? 0}:${r?._world?.scatterVersion ?? 0}:${r?._textures?.rebuildCount ?? 0}`;
       const env = r?._settings?.environment ?? null;
       const envKey = env ? `${env.preset}:${env.sunDir}:${env.sunIntensity}:${env.sunColor}:${env.skyZenith}:${env.skyHorizon}:${env.ambientIntensity}:${env.hdriIntensity}:${env.hdriRotation}` : 'default';
       let pt = this.state.pathTracer;
       const needRebuild = !pt || Boolean(opts.reset) || pt.width !== w || pt.height !== h || this._ptSceneRef !== scene || this._ptWorldVer !== worldVer;
       if (needRebuild) {
-        const packed = sceneToBuffers(scene, opts);
+        const materialImages = new Map();
+        const world = r?._world;
+        if (world?.bySource) {
+          for (const [srcMat, matRec] of world.bySource) {
+            if (matRec?.images) {
+              materialImages.set(srcMat, matRec.images);
+              if (matRec.look) materialImages.set(matRec.look, matRec.images);
+            }
+          }
+        }
+        const packed = sceneToBuffers(scene, {
+          ...opts,
+          ...(materialImages.size > 0 ? { materialImages, customLayerMap: world?.baker?.customLayerMap ?? null } : null),
+        });
         pt?.packedScene?.destroy?.();
         pt?.destroy?.();
         pt = new BoundedPathTracer(device, { width: w, height: h, ...opts });
@@ -549,6 +562,15 @@ export class Phase3Extension {
         this._ptWorldVer = worldVer;
         this._ptEnvKey = null;
         this._ptCamKey = null;
+      }
+      if (r?._textures?.views) {
+        const tv = r._textures.views();
+        const plainAlb = r._plain?.albedo?.view ?? null;
+        pt.setMaterialTextures({
+          albedoView: tv.main?.albedoView ?? plainAlb,
+          extAlbedoView: tv.ext?.albedoView ?? plainAlb,
+          sampler: r._sRep ?? null,
+        });
       }
       if (env && this._ptEnvKey !== envKey) {
         const envImg = opts.hdriRgba ? { rgba: opts.hdriRgba, width: opts.hdriWidth ?? 64, height: opts.hdriHeight ?? 32 } : synthesizeEnvHdriForPathTrace(env);

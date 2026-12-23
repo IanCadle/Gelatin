@@ -625,6 +625,7 @@ export declare class CascadedDdgiSystem {
     cwbvhGpu: Record<string, unknown>,
     vsm?: Record<string, unknown> | null,
     env?: Record<string, unknown> | null,
+    matTex?: Record<string, unknown> | null,
   ): boolean;
   encodeUpdatePass(encoder: GPUCommandEncoder): void;
   dispose(): void;
