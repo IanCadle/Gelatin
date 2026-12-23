@@ -297,9 +297,18 @@ function makeBuilders(device, layouts, msaa, swapFormat, getDdgiWgsl, depthForma
     described[`p${k}`] = rp(plP, PBR_MESH_WGSL, 'vs_pbr_mesh', 'fs_pbr', { vb: vbC, top, ds: dsM, m: 1 });
     described[`p${k}Direct`] = rp(plP, PBR_DIRECT_MESH_WGSL, 'vs_pbr_mesh', 'fs_pbr_direct', { vb: vbC, top, t: swapT, ds: dsM, m: 1 });
   }
-  for (const [k, fs, c, ff] of [['O', 'fs_pbr', 'back'], ['OCW', 'fs_pbr', 'back', 'cw'], ['C', 'fs_pbr_cutout'], ['D', 'fs_pbr'], ['CCW', 'fs_pbr_cutout', null, 'cw'], ['DCW', 'fs_pbr', null, 'cw']]) {
+  const cutFs = msaa === 4 ? 'fs_pbr_cutout4' : 'fs_pbr_cutout';
+  const cutDirectFs = msaa > 1 ? 'fs_pbr_cutout_direct' : 'fs_pbr_cutout_direct1';
+  for (const [k, fs, fsDirect, c, ff] of [
+    ['O', 'fs_pbr', 'fs_pbr_direct', 'back'],
+    ['OCW', 'fs_pbr', 'fs_pbr_direct', 'back', 'cw'],
+    ['C', cutFs, cutDirectFs],
+    ['D', 'fs_pbr', 'fs_pbr_direct'],
+    ['CCW', cutFs, cutDirectFs, null, 'cw'],
+    ['DCW', 'fs_pbr', 'fs_pbr_direct', null, 'cw'],
+  ]) {
     described[`p${k}`] = rp(plP, PBR_MESH_WGSL, 'vs_pbr_mesh', fs, { vb: vbC, c: c ?? undefined, ff, ds: dsM, m: 1 });
-    described[`p${k}Direct`] = rp(plP, PBR_DIRECT_MESH_WGSL, 'vs_pbr_mesh', `${fs}_direct`, { vb: vbC, c: c ?? undefined, ff, t: swapT, ds: dsM, m: fs === 'fs_pbr_cutout' ? 2 : 1 });
+    described[`p${k}Direct`] = rp(plP, PBR_DIRECT_MESH_WGSL, 'vs_pbr_mesh', fsDirect, { vb: vbC, c: c ?? undefined, ff, t: swapT, ds: dsM, m: (k === 'C' || k === 'CCW') ? 2 : 1 });
   }
 
   const regArgs = { msaa, rp, mod, pl, b, plSh, plP, vbStd: VB_STD, colorUv, vbC, dsSh, dsM, swapT, depthFormat, BLEND };
@@ -583,7 +592,7 @@ export class Pipelines {
     }
     let gbClearBack = false;
     if (gbufOn) {
-      const canEmit = (fn.fs === 'fs_pbr' || fn.fs === 'fs_pbr_cutout' || fn.fs === 'fs_meshlet') && this._gbufInject && code.includes('fn shadePbrSurfaceEx(');
+      const canEmit = (fn.fs === 'fs_pbr' || fn.fs === 'fs_pbr_cutout' || fn.fs === 'fs_pbr_cutout4' || fn.fs === 'fs_meshlet') && this._gbufInject && code.includes('fn shadePbrSurfaceEx(');
       if (canEmit) {
         const nxt = this._gbufInject(code);
         if (nxt !== code) { code = nxt; ch = true; gbTargets = GBUF_EXTRA_FULL; }
@@ -897,7 +906,11 @@ export class Pipelines {
     const vKey = `${baseKey}:${eff}:${dsFmt}:${opts?.colorFormat ?? ''}:${sc}:${dc}:${+dw}:${cw}:${bias}:${slope}:${blend ? JSON.stringify(blend) : ''}:${st ? JSON.stringify(st) : ''}:${+this._sunVisActive}:${+csOn}:${+gb}:${+dcOn}`;
     let p = this._stateVariants.get(vKey);
     if (!p) {
-      const ep = blend && b.fragment?.entryPoint === 'fs_pbr' ? 'fs_pbr_blend' : b.fragment?.entryPoint;
+      let ep = blend && b.fragment?.entryPoint === 'fs_pbr' ? 'fs_pbr_blend' : b.fragment?.entryPoint;
+      if (sc <= 1) {
+        if (ep === 'fs_pbr_cutout4') ep = (b._code ?? b.fragment?.module?.code ?? fn.code ?? '').includes('fn fs_pbr_cutout(') ? 'fs_pbr_cutout' : 'fs_pbr';
+        else if (ep === 'fs_pbr_cutout_direct') ep = 'fs_pbr_cutout_direct1';
+      }
       const tb = eff >= 0 && b.fragment && TRIM_FS_RE.test(ep) ? trimDesc({ ...b, fragment: { ...b.fragment, entryPoint: ep } }, eff) : { ...b, ...(b.fragment ? { fragment: { ...b.fragment, entryPoint: ep } } : null) };
       const baseTargets = tb.fragment ? (gb && blend && !isWgTrans && tb.fragment.targets.length === 1 ? [...tb.fragment.targets, ...GBUF_EXTRA_MASK] : tb.fragment.targets) : null;
       p = this.tagPipeline(this.device.createRenderPipeline({
@@ -929,13 +942,16 @@ export class Pipelines {
       const desc = this._desc(this.described[dk], this.traits, this._sunVisActive, false, false, this._decalsActive);
       const lean = hdr ? null : this._leanDesc(dk, desc, this.traits);
       const base = lean ?? desc;
-      const consts = !lean && this.traits >= 0 && /^fs_(pbr|sky)/.test(base.fragment?.entryPoint)
-        ? filterStageConstants(base.fragment.module, base.fragment.entryPoint, traitConstants(this.traits))
+      let ep = base.fragment?.entryPoint;
+      if (ep === 'fs_pbr_cutout4') ep = 'fs_pbr_cutout';
+      else if (ep === 'fs_pbr_cutout_direct') ep = 'fs_pbr_cutout_direct1';
+      const consts = !lean && this.traits >= 0 && /^fs_(pbr|sky)/.test(ep)
+        ? filterStageConstants(base.fragment.module, ep, traitConstants(this.traits))
         : undefined;
       p = this.tagPipeline(this.device.createRenderPipeline({
         ...base,
         ...(base.depthStencil ? { depthStencil: { ...base.depthStencil, format: 'depth32float' } } : {}),
-        fragment: { ...base.fragment, targets: [{ format }], ...(consts ? { constants: consts } : {}) },
+        fragment: { ...base.fragment, entryPoint: ep, targets: [{ format }], ...(consts ? { constants: consts } : {}) },
         multisample: { count: 1 },
       }), base.layout);
       this.rtts.set(key, p);
