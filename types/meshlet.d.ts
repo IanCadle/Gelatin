@@ -30,6 +30,8 @@ export interface MeshletBuildOptions {
   targetReduction?: number;
   coneWeight?: number;
   attrWeight?: number;
+  /** Optional per-vertex lock mask (`1` = pinned across all LOD simplification levels, e.g. shared inter-tile borders). */
+  lockedVerts?: Uint8Array | ArrayLike<number> | null;
   forceJs?: boolean;
 }
 
@@ -428,6 +430,8 @@ export interface SplitMeshIntoTilesOptions {
   tiles?: number;
   tilesX?: number;
   tilesZ?: number;
+  /** Lock shared inter-tile border vertices during LOD simplification so adjacent tiles match with zero cracks (default `true`). */
+  lockBorders?: boolean;
 }
 
 export interface TiledMeshletAssetsResult {

@@ -1484,7 +1484,7 @@ export function poissonScatterWasm(opts = {}) {
 // 4. Cluster LOD DAG Builder (`crates/gelatin-meshlet`, Phase 1.5 P-14 Crusher!)
 // ============================================================================
 
-const MESHLET_DAG_OPTS = /* @__PURE__ */ new Set(['maxVerts', 'maxTris', 'coneWeight', 'attrWeight', 'targetReduction', 'forceJs', 'signal', 'timeoutMs', 'priority', 'pool']);
+const MESHLET_DAG_OPTS = /* @__PURE__ */ new Set(['maxVerts', 'maxTris', 'coneWeight', 'attrWeight', 'targetReduction', 'lockedVerts', 'forceJs', 'signal', 'timeoutMs', 'priority', 'pool']);
 
 function extractMeshInputs(meshOrInputs, caller) {
   const src = meshOrInputs ?? {};
@@ -1542,6 +1542,17 @@ function runMeshletDagWasmOnly(meshOrInputs, opts = {}) {
     api.reserve_uvs(0);
   }
   stageU32(api, api.reserve_indices(iCount), indices, iCount, 'buildMeshletDagWasm');
+  if (typeof api.reserve_locked_verts === 'function') {
+    const lv = opts.lockedVerts !== undefined ? opts.lockedVerts : (meshOrInputs?.lockedVerts ?? null);
+    if (lv && lv.length >= vCount) {
+      const ptr = api.reserve_locked_verts(vCount);
+      if (!ptr) throw new RangeError(`buildMeshletDagWasm: lockedVerts of ${vCount} exceeds WASM limit`);
+      const u8 = lv instanceof Uint8Array ? (lv.length === vCount ? lv : lv.subarray(0, vCount)) : Uint8Array.from({ length: vCount }, (_, i) => (lv[i] ? 1 : 0));
+      new Uint8Array(api.memory.buffer, ptr, vCount).set(u8);
+    } else {
+      api.reserve_locked_verts(0);
+    }
+  }
 
   api.set_target_reduction?.(targetReduction);
   const clusterCount = api.build_meshlet_dag(vCount, iCount, maxVerts, maxTris, coneWeight, attrWeight) >>> 0;
@@ -1583,7 +1594,8 @@ export function buildMeshletDagWasm(meshOrInputs, opts = {}) {
   const coneWeight = opts.coneWeight ?? 0.5;
   const attrWeight = opts.attrWeight ?? 0.5;
   const targetReduction = Math.max(0.25, Math.min(0.75, opts.targetReduction ?? 0.5));
-  return buildMeshletDagJs(positions, normals, uvs, indices, { maxVerts, maxTris, coneWeight, attrWeight, targetReduction });
+  const lockedVerts = opts.lockedVerts !== undefined ? opts.lockedVerts : (meshOrInputs?.lockedVerts ?? null);
+  return buildMeshletDagJs(positions, normals, uvs, indices, { maxVerts, maxTris, coneWeight, attrWeight, targetReduction, lockedVerts });
 }
 
 function runSurfaceDerivativesWasm(positions, normals, indices, existingAttrs, overwriteExisting) {
@@ -1659,7 +1671,8 @@ export async function buildMeshletDagWorker(meshOrInputs, opts = {}) {
   const coneWeight = opts.coneWeight ?? 0.5;
   const attrWeight = opts.attrWeight ?? 0.5;
   const targetReduction = Math.max(0.25, Math.min(0.75, opts.targetReduction ?? 0.5));
-  const buildOpts = { maxVerts, maxTris, coneWeight, attrWeight, targetReduction, forceJs: Boolean(opts.forceJs) };
+  const lockedVerts = opts.lockedVerts !== undefined ? opts.lockedVerts : (meshOrInputs?.lockedVerts ?? null);
+  const buildOpts = { maxVerts, maxTris, coneWeight, attrWeight, targetReduction, lockedVerts, forceJs: Boolean(opts.forceJs) };
 
   if (!opts.forceJs && !loadedKernels.meshlet) {
     await loadMeshletWasm().catch((err) => {
@@ -1683,12 +1696,17 @@ export async function buildMeshletDagWorker(meshOrInputs, opts = {}) {
     const idxCopy = indices.slice();
     const nrmCopy = normals ? normals.slice() : null;
     const uvCopy = uvs ? uvs.slice() : null;
+    const vCount = (positions.length / 3) | 0;
+    const lvCopy = lockedVerts && lockedVerts.length >= vCount
+      ? (lockedVerts instanceof Uint8Array ? lockedVerts.slice(0, vCount) : Uint8Array.from({ length: vCount }, (_, i) => (lockedVerts[i] ? 1 : 0)))
+      : null;
     const xfer = [posCopy.buffer, idxCopy.buffer];
     if (nrmCopy) xfer.push(nrmCopy.buffer);
     if (uvCopy) xfer.push(uvCopy.buffer);
+    if (lvCopy) xfer.push(lvCopy.buffer);
 
     const res = await workerPool.submit(
-      { module: mod, positions: posCopy, normals: nrmCopy, uvs: uvCopy, indices: idxCopy, maxVerts, maxTris, coneWeight, attrWeight, targetReduction },
+      { module: mod, positions: posCopy, normals: nrmCopy, uvs: uvCopy, indices: idxCopy, lockedVerts: lvCopy, maxVerts, maxTris, coneWeight, attrWeight, targetReduction },
       {
         priority,
         signal,
