@@ -1224,8 +1224,8 @@ export function emitWGSL(exprOrMaterial, opts = {}) {
   const blPlan = bandLimit ? planBandLimit(graph, { bumpScale }) : null;
   const useBl = Boolean(blPlan?.hasAny);
   const wantPom = Boolean(opts.relief === 'pom' && graph.isMaterial && graph.channels.height && graph.channels.height.op !== 'const');
-  const heightRange = wantPom ? deriveHeightRange(graph.channels.height) : null;
-  const hasPom = Boolean(wantPom && heightRange && heightRange[1] > heightRange[0] + 1e-6);
+  const pomRange = wantPom ? deriveHeightRange(graph.channels.height) : null;
+  const hasPom = Boolean(pomRange?.hasPom);
 
   // posOnly mode is valid only when single-expr and only `pos` input (or none) is used
   const canPosOnly = !graph.isMaterial && !useBl &&
@@ -1283,9 +1283,6 @@ export function emitWGSL(exprOrMaterial, opts = {}) {
         .join('\n');
       sections.push(`struct G4MaterialOut {\n${matFields}\n};`);
     }
-    if (hasPom) {
-      sections.push(`const G4_POM_MIN: f32 = ${fmtFloat(heightRange[0])};\nconst G4_POM_MAX: f32 = ${fmtFloat(heightRange[1])};`);
-    }
     if (graph.usedUniforms.size > 0) {
       const uList = Array.from(graph.usedUniforms.values());
       const fields = uList
@@ -1295,6 +1292,7 @@ export function emitWGSL(exprOrMaterial, opts = {}) {
       sections.push(`struct G4FieldUniforms {\n${fields}\n};\nconst g4uDefaults = G4FieldUniforms(${defaults});`);
       sections.push(`fn g4_default_uniforms() -> G4FieldUniforms {\n  return G4FieldUniforms(${defaults});\n}`);
     }
+    if (hasPom) sections.push(pomRange.wgsl());
   }
 
   // 2. Tree-shaken helper functions (static + unrolled fractals + AD helpers)
@@ -1469,6 +1467,7 @@ export function emitWGSL(exprOrMaterial, opts = {}) {
     hasAnalyticalHeightGrad,
     heightGradFn: hasAnalyticalHeightGrad ? `${fnName}_height_grad` : null,
     hasPom,
-    heightRange: hasPom ? heightRange : null,
+    heightRange: hasPom ? pomRange.heightRange : null,
+    heightRangeAt: hasPom ? pomRange.at : null,
   };
 }

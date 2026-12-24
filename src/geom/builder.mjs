@@ -6,6 +6,13 @@ import { validateOpts } from './util.mjs';
 
 const BUILDER_OPTS = new Set(['computeDerivatives', 'computeNormals', 'uvMode']);
 
+/** Note that `vCount` vertices from `vStart` on came without a value, for build() to work out. */
+function noteMissing(ranges, vStart, vCount) {
+  const last = ranges[ranges.length - 1];
+  if (last && last.vStart + last.vCount === vStart) last.vCount += vCount;
+  else ranges.push({ vStart, vCount });
+}
+
 /**
  * Geometric-growth typed-array mesh builder for high-throughput procedural stamping
  * (50,000+ triangles in a few milliseconds without per-mesh allocations or redundant derivative passes).
@@ -83,6 +90,7 @@ export class MeshBuilder {
       this.#nrm[o] = nx; this.#nrm[o + 1] = ny; this.#nrm[o + 2] = nz;
     } else {
       this.#nrm[o] = 0; this.#nrm[o + 1] = 1; this.#nrm[o + 2] = 0;
+      noteMissing(this.#missingNormalRanges, id, 1);
     }
     const uo = id * 2;
     if (u !== undefined) {
@@ -90,6 +98,7 @@ export class MeshBuilder {
       this.#uv[uo] = u; this.#uv[uo + 1] = v;
     } else {
       this.#uv[uo] = 0; this.#uv[uo + 1] = 0;
+      noteMissing(this.#missingUvRanges, id, 1);
     }
     const aoOff = id * 4;
     if (curv !== undefined) {
@@ -137,7 +146,6 @@ export class MeshBuilder {
 
     const pos = this.#pos, nrm = this.#nrm;
     const mNrm = mesh.normals;
-    const iStart = this.#ic;
     let flip = false;
 
     if (matrix) {
@@ -179,7 +187,7 @@ export class MeshBuilder {
       this.#hasUVs = true;
     } else {
       this.#uv.fill(0, base * 2, (base + mVc) * 2);
-      this.#missingUvRanges.push({ vStart: base, vCount: mVc });
+      noteMissing(this.#missingUvRanges, base, mVc);
     }
     if (mesh.attributes) {
       this.#attr.set(mesh.attributes, base * 4);
@@ -216,7 +224,7 @@ export class MeshBuilder {
     this.#ic = ic;
     if (!mNrm) {
       nrm.fill(0, base * 3, (base + mVc) * 3);
-      this.#missingNormalRanges.push({ vStart: base, vCount: mVc, iStart, iCount: ic - iStart });
+      noteMissing(this.#missingNormalRanges, base, mVc);
     }
     return this;
   }
@@ -248,18 +256,9 @@ export class MeshBuilder {
       normals = computeNormals(positions, indices);
     } else {
       normals = this.#nrm.slice(0, vc * 3);
-      for (const rng of this.#missingNormalRanges) {
-        if (rng.iCount > 0) {
-          const subPos = positions.subarray(rng.vStart * 3, (rng.vStart + rng.vCount) * 3);
-          const localIdx = new Uint32Array(rng.iCount);
-          for (let i = 0; i < rng.iCount; i++) localIdx[i] = indices[rng.iStart + i] - rng.vStart;
-          normals.set(computeNormals(subPos, localIdx), rng.vStart * 3);
-        } else {
-          for (let v = 0; v < rng.vCount; v++) {
-            const o = (rng.vStart + v) * 3;
-            normals[o] = 0; normals[o + 1] = 1; normals[o + 2] = 0;
-          }
-        }
+      if (this.#missingNormalRanges.length > 0) {
+        const computed = computeNormals(positions, indices);
+        for (const { vStart, vCount } of this.#missingNormalRanges) normals.set(computed.subarray(vStart * 3, (vStart + vCount) * 3), vStart * 3);
       }
     }
     const bounds = computeBounds(positions);

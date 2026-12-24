@@ -21,6 +21,7 @@ const NUMBER_OPTIONS = [
 ];
 
 const MAX_CONSTRAINT_PLANES = 16;
+const NEAR_GROUND = 0.006; // metres; feet this close above where they would rest stand already (about one tick of falling)
 
 /**
  * Simultaneous multi-plane constraint solver (Jolt `CharacterVirtual::SolveConstraints` style).
@@ -109,6 +110,9 @@ export function createCharacterController(world, options = {}) {
   let length = max(0, height - 2 * radius);
   let crouching = false;
   const minGroundY = cos((maxSlopeDeg * Math.PI) / 180);
+  /** How far straight above ground the feet rest: `skinWidth` from its surface, which is more on a slope. */
+  const restGap = (normalY) => skinWidth / max(normalY, 0.1);
+  const maxRestGap = restGap(minGroundY);
   const snapDistance = options.snapDistance ?? max(stepHeight, 0.35);
   let mask = checkBits(options.mask ?? ALL_LAYERS, who, 'mask');
   const fixedDt = world.fixedDt;
@@ -130,6 +134,8 @@ export function createCharacterController(world, options = {}) {
   let lastPlatVz = 0;
   let groundId = null;
   let groundWas = null; // where the ground body was after the last move
+  const movedTo = new Float64Array(feet); // where the last move ended
+  let stood = false; // stood before a small correction: the next move still holds on to the ground
 
   // A hit, here and in the worlds: [distance, body id, direction away from it (3), point (3)].
   const sweep = (mx, my, mz, hits, fx = feet[0], fy = feet[1], fz = feet[2], useLength = length) => {
@@ -167,6 +173,26 @@ export function createCharacterController(world, options = {}) {
   };
 
   const standOnHit = (hit, holds = true) => standOn(hit[2], hit[3], hit[4], holds, holds ? hit[1] : null);
+
+  const groundRightUnder = (place) => {
+    const hit = sweep(0, -(NEAR_GROUND + maxRestGap), 0, null, ...place);
+    // At distance 0 the capsule is inside something, and the direction of the hit says nothing.
+    return hit?.[0] > 1e-6 && hit[3] >= minGroundY && hit[0] - restGap(hit[3]) <= NEAR_GROUND ? hit : null;
+  };
+
+  /**
+   * Stand on what is right under the feet of a character that was put here, without moving it. `groundWas` stays null: where that
+   * ground was before is unknown, so the next move() is not carried and takes over no speed.
+   */
+  const findGround = () => {
+    const place = [...feet];
+    let ground = groundRightUnder(place);
+    if (!ground) {
+      world._pushOut(place, radius, length, mask, ignored, null, skinWidth + 1e-4); // out of what it is inside, as every move starts
+      ground = groundRightUnder(place);
+    }
+    if (ground) standOnHit(ground);
+  };
 
   /** Take out the part of `vector` that goes into a surface. */
   const removeInto = (vector, nx, ny, nz) => {
@@ -365,8 +391,12 @@ export function createCharacterController(world, options = {}) {
     if (!(checkNumber(dt, 'move()', 'dt') > 0)) return result();
     if (moveOptions?.crouch !== undefined) setCrouch(!!moveOptions.crouch);
     const hits = new Set();
-    const wasGrounded = grounded;
     const pull = checkNumber(moveOptions?.gravity ?? gravity, 'move()', 'gravity');
+    // Just created or teleported: without a pull down it does not stand, and with one, what is underfoot may have arrived since.
+    if (grounded && groundWas === null && pull >= 0) leaveGround();
+    if (!grounded && velocity[1] === 0 && pull < 0) findGround();
+    const wasGrounded = grounded || (stood && pull < 0);
+    stood = false;
     let steppedUp = false;
     let jumped = false;
     let platVx = 0, platVy = 0, platVz = 0;
@@ -402,7 +432,7 @@ export function createCharacterController(world, options = {}) {
     } else if (grounded) {
       // Allow inheriting the previous tick's carried velocity (e.g. jump triggered before platform's next step)
       // or the body's live linear velocity if driven dynamically.
-      const st = groundId !== null ? world.getBodyState(groundId) : null;
+      const st = was ? world.getBodyState(groundId) : null;
       if (st?.linVel && (st.linVel[0] !== 0 || st.linVel[1] !== 0 || st.linVel[2] !== 0)) {
         platVx = st.linVel[0];
         platVy = st.linVel[1];
@@ -503,20 +533,22 @@ export function createCharacterController(world, options = {}) {
     // Vertical movement (gravity / jump / ceiling / steep slope slide).
     const dy = velocity[1] * dt;
     if (abs(dy) > 1e-7) {
-      const hit = sweep(0, dy >= 0 ? dy + skinWidth : dy - skinWidth, 0, hits);
-      if (hit) {
-        if (hit[0] > skinWidth) feet[1] += (dy >= 0 ? 1 : -1) * min(abs(dy), hit[0] - skinWidth);
-        else pushOut(hit);
-        if (dy < 0 && hit[3] < minGroundY) {
-          standOnHit(hit, false);
-          removeInto(velocity, hit[2], hit[3], hit[4]);
-        } else {
-          if (dy < 0) standOnHit(hit);
-          velocity[1] = 0;
-        }
-      } else {
+      const hit = sweep(0, dy >= 0 ? dy + skinWidth : dy - maxRestGap, 0);
+      const isGround = dy < 0 && hit?.[3] >= minGroundY;
+      // Feet come to rest where the next move finds nothing to push out of. A push out of a slope goes downhill, so one in every
+      // move would let a standing character creep down.
+      const free = hit ? hit[0] - (isGround ? restGap(hit[3]) : skinWidth) : Infinity;
+      if (free > abs(dy)) {
         feet[1] += dy;
         if (!steppedUp) leaveGround();
+      } else {
+        if (hit[1] != null) hits.add(hit[1]);
+        if (free > 0) feet[1] += dy < 0 ? -free : free;
+        else if (isGround) shift(hit[2], hit[3], hit[4], -free * hit[3]);
+        else pushOut(hit);
+        if (dy < 0) standOnHit(hit, isGround);
+        if (dy < 0 && !isGround) removeInto(velocity, hit[2], hit[3], hit[4]);
+        else velocity[1] = 0;
       }
     }
 
@@ -524,7 +556,7 @@ export function createCharacterController(world, options = {}) {
     if (wasGrounded && !grounded && !jumped && velocity[1] <= 0 && snapDistance > 0) {
       const ground = sweep(0, -(snapDistance + skinWidth), 0, hits);
       if (ground && ground[3] >= minGroundY) {
-        if (ground[0] > skinWidth) feet[1] -= ground[0] - skinWidth;
+        feet[1] -= ground[0] - restGap(ground[3]);
         standOnHit(ground);
         velocity[1] = 0;
       }
@@ -547,6 +579,7 @@ export function createCharacterController(world, options = {}) {
     }
     if (grounded) coyoteTimer = coyoteTime;
     groundWas = grounded ? groundAt() : null;
+    movedTo.set(feet);
     if (syncId !== null) world.setBodyPosition(syncId, [feet[0], feet[1] + height * 0.5, feet[2]]);
     return result(steppedUp, [...hits]);
   }
@@ -595,11 +628,18 @@ export function createCharacterController(world, options = {}) {
     addIgnore,
     removeIgnore,
     teleport(position) {
-      write(feet, 0, checkVector(position, 'teleport()', 'position'), 3);
+      const [x, y, z] = checkVector(position, 'teleport()', 'position');
+      // A correction by a few centimetres, as from a server, must not end a step up that is under way: that needs the coyote time.
+      const near = hypot(x - movedTo[0], y - movedTo[1], z - movedTo[2]) < 0.05;
+      if (!near) coyoteTimer = 0;
+      stood = near && (grounded || stood);
+      write(feet, 0, [x, y, z], 3);
       velocity.fill(0);
       pushX = pushZ = 0;
       lastPlatVx = lastPlatVy = lastPlatVz = 0;
-      groundId = groundWas = null;
+      leaveGround();
+      write(groundNormal, 0, [0, 1, 0], 3);
+      if (gravity < 0) findGround();
     },
     setVelocity(value) {
       write(velocity, 0, checkVector(value, 'setVelocity()', 'velocity'), 3);
@@ -622,6 +662,8 @@ export function createCharacterController(world, options = {}) {
     restore(saved) {
       checkSnapshot(saved, 'character');
       feet.set(saved.position);
+      movedTo.set(feet);
+      stood = false;
       velocity.set(saved.velocity);
       groundNormal.set(saved.groundNormal);
       ({
@@ -641,6 +683,7 @@ export function createCharacterController(world, options = {}) {
     },
   };
 
+  if (gravity < 0) findGround();
   const index = world._addController(controller);
   if (!controller.id) controller.id = `character_${index}`;
   return controller;

@@ -485,34 +485,38 @@ export function layoutTextGlyphs(text, font, opts = {}) {
 
   const rawLines = str.split(/\r?\n/);
   const lines = [];
+  // Spaces at the end of a line are not seen, so they neither count for its width nor start a new line.
+  const blank = (ch) => ch === ' ' || ch === '\t';
+  const endLine = (items) => {
+    let end = items.length;
+    while (end > 0 && blank(items[end - 1].ch)) end--;
+    lines.push({ items, width: items.slice(0, end).reduce((sum, it) => sum + it.adv, 0) });
+  };
   for (const raw of rawLines) {
     const clusters = splitGraphemes(raw);
-    if (!clusters.length) { lines.push({ items: [], width: 0 }); continue; }
     let cur = [], curW = 0, lastBreak = -1;
     for (let i = 0; i < clusters.length; i++) {
       const ch = clusters[i];
       const gm = lookup(ch);
       const kern = cur.length > 0 && font.kerning ? (font.kerning.get(`${cur[cur.length - 1].ch}\0${ch}`) ?? 0) * fontSize : 0;
       const adv = gm.advance * fontSize + kern + (cur.length > 0 ? letterSpacing : 0);
-      if (curW + adv > maxWidth && cur.length > 0) {
+      if (curW + adv > maxWidth && cur.length > 0 && !blank(ch)) {
         if (lastBreak >= 0) {
-          const head = cur.slice(0, lastBreak);
+          endLine(cur.slice(0, lastBreak));
           const tail = cur.slice(lastBreak + 1);
-          const headW = head.reduce((a, b) => a + b.adv, 0);
-          lines.push({ items: head, width: headW });
           cur = tail;
           curW = tail.reduce((a, b) => a + b.adv, 0);
           lastBreak = -1;
         } else {
-          lines.push({ items: cur, width: curW });
+          endLine(cur);
           cur = []; curW = 0; lastBreak = -1;
         }
       }
-      if (ch === ' ') lastBreak = cur.length;
+      if (blank(ch)) lastBreak = cur.length;
       cur.push({ ch, gm, adv });
       curW += adv;
     }
-    lines.push({ items: cur, width: curW });
+    endLine(cur);
   }
 
   let blockW = 0;
@@ -916,6 +920,9 @@ export function createMsdfText(viewer, id, text, opts = {}) {
     handle: null,
   };
 
+  const redraw = () => viewer?.renderer?.opts?.onNeedsFrame?.();
+  const unit = (v, dflt) => { const n = parseFloat(v); return clamp(Number.isNaN(n) ? dflt : n, 0, 1); }; // 0 is a value, not a missing one
+
   const writeUniforms = () => {
     const f = block.uniF32;
     const u = new Uint32Array(f.buffer);
@@ -926,7 +933,7 @@ export function createMsdfText(viewer, id, text, opts = {}) {
     const shCol = parseColorLinear(style.shadowColor);
     f[16] = col[0]; f[17] = col[1]; f[18] = col[2]; f[19] = 1;
     f[20] = olCol[0]; f[21] = olCol[1]; f[22] = olCol[2]; f[23] = 1;
-    f[24] = shCol[0]; f[25] = shCol[1]; f[26] = shCol[2]; f[27] = clamp(Number(style.shadowOpacity) || 0.65, 0, 1);
+    f[24] = shCol[0]; f[25] = shCol[1]; f[26] = shCol[2]; f[27] = unit(style.shadowOpacity, 0.65);
     f[28] = font.distanceRange ?? 8;
     f[29] = clamp(Number(style.outlineWidth) || 0, 0, 0.45);
     f[30] = style.shadowOffset ? (Number(style.shadowOffset[0]) || 0) / Math.max(font.atlasW, 1) : 0;
@@ -935,9 +942,10 @@ export function createMsdfText(viewer, id, text, opts = {}) {
     u[33] = style.sizeAttenuation ? 1 : 0;
     u[34] = block.pickId >>> 0;
     u[35] = font.isMsdf ? 1 : 0;
-    f[36] = font.atlasW; f[37] = font.atlasH; f[38] = clamp(Number(style.opacity) ?? 1, 0, 1); f[39] = 0;
+    f[36] = font.atlasW; f[37] = font.atlasH; f[38] = unit(style.opacity, 1); f[39] = 0;
     if (mgr?.isWebGpu && block.uniBuf) {
       mgr.device.queue.writeBuffer(block.uniBuf, 0, f, 0, 40);
+      redraw();
     }
   };
 
@@ -959,6 +967,9 @@ export function createMsdfText(viewer, id, text, opts = {}) {
     }
     return customAtlasSource;
   };
+
+  /** Where the quads of the fallback stand. Every part is named, so a rotation that was taken away does not stay. */
+  const placement = () => ({ pos: style.pos ?? [0, 0, 0], ...(style.quat ? { quat: style.quat } : { rot: style.rot ?? [0, 0, 0] }), scale: style.scale ?? [1, 1, 1] });
 
   const rebuild = () => {
     block.layout = layoutTextGlyphs(currentText, font, style);
@@ -989,7 +1000,6 @@ export function createMsdfText(viewer, id, text, opts = {}) {
       }
       writeUniforms();
       mgr._ensurePasses(style.depthTest !== false, style.depthTest === false);
-      viewer.renderer?.opts?.onNeedsFrame?.();
     } else if (viewer && typeof viewer.add === 'function') {
       // WebGL 2 / Software fallback: standard quad mesh wearing alpha-coverage texture (white RGB + smoothstepped SDF alpha)
       const mesh = buildFallbackQuadMesh(glyphs);
@@ -1004,14 +1014,13 @@ export function createMsdfText(viewer, id, text, opts = {}) {
         depthWrite: false,
         baseColorTexture: texDesc,
       };
-      const xform = { pos: style.pos, ...(style.quat ? { quat: style.quat } : style.rot ? { rot: style.rot } : {}), scale: style.scale };
       if (!block.fallbackAdded) {
-        viewer.add({ id: textId, mesh, material: mat, transform: xform, castShadow: false });
+        viewer.add({ id: textId, mesh, material: mat, transform: placement(), castShadow: false, visible: block.visible });
         block.fallbackAdded = true;
       } else {
         viewer.setMesh?.(textId, mesh);
         viewer.updateMaterial?.(textId, mat);
-        viewer.updateTransform?.(textId, xform);
+        viewer.updateTransform?.(textId, placement());
       }
     }
   };
@@ -1028,11 +1037,16 @@ export function createMsdfText(viewer, id, text, opts = {}) {
       if (disposed || !patch) return;
       const prevDepth = style.depthTest;
       Object.assign(style, patch);
+      if (patch.rot && !patch.quat) style.quat = null; // the rotation given last counts, as in setTransform()
+      if (patch.visible != null) handle.setVisible(patch.visible);
       if (patch.fontSize != null || patch.maxWidth != null || patch.align != null || patch.anchorX != null || patch.anchorY != null || patch.lineHeight != null || patch.letterSpacing != null || prevDepth !== style.depthTest) {
         rebuild();
       } else {
         writeUniforms();
-        if (block.fallbackAdded) viewer?.updateMaterial?.(textId, { color: style.color, opacity: style.opacity, depthTest: style.depthTest !== false });
+        if (block.fallbackAdded) {
+          viewer?.updateMaterial?.(textId, { color: style.color, opacity: style.opacity, depthTest: style.depthTest !== false });
+          if (['pos', 'rot', 'quat', 'scale'].some((k) => k in patch)) viewer?.updateTransform?.(textId, placement());
+        }
       }
     },
     setTransform(t = {}) {
@@ -1048,6 +1062,7 @@ export function createMsdfText(viewer, id, text, opts = {}) {
       if (disposed) return;
       block.visible = Boolean(v);
       if (block.fallbackAdded) viewer?.setVisible?.(textId, block.visible);
+      else redraw();
     },
     getBounds() { return block.layout?.bounds ?? { min: [0, 0, 0], max: [0, 0, 0], center: [0, 0, 0], size: [0, 0, 0], radius: 0 }; },
     getGlyphCount() { return block.glyphCount; },
@@ -1056,6 +1071,7 @@ export function createMsdfText(viewer, id, text, opts = {}) {
       disposed = true;
       if (mgr) { mgr.blocks.delete(textId); mgr.cleanupIfEmpty(); }
       if (block.fallbackAdded) viewer?.remove?.(textId);
+      else redraw();
       for (const r of [block.uniBuf, block.glyphBuf, block.customTex]) {
         try { r?.destroy(); } catch { /* gone with device */ }
       }

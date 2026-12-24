@@ -121,7 +121,7 @@ export interface McpServer {
 /** Run automatic physical, spatial, optical, framing, and static-field lint checks on a scene or IR document. */
 export declare function lintScene(scene: RenderSceneInput | IRDocument, opts?: LintOptions): LintResult;
 
-/** Serve MCP requests from stdin, one at a time. Messages are lines of JSON, or have a Content-Length header. */
+/** Serve MCP requests from stdin, one at a time. Messages are lines of JSON, or have a Content-Length header. A JSON-RPC batch gets one array of answers. */
 export declare function startMcpServer(opts?: McpServerOptions): McpServer;
 
 /** Format any lint, check, patch, or still result into a strict `<= maxLines` compact JSON string. */

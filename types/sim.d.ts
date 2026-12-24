@@ -279,6 +279,7 @@ export interface WalkabilityResult {
   reached: boolean;
   elapsedSeconds: number;
   stuckAt: Vec3 | null;
+  /** What stops the walker. Empty when only the time ran out, on an open way. */
   blockingObjectIds: string[];
   maxPenetration: number;
   pathSamples: Vec3[];
@@ -552,6 +553,11 @@ export interface CharacterController {
   setIgnore(ids: BodyRef | Iterable<BodyRef> | null): void;
   addIgnore(id: BodyRef): void;
   removeIgnore(id: BodyRef): void;
+  /**
+   * Puts the feet here, standing still. `grounded` tells at once whether there is ground right under them, so the next `move()` can
+   * jump from a floor but not from the air. A moving platform carries the character from the second `move()` on. Without a
+   * `gravity` that pulls down, the character does not stand on anything.
+   */
   teleport(p: NumericArray): void;
   setVelocity(v: NumericArray): void;
   snapshot(): CharacterControllerSnapshot;
@@ -734,7 +740,11 @@ export declare function createInputManager(target?: EventTarget | null, opts?: I
 /** Create a zero-dependency spatial world (raycast, sphereCast, BVH, 2D-DDA heightfields, kinematics, exact triggers, swept-capsule support). */
 export declare function createSpatialWorld(opts?: SpatialWorldOptions): SpatialWorld;
 
-/** Create a swept-capsule character controller bound to a `SpatialWorld` or Rapier `PhysicsWorld`. */
+/**
+ * Create a swept-capsule character controller bound to a `SpatialWorld` or Rapier `PhysicsWorld`. When `pos` is right on
+ * ground and `gravity` pulls down, the character stands on it from the start, and the first `move()` can jump. A moving platform
+ * carries it from the second `move()` on.
+ */
 export declare function createCharacterController(
   world: SpatialWorld | PhysicsWorld,
   opts?: CharacterControllerOptions,

@@ -17,6 +17,7 @@ import { IR_PATCH_OPS, IR_SCHEMA, planPatch } from './src/ir/index.mjs';
 import { AOV_HOTKEY_MODES } from './src/viewer/camera.mjs';
 import { analyzeCoverage, renderSoftware } from './src/viewer/software.mjs';
 import { formatCompactResult, lintScene, startMcpServer } from './src/agent/index.mjs';
+import { packJsonScatterLayers } from './src/agent/linter.mjs';
 import { checkCamera, coverageSummary, enforcePartLimit, planSummary, toScene, validateUntrustedValue, MCP_LIMITS } from './src/agent/mcp.mjs';
 
 let CLI_VERSION = '1.1.0';
@@ -312,7 +313,7 @@ async function loadBakeInput(filePath) {
   }
   const { data } = await readJsonLimited(filePath);
   enforcePartLimit(data);
-  return { resolved, input: data, inputKind: 'json' };
+  return { resolved, input: packJsonScatterLayers(data), inputKind: 'json' };
 }
 
 function resolveCliCompression(flags) {

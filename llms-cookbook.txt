@@ -250,7 +250,7 @@ const undone = applied.ok ? undoPatch(applied.ir, applied.inversePatch) : null; 
 ```
 - Things must stand on something. Terrain and water count as ground; give any other floor `isGround: true`, and anything that hangs in the air `floatingAllowed: true`.
 - `meta: { environment: 'dusk', camera: { eye, target, fovDeg } }` in the document sets the light and the view of `stills` and `check`.
-- Patch operations: `set_param` (`target`, then `params`, `pos`, `rot`, `scale` or `material`), `set_material`, `add_base` (`target`, `node`), `delete_base`, `restore_tombstone`, `add_constraint` (`constraint`), `update_constraint` (`index` or `subject`, `changes`), `remove_constraint`, `set_pin` and `remove_pin` (`pinId`). Several at once: `{ ops: [...] }`.
+- Patch operations: `set_param` (`target`, then `params`, `pos`, `rot`, `scale` or `material`), `set_material`, `add_base` (`target`, `node`), `delete_base`, `restore_tombstone`, `add_constraint` (`constraint`), `update_constraint` (`constraintId`, `index` or `subject`, `changes`; those given together have to agree), `remove_constraint`, `set_pin` and `remove_pin` (`pinId`). Several at once: `{ ops: [...] }`.
 - Two objects that run into each other are only a hint in `check`, but stop a patch that causes it. Use `allowOverlap: true` when it is meant.
 
 ## Part 3: light and looks

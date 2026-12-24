@@ -2611,7 +2611,7 @@ export function runUpdateMeshVertices(r, ref, patch, opts = {}) {
 }
 
 /** Cold `GpuScene.updateGeometryInPlace` helper extracted to lazy `renderer-ops.mjs` for `/gpu` Brotli budget headroom. */
-export function runUpdateGeometryInPlace(w, rec, source, packVertices, packExtras, placeRecord, packSurfaceMasks = null) {
+export function runUpdateGeometryInPlace(w, rec, source, placeRecord, packSurfaceMasks = null) {
   const e = rec.mesh;
   if (!e || !source?.positions?.length) return false;
   const again = e.source === source;
@@ -2620,13 +2620,13 @@ export function runUpdateGeometryInPlace(w, rec, source, packVertices, packExtra
   const ix = source.indices, ic = source.indexCount ?? ix?.length ?? vc;
   if (vc !== e.vertices || ic !== e.count) return false;
   const newTargets = source.morphTargets ?? [];
-  if (newTargets.length * vc * 2 !== e.morphRoom || Boolean(source.joints) !== Boolean(e.source.joints)) return false;
+  if (newTargets.length * vc * 2 !== e.morphRoom || Boolean(source.joints) !== e.hasJoints) return false;
+  // Sparse skins and morphs have buffers of their own, sized by their content.
+  if (source.skinOffsets || source.morphOffsets || e.hasCsrSkin || e.hasCsrMorph) return false;
   const newTop = rec.obj.topology ?? source.topology ?? 'triangle-list';
   if (newTop !== rec.topology) return false;
 
-  const b = computeBounds(source.positions);
-  e.bounds = { center: b.center, half: b.size.map((s) => s / 2), radius: b.radius };
-  const sameIdx = again && ix === e.source.indices;
+  e.targets = newTargets;
   if (!again) {
     w.meshes.delete(e.source);
     e.source = source;
@@ -2636,20 +2636,23 @@ export function runUpdateGeometryInPlace(w, rec, source, packVertices, packExtra
   const vn = vc * 12, en = vc * 4;
   if (!w._vScratch || w._vScratch.length < vn) w._vScratch = new Float32Array(Math.max(vn, 1024));
   if (!w._eScratch || w._eScratch.length < en) w._eScratch = new Float32Array(Math.max(en, 256));
-  w.put(w.vertexBuffer, e.baseVertex * 48, packVertices(source, vc, w._vScratch.subarray(0, vn)));
-  if (source.colors || source.uvs1 || source.uvs || source.tangents) {
-    w.put(w.extraBuffer, e.baseVertex * 16, packExtras(source, vc, w._eScratch.subarray(0, en)));
-  }
+  const packed = w._vScratch.subarray(0, vn);
+  e.bounds = packWithBounds(source, vc, packed);
+  w.put(w.vertexBuffer, e.baseVertex * 48, packed);
+  w.putExtras(e, w._eScratch.subarray(0, en));
   if (packSurfaceMasks) {
     if (source.surfaceMasks?.length) w.put(w.ensureSurfaceMasksBuffer(), e.baseVertex * 4, packSurfaceMasks(source, vc));
     else if (w.surfaceMasksBuffer) w.put(w.surfaceMasksBuffer, e.baseVertex * 4, new Uint32Array(vc).fill(0x0000ffff));
   }
-  if (!sameIdx) {
+  // An animated mesh mostly keeps its triangles. Comparing them costs less than an upload, and far less than finding the edges again.
+  if (!sameIndices(ix, e.lastIndices, ic)) {
+    w.checkIndices(e); e.lastIndices = ix?.slice(0, ic) ?? null;
     if (e.indexFormat === 'uint16') w.put(w.indexBuffer16, e.firstIndex * 2, w._packIndices16(ix, ic, e.indexAlloc ?? ((ic + 1) & ~1)));
     else w.put(w.indexBuffer, e.firstIndex * 4, w._packIndices(ix, ic));
+    for (const x of w.wired(e)) x.wireStale = true;
   }
   if (e.deforms) runWriteSkinInPlace(w, e);
-  for (const x of again ? w.records : [rec]) if (x.mesh === e) placeRecord(x);
+  for (const x of again ? w.records : [rec]) if (x.mesh === e) { placeRecord(x); if (x.morphSlot >= 0) w.morphed(x); }
   if (again) for (const s of w.scatter) if (s.mesh === e) w.rescattered(s);
   w.cullDirty = true;
   return true;
@@ -2673,12 +2676,65 @@ export function runWriteSkinInPlace(w, e) {
   }
 }
 
-/** Lazily extract unique undirected triangle edges into `w.indexBuffer` for WebGPU 1.0 wireframe rendering. */
-export function ensureWireframeIndices(w, e) {
-  if (!w || !e || e.wireCount > 0) return e?.wireCount ?? 0;
-  const ix = e.source?.indices, ic = e.count | 0;
-  const triCount = Math.floor(ic / 3);
-  if (triCount <= 0) return 0;
+/** What `packVertices()` of gpu-scene.mjs and `computeBounds()` do, reading the positions once less: in an animated mesh this pays for `sameIndices()`. It goes in runs of 1,024 vertices because functions called that often are compiled in the first frame. */
+function packWithBounds(m, count, data) {
+  const pos = m.positions, n = pos.length, RUN = 1024, box = new Float64Array(6).fill(Infinity, 0, 3).fill(-Infinity, 3);
+  for (let v = 0; v < count; v += RUN) packRun(m, v, Math.min(count, v + RUN), data, box);
+  if (n !== count * 3 || box[0] > box[3]) { const b = computeBounds(pos); return { center: b.center, half: b.size.map((s) => s / 2), radius: b.radius }; }
+  const center = [0, 1, 2].map((k) => (box[k] + box[k + 3]) * 0.5);
+  let r2 = 0;
+  for (let i = 0; i < n; i += RUN * 3) r2 = farthest(pos, i, Math.min(n, i + RUN * 3), center, r2);
+  return { center, half: [0, 1, 2].map((k) => (box[k + 3] - box[k]) / 2), radius: Math.sqrt(r2) };
+}
+function packRun(m, i, end, data, box) {
+  const pos = m.positions, nrm = m.normals, uv = m.uvs, attr = m.attributes, sz = m.sizes;
+  let x0 = box[0], y0 = box[1], z0 = box[2], x1 = box[3], y1 = box[4], z1 = box[5];
+  for (let d = i * 12; i < end; i++, d += 12) {
+    const p = i * 3, t = i * 2, a = i * 4, x = pos[p], y = pos[p + 1], z = pos[p + 2];
+    if ((x + y + z) * 0 === 0) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; if (z < z0) z0 = z; if (z > z1) z1 = z; }
+    data[d] = x; data[d + 1] = y; data[d + 2] = z;
+    if (nrm) { data[d + 3] = nrm[p]; data[d + 4] = nrm[p + 1]; data[d + 5] = nrm[p + 2]; } else { data[d + 3] = 0; data[d + 4] = 1; data[d + 5] = 0; }
+    if (uv) { data[d + 6] = uv[t]; data[d + 7] = uv[t + 1]; } else { data[d + 6] = 0; data[d + 7] = 0; }
+    if (attr) { data[d + 8] = attr[a]; data[d + 9] = attr[a + 1]; data[d + 10] = attr[a + 2]; data[d + 11] = attr[a + 3]; }
+    else { data[d + 8] = 0; data[d + 9] = 1; data[d + 10] = 0; data[d + 11] = 1; }
+    if (sz) data[d + 11] = sz[i] ?? 1;
+  }
+  box[0] = x0; box[1] = y0; box[2] = z0; box[3] = x1; box[4] = y1; box[5] = z1;
+}
+function farthest(pos, from, to, [cx, cy, cz], r2) {
+  for (let i = from; i < to; i += 3) {
+    const x = pos[i] - cx, y = pos[i + 1] - cy, z = pos[i + 2] - cz, d = x * x + y * y + z * z;
+    if (d > r2 && d < Infinity) r2 = d;
+  }
+  return r2;
+}
+
+/** Whether the first `n` indices are those of `last`, the copy made when `setMesh()` last uploaded them: null for a mesh without indices, undefined when there is none. */
+function sameIndices(ix, last, n) {
+  if (!ix || !last) return (ix ?? null) === last;
+  // This runs in every frame of an animated mesh, and reading two at a time is faster. (As a float, an index of 2 ** 31 may pass for 0, but no mesh is that large.)
+  const Pair = ix.constructor !== last.constructor ? null : ix instanceof Uint32Array ? Float64Array : ix instanceof Uint16Array ? Int32Array : null;
+  let i = 0;
+  if (Pair && ix.byteOffset % Pair.BYTES_PER_ELEMENT === 0 && ix.length >= n && last.length >= n) {
+    const pairs = n >> 1, a = new Pair(ix.buffer, ix.byteOffset, pairs), b = new Pair(last.buffer, last.byteOffset, pairs);
+    while (i < pairs && a[i] === b[i]) i++;
+    if (i < pairs) return false;
+    i *= 2;
+  }
+  while (i < n && ix[i] === last[i]) i++;
+  return i === n;
+}
+
+/** Edge lists for the wireframes about to be drawn. Runs in `_sync()`, and once more `inFrame`, when callbacks may have set a mesh. */
+export function prepareWireframesOp(w, inFrame = false) {
+  for (const list of [w.lists.lines, w.lists.overlay]) for (const it of list) if (it.pipe === 'pWire') ensureWireframeIndices(w, it.mesh, inFrame);
+}
+
+/** Lazily extract unique undirected triangle edges into `w.indexBuffer` for WebGPU 1.0 wireframe rendering. `e` is a mesh or the part of one that a material group draws. Without users it has given its edges back and gets no new ones. */
+export function ensureWireframeIndices(w, e, inFrame = false) {
+  if (!w || !e || e.users <= 0 || (e.wireCount > 0 && !e.wireStale)) return e?.wireCount ?? 0;
+  const ix = e.lastIndices ?? e.source?.indices, at = e.sliceStart ?? 0, end = Math.min(at + (e.count | 0), ix?.length ?? Infinity);
+  const triCount = Math.max(0, Math.floor((end - at) / 3)), had = e.wireCount ?? 0;
   let cap = 64;
   while (cap < triCount * 6) cap <<= 1;
   const mask = cap - 1;
@@ -2697,16 +2753,21 @@ export function ensureWireframeIndices(w, e) {
     used[h] = 1; kA[h] = a; kB[h] = b;
     edges[outLen++] = a; edges[outLen++] = b;
   };
-  for (let i = 0; i + 2 < ic; i += 3) {
+  for (let i = at; i + 2 < end; i += 3) {
     const a = ix ? ix[i] : i, b = ix ? ix[i + 1] : i + 1, c = ix ? ix[i + 2] : i + 2;
     addEdge(a, b); addEdge(b, c); addEdge(c, a);
   }
-  if (!outLen) return 0;
-  e.wireCount = outLen;
-  e.wireFirstIndex = w.reserve(w.indices, outLen, (size) => {
-    w.indexBuffer = w.grown(w.indexBuffer, size * 4, w.indexUsage);
-    w.bundlesDirty = true;
-  });
+  if (outLen > had) {
+    // A frame under way uses the index buffer, so it must not grow now. Free room may hold what a callback just took away and this
+    // frame still draws. So the old edges are drawn until the next `_sync()`, unless the mesh was read again: they do not fit its new vertices.
+    if (inFrame && (e.lastIndices || !w.indices.free.some((f) => f.n >= outLen))) return had;
+    if (had) w.indices.release(e.wireFirstIndex, had);
+    e.wireFirstIndex = w.reserve(w.indices, outLen, (size) => {
+      w.indexBuffer = w.grown(w.indexBuffer, size * 4, w.indexUsage);
+      w.bundlesDirty = true;
+    });
+  } else if (had) w.indices.release(e.wireFirstIndex + outLen, had - outLen);
+  e.wireCount = outLen; e.wireStale = false;
   w.put(w.indexBuffer, e.wireFirstIndex * 4, edges.subarray(0, outLen));
   return outLen;
 }
@@ -3939,9 +4000,8 @@ export function freeRendererOp(r, destroyAll) {
 
 const AUTO_COMPACT_MIN_BYTES = 2 * 1024 * 1024;
 const AUTO_COMPACT_MAX_OCCUPANCY = 0.25;
-const COMPACT_VERTEX_STRIDE = 48;
-const COMPACT_EXTRA_STRIDE = 16;
-const COMPACT_SKIN_STRIDE = 24;
+/** Every buffer indexed by `baseVertex`, with its bytes per vertex. They share one allocator, so they move and shrink together. */
+const VERTEX_SLABS = [['vertexBuffer', 48, 'scene-vertices'], ['extraBuffer', 16, 'scene-extras'], ['skinBuffer', 24, 'scene-skin-weights'], ['surfaceMasksBuffer', 4, 'scene-surface-masks']];
 
 function shouldShrinkSlab(allocUnits, usedUnits, unitBytes, minUnits, force) {
   const curBytes = allocUnits * unitBytes;
@@ -3957,7 +4017,7 @@ function shouldShrinkSlab(allocUnits, usedUnits, unitBytes, minUnits, force) {
 }
 
 /**
- * Compact oversized GPU geometry slabs (`vertexBuffer`, `extraBuffer`, `skinBuffer`, `indexBuffer16`, `indexBuffer`, `morphBuffer`)
+ * Compact oversized GPU geometry slabs (`vertexBuffer`, `extraBuffer`, `skinBuffer`, `surfaceMasksBuffer`, `indexBuffer16`, `indexBuffer`, `morphBuffer`)
  * and external texture atlases after removals so peak VRAM genuinely drops back down.
  */
 export function runCompactMemoryOp(r, opts = null) {
@@ -3971,12 +4031,12 @@ export function runCompactMemoryOp(r, opts = null) {
     usedV += e.vertices | 0;
     if (e.indexFormat === 'uint16') usedI16 += (e.indexAlloc ?? ((e.count + 1) & ~1)) | 0;
     else usedI32 += (e.indexAlloc ?? e.count) | 0;
-    if (e.wireCount > 0) usedI32 += e.wireCount | 0;
+    for (const x of w.wired(e)) usedI32 += x.wireCount;
     usedMorph += e.morphRoom | 0;
   }
 
-  const vertGroupStride = COMPACT_VERTEX_STRIDE + COMPACT_EXTRA_STRIDE + (w.skinBuffer ? COMPACT_SKIN_STRIDE : 0);
-  const newVerts = shouldShrinkSlab(w.verts.size, usedV, vertGroupStride, 4096, force);
+  const slabs = VERTEX_SLABS.filter(([key]) => w[key]);
+  const newVerts = shouldShrinkSlab(w.verts.size, usedV, slabs.reduce((sum, [, stride]) => sum + stride, 0), 4096, force);
   const newI16 = shouldShrinkSlab(w.indices16.size, usedI16, 2, 256, force);
   const newI32 = shouldShrinkSlab(w.indices.size, usedI32, 4, usedI32 > 0 ? 1024 : 64, force);
   const newMorph = w.morphBuffer ? (usedMorph === 0 ? -1 : shouldShrinkSlab(w.morphs.size, usedMorph, 16, 64, force)) : 0;
@@ -3990,24 +4050,16 @@ export function runCompactMemoryOp(r, opts = null) {
     const { RangeAllocator } = w.verts.constructor ? { RangeAllocator: w.verts.constructor } : {};
 
     if (newVerts) {
-      const oldV = w.vertexBuffer, oldX = w.extraBuffer, oldS = w.skinBuffer;
-      const nextV = w.makeBuffer(newVerts * COMPACT_VERTEX_STRIDE, w.vertexUsage, null, 'scene-vertices');
-      const nextX = w.makeBuffer(newVerts * COMPACT_EXTRA_STRIDE, w.vertexUsage, null, 'scene-extras');
-      const nextS = oldS ? w.makeBuffer(newVerts * COMPACT_SKIN_STRIDE, w.vertexUsage, null, 'scene-skin-weights') : null;
+      const next = slabs.map(([, stride, label]) => w.makeBuffer(newVerts * stride, w.vertexUsage, null, label));
       const ra = new RangeAllocator(newVerts);
       for (const e of entries) {
         const vc = e.vertices | 0;
         const dst = vc > 0 ? ra.alloc(vc) : 0;
-        if (vc > 0) {
-          enc.copyBufferToBuffer(oldV, e.baseVertex * COMPACT_VERTEX_STRIDE, nextV, dst * COMPACT_VERTEX_STRIDE, vc * COMPACT_VERTEX_STRIDE);
-          enc.copyBufferToBuffer(oldX, e.baseVertex * COMPACT_EXTRA_STRIDE, nextX, dst * COMPACT_EXTRA_STRIDE, vc * COMPACT_EXTRA_STRIDE);
-          if (oldS && nextS) enc.copyBufferToBuffer(oldS, e.baseVertex * COMPACT_SKIN_STRIDE, nextS, dst * COMPACT_SKIN_STRIDE, vc * COMPACT_SKIN_STRIDE);
-        }
+        if (vc > 0) slabs.forEach(([key, stride], i) => enc.copyBufferToBuffer(w[key], e.baseVertex * stride, next[i], dst * stride, vc * stride));
         e.baseVertex = dst;
       }
-      freedBytes += (oldV.size - nextV.size) + (oldX.size - nextX.size) + (oldS && nextS ? (oldS.size - nextS.size) : 0);
-      w.vertexBuffer = nextV; w.extraBuffer = nextX; w.skinBuffer = nextS; w.verts = ra;
-      retire.push(oldV, oldX); if (oldS) retire.push(oldS);
+      slabs.forEach(([key], i) => { freedBytes += w[key].size - next[i].size; retire.push(w[key]); w[key] = next[i]; });
+      w.verts = ra;
       compacted = true;
     }
 
@@ -4039,10 +4091,10 @@ export function runCompactMemoryOp(r, opts = null) {
           if (n > 0) enc.copyBufferToBuffer(oldI32, e.firstIndex * 4, nextI32, dst * 4, n * 4);
           e.firstIndex = dst;
         }
-        if (e.wireCount > 0) {
-          const dstW = ra.alloc(e.wireCount);
-          enc.copyBufferToBuffer(oldI32, e.wireFirstIndex * 4, nextI32, dstW * 4, e.wireCount * 4);
-          e.wireFirstIndex = dstW;
+        for (const x of w.wired(e)) {
+          const dstW = ra.alloc(x.wireCount);
+          enc.copyBufferToBuffer(oldI32, x.wireFirstIndex * 4, nextI32, dstW * 4, x.wireCount * 4);
+          x.wireFirstIndex = dstW;
         }
       }
       freedBytes += oldI32.size - nextI32.size;
@@ -4080,14 +4132,9 @@ export function runCompactMemoryOp(r, opts = null) {
 
     // Refresh indirect scatter draws and morph metadata that reference baseVertex / firstIndex / morphAt
     for (const s of w.scatter) {
-      if (!s?.mesh) continue;
-      const draw = new Int32Array([s.mesh.count, 0, s.mesh.firstIndex, s.mesh.baseVertex, 0]);
-      d.queue.writeBuffer(s.drawReset, 0, draw);
-      d.queue.writeBuffer(s.draw, 0, draw);
+      if (s?.mesh) w.rescattered(s); // the draws start at 0 copies: the culling shader has to count them again
     }
-    for (const rec of w.records.objects) {
-      if (rec?.morphSlot >= 0 && rec.mesh) w.morphed(rec);
-    }
+    for (const rec of w.records) if (rec.morphSlot >= 0) w.morphed(rec);
     w.skinGroupsStale = true;
     w.bundlesDirty = true;
     w.regroup();

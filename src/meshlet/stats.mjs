@@ -1,5 +1,6 @@
 // Lazy async on-demand GPU stats replay, custom field WGSL, cutout shadow/pick & VisBuffer mount (`0 KB` in eager `@gelatin/engine/meshlet`).
 import { warnOnce } from '../core/index.mjs';
+import { extractFieldUniforms, packUniforms } from '../gpu/field-uniforms.mjs';
 import { SKY_STRUCTS } from '../gpu/pbr-include.mjs';
 
 export const NO_STATS = {
@@ -60,11 +61,32 @@ export async function readMeshletStatsImpl(id, device, queue, g, batch, state, c
   };
 }
 
+const F32_MAX = 3.4028234663852886e38;
+
+/**
+ * Gives a function from uniform values to the statements that set those which are not the declared ones: a meshlet
+ * shader has no buffer for them. Values that draw the same give the same text.
+ */
+export function uniformAssigner(wgsl, graph) {
+  const fields = extractFieldUniforms({ uniforms: graph?.uniforms, wgsl }), declared = packUniforms(fields, null);
+  return (values) => {
+    if (!values || Array.isArray(values)) return ''; // a graph lists its uniforms here, a material holds their values
+    const now = packUniforms(fields, values);
+    return fields.map(({ wgslField, wgslType, defaultValue }, k) => {
+      const width = Number(/^vec(\d)/.exec(wgslType)?.[1] ?? 1), v = Array.from(now.subarray(k * 4, k * 4 + width));
+      if (defaultValue != null && v.every((x, i) => x === declared[k * 4 + i])) return '';
+      // A number too large for 32 bits is infinity by now, which WGSL cannot write down
+      return `g4u.${wgslField}=${wgslType}(${v.map((x) => `${Math.max(-F32_MAX, Math.min(F32_MAX, x))}f`).join(',')});`;
+    }).join('');
+  };
+}
+
 /**
  * Shared WGSL field-material codegen for forward 1x & VisBuffer meshlets (`0 KB` in eager `@gelatin/engine/meshlet`).
  * Matches regular mesh `buildCustomFieldPbrWgsl` across `normal` (`normalSpace: 'tangent' | 'world'`),
  * `height` (analytic AD or `dpdx`/`dpdy`), `normalOffset`, `clearcoat`, `clearcoatRoughness` (`0.02` floor + gAa),
  * `clearcoatIor`, `clearcoatNormal`, `thickness`, `sss`, `specular`, `sheenColor`/`sheenRoughness`, `ao`, and `emissive`.
+ * Uniforms are written into the shader with the values the material has now; a value set later needs a new shader.
  */
 export function compileMeshletFieldEval(fieldOrGraph, opts = {}, vars = {}) {
   const isObj = fieldOrGraph && typeof fieldOrGraph === 'object';
@@ -116,8 +138,11 @@ export function compileMeshletFieldEval(fieldOrGraph, opts = {}, vars = {}) {
     }
     return `G4FieldInput(${args.join(',')})`;
   };
+  const assigned = hU ? uniformAssigner(s, graph)(opts?.uniforms ?? fieldOrGraph?.uniforms) : '';
+  // G4_POM_MIN and G4_POM_MAX are the relief range of the declared values.
+  const pomRange = assigned && usePom && /\bfn\s+g4_pom_range\b/.test(s) ? 'let pRg=g4_pom_range(g4u);let G4_POM_MIN=pRg.x;let G4_POM_MAX=pRg.y;' : '';
   const uniDecl = hU
-    ? (/\bfn\s+g4_default_uniforms\b/.test(s) ? 'var g4u:G4FieldUniforms=g4_default_uniforms();' : 'var g4u:G4FieldUniforms;')
+    ? `${/\bfn\s+g4_default_uniforms\b/.test(s) ? 'var g4u:G4FieldUniforms=g4_default_uniforms();' : 'var g4u:G4FieldUniforms;'}${assigned}${pomRange}`
     : '';
   const hCall = (fiExpr) => (hU ? `g4_eval_material_height(${fiExpr},g4u)` : `g4_eval_material_height(${fiExpr})`);
   let gradCall = hasAnalyticGrad ? `${gradFn}(fi)` : '';

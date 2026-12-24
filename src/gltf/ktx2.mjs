@@ -816,7 +816,7 @@ self.onmessage = async (ev) => {
         const mod = await import(moduleUrl);
         cachedParse = mod.parseKTX2;
       } catch (importErr) {
-        self.postMessage({ id, ok: true, result: { __needsInlineFallback: true, reason: String(importErr) } });
+        self.postMessage({ id, ok: true, result: { __needsInlineFallback: true, reason: String(importErr), bytes } }, [bytes.buffer]);
         return;
       }
     }
@@ -905,8 +905,6 @@ export async function transcodeKtx2Async(input, opts = {}) {
   const workerPool = pool ?? getSharedKtx2WorkerPool();
   const canTransferDirect = transferInput && rawBytes.byteOffset === 0 && rawBytes.byteLength === rawBytes.buffer.byteLength;
   const payloadBytes = canTransferDirect ? rawBytes : rawBytes.slice();
-  // Keep a safe copy for inline fallback if the input buffer was transferred and the worker errors.
-  const fallbackBytes = canTransferDirect ? null : rawBytes;
   const moduleUrl = new URL('./ktx2.mjs', import.meta.url).href;
 
   const res = await workerPool.submit(
@@ -916,11 +914,15 @@ export async function transcodeKtx2Async(input, opts = {}) {
       signal,
       timeoutMs,
       transferables: [payloadBytes.buffer],
-      fallback: () => parseKTX2(fallbackBytes ?? rawBytes, opts),
+      // An input that was handed over is gone after a crash; the pool's payload then says so
+      fallback: (task) => parseKTX2(canTransferDirect ? task.bytes : rawBytes, opts),
     },
   );
   if (res?.__needsInlineFallback) {
-    return parseKTX2(fallbackBytes ?? rawBytes, opts);
+    if (canTransferDirect && !res.bytes) {
+      throw new Error(`KTX2 worker could not load its decoder (${res.reason ?? 'unknown'}) and did not return the transferred input. Call transcodeKtx2Async without transferInput.`);
+    }
+    return parseKTX2(canTransferDirect ? res.bytes : rawBytes, opts);
   }
   return res;
 }

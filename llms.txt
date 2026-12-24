@@ -1,4 +1,4 @@
-# Gelatin (`@gelatin/engine`) — v1.8.0
+# Gelatin (`@gelatin/engine`) — v1.9.0
 
 Website: https://gelatin.dev | Native runtime: https://github.com/IanCadle/gelatin-native | Three.js bridge: https://github.com/IanCadle/gelatin-three-bridge
 A 3D engine with no dependencies, for Node 22+ and the browser (ES modules, types in `types/`). It draws with WebGPU, and falls back to WebGL 2, then to a software renderer.

@@ -416,6 +416,7 @@ export function compileField(builderFn, opts = {}) {
     heightCpu,
     hasPom: wgslRes.hasPom,
     heightRange: wgslRes.heightRange,
+    heightRangeAt: wgslRes.heightRangeAt,
     uniforms,
     uniformLayout,
     hasAnalyticalHeightGrad: wgslRes.hasAnalyticalHeightGrad,
@@ -427,7 +428,8 @@ export function compileField(builderFn, opts = {}) {
     optimizationReport: graph.optimizationReport,
     usedInputs: Array.from(graph.usedInputs),
     usedHelpers: wgslRes.usedHelpers,
-    hash: graph.hash,
+    // The graph hash leaves out the declared values of uniforms, which the relief range in the code depends on.
+    hash: wgslRes.hasPom ? `${graph.hash}:${wgslRes.heightRange}` : graph.hash,
   };
 }
 
@@ -818,9 +820,7 @@ function buildControlFlowMaterialCode(compiledVtx, surfaceKeys, target = 'wgsl')
       inputStruct,
       `struct G4MaterialOut {\n  color: vec3<f32>,\n  roughness: f32,\n  metallic: f32,\n  height: f32,\n  clearcoat: f32,\n  emissive: vec3<f32>,\n${optFields ? `${optFields}\n` : ''}};`,
     ];
-    if (compiledVtx.hasPom && compiledVtx.heightRange) {
-      parts.push(`const G4_POM_MIN: f32 = ${fmtFloat(compiledVtx.heightRange[0])};\nconst G4_POM_MAX: f32 = ${fmtFloat(compiledVtx.heightRange[1])};`);
-    }
+    if (compiledVtx.hasPom) parts.push(compiledVtx._pomRange.wgsl());
     if (hasU) parts.push('fn g4_default_uniforms() -> G4FieldUniforms {\n  return g4_default_vertex_uniforms();\n}');
     const params = hasU ? 'inp: G4FieldInput, u: G4FieldUniforms' : 'inp: G4FieldInput';
     if (compiledVtx.hasSurfaceStage) {
@@ -866,9 +866,7 @@ function buildControlFlowMaterialCode(compiledVtx, surfaceKeys, target = 'wgsl')
     inputStruct,
     `struct G4MaterialOut {\n  vec3 color;\n  float roughness;\n  float metallic;\n  float height;\n  float clearcoat;\n  vec3 emissive;\n${optFields ? `${optFields}\n` : ''}};`,
   ];
-  if (compiledVtx.hasPom && compiledVtx.heightRange) {
-    parts.push(`const float G4_POM_MIN = ${fmtFloat(compiledVtx.heightRange[0])};\nconst float G4_POM_MAX = ${fmtFloat(compiledVtx.heightRange[1])};`);
-  }
+  if (compiledVtx.hasPom) parts.push(compiledVtx._pomRange.glsl());
   if (hasU) parts.push('G4FieldUniforms g4_default_uniforms() {\n  return g4_default_vertex_uniforms();\n}');
   const params = hasU ? 'G4FieldInput inp, G4FieldUniforms u' : 'G4FieldInput inp';
   if (compiledVtx.hasSurfaceStage) {
@@ -1043,7 +1041,7 @@ export function defineMaterial(builderOrName, maybeBuilderOrOpts = {}, maybeOpts
       ast: null, wgsl: wgslMat, wgslVertex: cv.wgslVertex, wgslVertexModule: cv.wgsl, glsl: glslMat, cpu: evalSurf,
       heightCpu: cv.hasPom ? (inp) => evalSurf(inp).height ?? 0 : null,
       uniforms: usedUniforms, uniformLayout: layoutFieldUniformsStd140(usedUniforms), hasAnalyticalHeightGrad: false, heightGradFn: null,
-      bandLimit, relief, hasPom: cv.hasPom, heightRange: cv.heightRange,
+      bandLimit, relief, hasPom: cv.hasPom, heightRange: cv.heightRange, heightRangeAt: cv.heightRangeAt,
       ...chFlags((ch) => sKeys.has(ch)),
       hasVertexStage: cv.hasVertexStage, hasSurfaceStage: cv.hasSurfaceStage, hasControlFlow: cv.hasControlFlow,
       displacementSpace: cv.displacementSpace, maxDisplacement: cv.maxDisplacement, maxDisplacementSource: cv.maxDisplacementSource,
@@ -1068,7 +1066,7 @@ export function defineMaterial(builderOrName, maybeBuilderOrOpts = {}, maybeOpts
       ast: channels, wgsl: compiled.wgsl, glsl: compiled.glsl, cpu: compiled.cpu, heightCpu: compiled.heightCpu,
       uniforms: usedUniforms, uniformLayout: compiled.uniformLayout,
       hasAnalyticalHeightGrad: compiled.hasAnalyticalHeightGrad, heightGradFn: compiled.heightGradFn,
-      bandLimit, relief, hasPom: compiled.hasPom, heightRange: compiled.heightRange,
+      bandLimit, relief, hasPom: compiled.hasPom, heightRange: compiled.heightRange, heightRangeAt: compiled.heightRangeAt,
       ...chFlags((ch) => Object.hasOwn(channels, ch)),
       hoistCandidates: compiled.hoistCandidates, sourceTags: compiled.sourceTags, optimizationReport: compiled.optimizationReport,
       usedInputs: compiled.usedInputs, usedHelpers: compiled.usedHelpers,

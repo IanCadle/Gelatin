@@ -9,7 +9,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { CONSTRAINT_RULES } from '../constraints/index.mjs';
-import { didYouMean, encodePNG, entryTransform, ENVIRONMENT_PRESETS, MAX_CLUSTER_LIGHTS, normalizeEnvironment, packCompactScatter, wornMaterial } from '../core/index.mjs';
+import { didYouMean, encodePNG, entryTransform, ENVIRONMENT_PRESETS, MAX_CLUSTER_LIGHTS, normalizeEnvironment, wornMaterial } from '../core/index.mjs';
 import { CANONICAL_GENERATORS, GENERATOR_LIMITS } from '../ir/generators.mjs';
 import { applyPatch, IR_PATCH_OPS, IR_SCHEMA, isIRDocument, materializeIRToScene, planPatch } from '../ir/index.mjs';
 import { environmentProblems } from '../ir/material.mjs';
@@ -20,7 +20,7 @@ import { AOV_HOTKEY_MODES } from '../viewer/camera.mjs';
 import { BACKEND_SUPPORT, isFilled, supports } from '../viewer/fallback.mjs';
 import { analyzeCoverage, renderSoftware } from '../viewer/software.mjs';
 import { isWasmLoaded, WASM_ABI_VERSION } from '../wasm/index.mjs';
-import { lintScene } from './linter.mjs';
+import { lintScene, packJsonScatterLayers } from './linter.mjs';
 
 const MCP_PROTOCOL_VERSION = '2025-11-25';
 const SUPPORTED_PROTOCOL_VERSIONS = Object.freeze([
@@ -57,6 +57,8 @@ export const MCP_LIMITS = Object.freeze({
   maxPayloadBytes: 2 * 1024 * 1024,
   maxJsonDepth: 16,
   maxParts: 512,
+  /** Messages in one JSON-RPC batch. Their answers are kept until the last one is ready, and each may hold an image. */
+  maxBatch: 64,
   maxRenderDim: 1024,
   /** Problems listed in one answer. The rest are counted in `truncated`. */
   maxListed: 100,
@@ -139,20 +141,6 @@ function checkSceneWork(scene) {
   const triangles = list(scene.objects ?? scene.nodes).reduce((sum, o) => sum + countTriangles(o), 0) +
     list(scene.scatterLayers).reduce((sum, layer) => sum + countTriangles(layer) * copies(layer), 0);
   refuseWork(triangles * TRIANGLE_COST, 'Lower the number of triangles or scattered copies.');
-}
-
-/** Pack JSON scatter record arrays into 32-byte binary buffers so software/WebGPU renderers and lint framing draw them. */
-function packJsonScatterLayers(doc) {
-  if (!doc || isIRDocument(doc) || !Array.isArray(doc.scatterLayers)) return doc;
-  if (!doc.scatterLayers.some((l) => isObject(l) && Array.isArray(l.records))) return doc;
-  return {
-    ...doc,
-    scatterLayers: doc.scatterLayers.map((l) => {
-      if (!isObject(l) || !Array.isArray(l.records)) return l;
-      if (l.records.some((r) => !isObject(r) || !Array.isArray(r.pos) || r.pos.length !== 3 || !r.pos.every(Number.isFinite))) return l;
-      return { ...l, records: packCompactScatter(l.records), count: l.count ?? l.records.length };
-    }),
-  };
 }
 
 /** A drawable scene from an IR document or a plain scene. */
@@ -933,7 +921,7 @@ function worstOf(list) {
 
 function toolLint(args) {
   const target = targetOf(args, 'gelatin_lint');
-  const { coverage, ...result } = lintScene(packJsonScatterLayers(target), { ...args.opts, buildContext: { maxWork: MCP_LIMITS.maxWork } });
+  const { coverage, ...result } = lintScene(target, { ...args.opts, buildContext: { maxWork: MCP_LIMITS.maxWork } });
   const { listed: diagnostics, truncated } = worstOf(result.diagnostics);
   return { ...result, diagnostics, truncated, coverage: coverage && coverageSummary(coverage) };
 }
@@ -1014,42 +1002,45 @@ function collectOmittedFeatures(backend, scene, environmentOverride) {
   return [...omitted].sort();
 }
 
-/** Serialize a plain scene with typed arrays into a JSON-safe payload for headless Chrome rendering. */
-function serializePlainScene(scene) {
-  const arr = (v) => (v && ArrayBuffer.isView(v) ? Array.from(v) : v);
-  return {
-    environment: scene.environment,
-    lights: scene.lights ?? [],
-    materials: scene.materials ?? [],
-    objects: (scene.objects ?? scene.nodes ?? []).map((o) => ({
-      id: o.id,
-      name: o.name,
-      layer: o.layer,
-      transform: o.transform,
-      pos: o.pos,
-      rot: o.rot,
-      quat: o.quat,
-      scale: o.scale,
-      matrix: arr(o.matrix),
-      material: o.material,
-      materialIndex: o.materialIndex,
-      mesh: o.mesh ? {
-        positions: arr(o.mesh.positions),
-        normals: arr(o.mesh.normals),
-        uvs: arr(o.mesh.uvs),
-        indices: arr(o.mesh.indices),
-        attributes: arr(o.mesh.attributes),
-        bounds: o.mesh.bounds,
-      } : null,
-    })),
+/** What the renderer reads from a scene. */
+const SCENE_FIELDS = ['environment', 'lights', 'materials', 'objects', 'scatterLayers', 'skins', 'giVolumes', 'style', 'decals', 'areaLights', 'scatterSkyMap', 'textures', 'images'];
+/** Holders of settings; what is lost inside one is named by the setting. */
+const SCENE_PARTS = new Set([...SCENE_FIELDS, 'material', 'mesh']);
+const BUFFER_KIND = /^(?:ArrayBuffer|(?:Uint8Clamped|Uint8|Uint16|Uint32|Int8|Int16|Int32|Float32|Float64)Array)$/;
+
+/**
+ * A plain scene as JSON for the page that draws it. Buffers become { $bytes: kind, data: base64 }, which the page turns back
+ * into the same kind. `lost` gets the names of the settings that JSON cannot hold.
+ */
+function serializePlainScene(scene, lost) {
+  const pack = (value, key, setting) => {
+    const kind = Object.prototype.toString.call(value).slice(8, -1);
+    if (BUFFER_KIND.test(kind)) {
+      const bytes = kind === 'ArrayBuffer' ? Buffer.from(value) : Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+      return { $bytes: kind, data: bytes.toString('base64') };
+    }
+    if (Array.isArray(value)) return value.map((v) => pack(v, key, setting));
+    if (kind === 'Object') {
+      return Object.fromEntries(Object.entries(value).filter(([k]) => k !== 'userData')
+        .map(([k, v]) => [k, pack(v, k, setting ?? (SCENE_PARTS.has(k) ? null : k))]));
+    }
+    if (value == null || typeof value === 'string' || typeof value === 'boolean' || Number.isFinite(value)) return value;
+    // The functions of a field graph are for the software renderer; WebGPU draws with its shader code.
+    if (setting !== 'fieldGraph' || typeof value !== 'function') lost.add(setting ?? key);
+    return undefined;
   };
+  const fields = { ...scene, lights: scene.lights ?? [], materials: scene.materials ?? [], objects: scene.objects ?? scene.nodes ?? [], scatterLayers: scene.scatterLayers ?? [] };
+  return Object.fromEntries(SCENE_FIELDS.map((k) => [k, pack(fields[k], k, null)]));
 }
 
-/** Build the HTML page served to headless Chrome for WebGPU still rendering (inline JSON escaped against XSS). */
-export function buildChromeRenderHtml({ ir, scene, camera, width, height, aov, environment }) {
+/**
+ * Build the HTML page served to headless Chrome for WebGPU still rendering (inline JSON escaped against XSS). `lost` gets the
+ * names of the settings of a plain scene that cannot be sent to the page.
+ */
+export function buildChromeRenderHtml({ ir, scene, camera, width, height, aov, environment, lost = new Set() }) {
   const payload = serializeInlineScriptJson({
     ir: ir ?? null,
-    plainScene: ir ? null : serializePlainScene(scene),
+    plainScene: ir ? null : serializePlainScene(scene, lost),
     camera,
     width,
     height,
@@ -1063,12 +1054,22 @@ export function buildChromeRenderHtml({ ir, scene, camera, width, height, aov, e
     'import { mountViewer } from "/src/index.mjs";',
     'import { materializeIRToScene } from "/src/ir/index.mjs";',
     `const cfg = ${payload};`,
+    'const restore = (v) => {',
+    '  if (!v || typeof v !== "object") return v;',
+    `  if (${BUFFER_KIND}.test(v.$bytes)) {`,
+    '    const text = atob(v.data), bytes = new Uint8Array(text.length);',
+    '    for (let i = 0; i < text.length; i++) bytes[i] = text.charCodeAt(i);',
+    '    return v.$bytes === "ArrayBuffer" ? bytes.buffer : new globalThis[v.$bytes](bytes.buffer);',
+    '  }',
+    '  for (const k in v) v[k] = restore(v[k]);',
+    '  return v;',
+    '};',
     '(async () => {',
     '  try {',
-    '    const scene = cfg.ir ? materializeIRToScene(cfg.ir) : cfg.plainScene;',
+    '    const scene = cfg.ir ? materializeIRToScene(cfg.ir) : restore(cfg.plainScene);',
     '    if (cfg.plainScene) {',
-    '      for (const o of scene.objects) {',
-    '        if (!o.mesh) continue;',
+    '      for (const o of [...scene.objects, ...scene.scatterLayers]) {',
+    '        if (!o?.mesh) continue;',
     '        o.mesh.positions = new Float32Array(o.mesh.positions);',
     '        if (o.mesh.normals) o.mesh.normals = new Float32Array(o.mesh.normals);',
     '        if (o.mesh.uvs) o.mesh.uvs = new Float32Array(o.mesh.uvs);',
@@ -1103,7 +1104,8 @@ async function renderStillViaChrome({ ir, scene, camera, width, height, aov, env
   let server = null;
   try {
     const { openChrome, serve } = await import('../../scripts/chrome.mjs');
-    const html = buildChromeRenderHtml({ ir, scene, camera, width, height, aov, environment });
+    const lost = new Set();
+    const html = buildChromeRenderHtml({ ir, scene, camera, width, height, aov, environment, lost });
     server = await serve({ pages: { '/__mcp_render.html': html } });
     chrome = await openChrome({ width, height });
     await chrome.goto(`${server.url}__mcp_render.html`, 'window.__G4_READY || window.__G4_ERROR', 30000);
@@ -1111,7 +1113,7 @@ async function renderStillViaChrome({ ir, scene, camera, width, height, aov, env
     if (pageError) throw new Error(pageError);
     const telemetry = await chrome.evaluate('window.__G4_TELEMETRY || {}');
     const b64 = await chrome.screenshot();
-    return { png: Buffer.from(b64, 'base64'), stats: telemetry };
+    return { png: Buffer.from(b64, 'base64'), stats: telemetry, omittedFeatures: [...lost].sort() };
   } catch (err) {
     throw new Error(`WebGPU still rendering unavailable: ${err.message}. Ensure Chrome with WebGPU is installed (or set GELATIN_CHROME), or use backend: "software".`);
   } finally {
@@ -1425,6 +1427,7 @@ const TOOLS = {
 const jsonRpcOk = (id, result) => ({ jsonrpc: '2.0', id, result });
 const jsonRpcError = (id, code, message, data) => ({ jsonrpc: '2.0', id: id ?? null, error: { code, message, ...(data ? { data } : {}) } });
 
+const notARequest = () => jsonRpcError(null, -32600, 'Invalid Request: expected a JSON-RPC 2.0 object');
 const tooLarge = (id, bytes, maxBytes) =>
   jsonRpcError(id, -32600, `The request has ${bytes} bytes, the limit is ${maxBytes}. Send a smaller document.`, { sandboxCode: 'PAYLOAD_TOO_LARGE' });
 
@@ -1497,8 +1500,23 @@ function createIdScanner() {
   };
 }
 
+/** The answers to the messages of a batch, in order, or null when all of them were notifications. */
+async function answerBatch(batch, opts) {
+  if (batch.length === 0) return jsonRpcError(null, -32600, 'Invalid Request: the batch is empty');
+  if (batch.length > MCP_LIMITS.maxBatch) {
+    return jsonRpcError(null, -32600, `The batch holds ${batch.length} messages, the limit is ${MCP_LIMITS.maxBatch}. Send fewer at a time.`, { sandboxCode: 'BATCH_LIMIT_EXCEEDED' });
+  }
+  const answers = [];
+  for (const message of batch) {
+    const answer = isObject(message) ? await handleMcpRequest(message, { ...opts, inBatch: true }) : notARequest();
+    if (answer) answers.push(answer);
+  }
+  return answers.length > 0 ? answers : null;
+}
+
 /**
- * Answer one JSON-RPC request, given as an object or as JSON text. Returns null for notifications.
+ * Answer one JSON-RPC request, given as an object or as JSON text, or a batch of them (MCP 2025-03-26) with an array of
+ * answers. Returns null for notifications.
  * `root` is the folder images may be written to (default: the current folder).
  */
 export async function handleMcpRequest(rawReq, opts = {}) {
@@ -1517,13 +1535,17 @@ export async function handleMcpRequest(rawReq, opts = {}) {
       return jsonRpcError(null, -32700, `Parse error: ${err.message}`);
     }
   }
-  if (!isObject(req)) return jsonRpcError(null, -32600, 'Invalid Request: expected a JSON-RPC 2.0 object');
+  if (Array.isArray(req)) {
+    const bytes = typeof rawReq === 'string' ? 0 : Buffer.byteLength(JSON.stringify(req), 'utf8');
+    return bytes > maxBytes ? tooLarge(null, bytes, maxBytes) : answerBatch(req, opts);
+  }
+  if (!isObject(req)) return notARequest();
 
   const hasId = Object.hasOwn(req, 'id');
   const rawId = hasId ? req.id : null;
   const validId = !hasId || typeof rawId === 'string' || (typeof rawId === 'number' && Number.isInteger(rawId));
   const id = validId ? rawId : null;
-  if (typeof rawReq !== 'string') {
+  if (typeof rawReq !== 'string' && !opts.inBatch) { // a batch was measured as a whole
     const bytes = Buffer.byteLength(JSON.stringify(req), 'utf8');
     if (bytes > maxBytes) return tooLarge(id, bytes, maxBytes);
   }
@@ -1543,6 +1565,7 @@ export async function handleMcpRequest(rawReq, opts = {}) {
   const { method, params } = req;
   switch (method) {
     case 'initialize': {
+      if (opts.inBatch) return jsonRpcError(id, -32600, 'Invalid Request: initialize must be sent alone, not in a batch');
       const requested = typeof params?.protocolVersion === 'string' ? params.protocolVersion : null;
       const protocolVersion = requested && SUPPORTED_PROTOCOL_VERSIONS.includes(requested)
         ? requested

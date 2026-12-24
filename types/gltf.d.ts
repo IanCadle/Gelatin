@@ -187,6 +187,7 @@ export interface GltfTextureRef {
 /**
  * An imported material: plain settings that `normalizeMaterial` and `updateMaterial` accept.
  * `extensions` keeps, in glTF form, what nothing draws: unknown extensions, and the extra textures of known ones.
+ * It also has copies, as they were in the file, of sheen, specular and iridescence. `exportGLB()` writes the settings, not the copies.
  */
 export interface GltfMaterial extends MaterialInput {
   id: string;
@@ -336,6 +337,8 @@ export interface GltfSceneObject extends SceneObjectEntry {
   instanceMatrix?: Float32Array;
   variantMappings?: GltfVariantMapping[];
   defaultMaterialIndex?: number;
+  /** The variant whose material `applyMaterialVariant()` put on this object, or -1 when it gave back the default one. */
+  activeVariant?: number;
 }
 
 /** A scene from `createScene`, plus the rest of the file. */
@@ -398,7 +401,7 @@ export interface GltfExportOptions {
   /** Written into the file as `asset.copyright`. */
   copyright?: string;
   sceneName?: string;
-  /** Also export objects with `visible: false`. */
+  /** Also export objects with `visible: false`. One that shares its node with something shown gets a node of its own, which clips of morph weights move too. */
   includeHidden?: boolean;
   /** Emit glTF 2.0 `accessor.sparse` for morph targets whose non-zero deltas cover < 40% of vertices (default `true`). */
   sparseMorphs?: boolean;

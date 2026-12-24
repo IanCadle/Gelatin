@@ -318,6 +318,7 @@ export function registerGenerator(name, spec) {
     work: typeof spec.work === 'function' ? spec.work : () => 1000,
     build: spec.build,
     cacheable: spec.cacheable !== false,
+    entryReads: null, // the fields of `ctx.entry` that `build` has read, once it has taken that
     nameAliases: Array.isArray(spec.nameAliases) ? spec.nameAliases.map((a) => String(a).trim().toLowerCase()).filter(Boolean) : [],
   };
   CUSTOM_GENERATORS.set(canon, entry);
@@ -430,9 +431,41 @@ const CACHE_LIMIT = 4_000_000; // vertices plus key characters
 const cache = new Map();
 let cacheCost = 0;
 
-/** A string that changes exactly when the entry's own shape does. */
+/**
+ * Runs `build`. A custom generator gets a plain copy of the entry, whose fields note in `spec.entryReads` that they are
+ * read, until `build` returns. A field that the entry does not have is looked up in the prototype, which notes it too.
+ */
+function runBuild(spec, params, entry) {
+  if (spec.entryReads === undefined) return spec.build(params, { entry });
+  let building = true;
+  const note = (key) => { if (building && !(key in Object.prototype)) spec.entryReads.add(key); };
+  let given = Object.create(new Proxy({}, { get: (t, key) => { note(key); return t[key]; }, has: (t, key) => { note(key); return key in t; } }));
+  const plain = given;
+  for (const key of Object.keys(entry)) {
+    Object.defineProperty(given, key, { enumerable: true, configurable: true, get() { note(key); return entry[key]; }, set(value) { entry[key] = value; } });
+  }
+  try {
+    return spec.build(params, {
+      get entry() { if (building) spec.entryReads ??= new Set(); return given; },
+      set entry(value) { given = value; },
+    });
+  } finally {
+    building = false;
+    if (Object.isExtensible(plain)) Object.setPrototypeOf(plain, Object.prototype);
+    const reads = spec.entryReads;
+    if (reads && Object.keys(entry).every((key) => reads.has(key))) reads.add('*'); // a spread: fields that come later count as well
+  }
+}
+
+function entryKey(spec, entry) {
+  const reads = spec?.entryReads;
+  if (!reads?.size) return '';
+  return stableStringify(reads.has('*') ? entry : Object.fromEntries([...reads].map((key) => [key, entry[key]])));
+}
+
+/** A string that changes exactly when the entry's own shape does. Ask for it after buildEntryMesh, which finds out what the shape depends on. */
 export function geometryKey(entry) {
-  return stableStringify([resolveGeneratorName(entry.generator) ?? entry.generator, entry.version, entry.params, entry.size]);
+  return stableStringify([resolveGeneratorName(entry.generator) ?? entry.generator, entry.version, entry.params, entry.size, entryKey(getSpec(entry.generator), entry)]);
 }
 
 function buildBundleProxy(bundle) {
@@ -498,7 +531,8 @@ export function buildEntryMesh(entry) {
     });
   }
   const cacheable = spec.cacheable !== false && !Object.values(params).some((v) => typeof v === 'function');
-  const key = cacheable ? name + stableStringify(params) : null;
+  const cacheKey = () => (cacheable ? name + stableStringify(params) + entryKey(spec, entry) : null);
+  let key = cacheKey();
   const hit = cache.get(key);
   if (hit) {
     cache.delete(key);
@@ -515,7 +549,8 @@ export function buildEntryMesh(entry) {
         }
       }
     }
-    result = spec.build(params, { entry });
+    result = runBuild(spec, params, entry);
+    key = cacheKey();
   } catch (err) {
     err.code ??= 'GENERATOR_ERROR';
     err.fixHint ??= spec.keys ? `${name} takes: ${spec.keys.join(', ')}` : `Check parameters for generator "${name}"`;

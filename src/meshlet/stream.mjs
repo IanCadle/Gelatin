@@ -1976,7 +1976,7 @@ export function createDagPageStreamer(manifest, opts = {}) {
   // Streaming queue & telemetry
   const pendingQueue = new Set(); // pageIds awaiting fetch dispatch
   const inFlightPages = new Set(); // pageIds currently being fetched/decoded
-  const activeBatches = new Set(); // active Promise handles
+  const activeBatches = new Set(); // `{ done }` of each batch with work left; `done` is what flushPending() waits for
   const pageFrameHint = new Map(); // pageId -> latest requesting frameIndex
   let currentFrame = 0;
   let cacheHits = 0;
@@ -2098,7 +2098,22 @@ export function createDagPageStreamer(manifest, opts = {}) {
     }
     if (!batchMeta.length) return;
 
-    const taskPromise = (async () => {
+    // Pages this batch still holds in flight; a page released early may already belong to a newer batch
+    const held = new Set(batchMeta.map((m) => m.id));
+    const release = (pid) => { if (held.delete(pid)) inFlightPages.delete(pid); };
+
+    const batch = { done: null };
+    activeBatches.add(batch); // before the first fetch starts, so that the batch counts itself
+    let reject = null;
+    const firstError = new Promise((_, rej) => { reject = rej; });
+    // The error reaches flushPending() at once, while the batch goes on with its other pages
+    const noteError = (err) => {
+      fetchErrorCount++;
+      lastError = err;
+      reject(err);
+    };
+
+    const run = (async () => {
       const cache = cacheAdapterPromise ? await cacheAdapterPromise : null;
       const networkMisses = [];
 
@@ -2131,19 +2146,17 @@ export function createDagPageStreamer(manifest, opts = {}) {
           }
           try {
             if (!disposed) installDecodedPage(pid, decoded, pageFrameHint.get(pid) ?? currentFrame);
-          } finally {
-            inFlightPages.delete(pid);
+          } catch (err) {
+            noteError(err);
           }
+          release(pid);
         } else {
           cacheMisses++;
           networkMisses.push(meta);
         }
       }
 
-      if (!networkMisses.length || disposed) {
-        for (const m of networkMisses) inFlightPages.delete(m.id);
-        return;
-      }
+      if (!networkMisses.length || disposed) return;
 
       // 2. Coalesce adjacent cache misses into single CORS-safelisted HTTP Range spans
       const spans = coalescePageRanges(networkMisses, maxCoalesceGapBytes, maxCoalesceBytes);
@@ -2165,14 +2178,16 @@ export function createDagPageStreamer(manifest, opts = {}) {
                 // Ignore cache write errors; in-memory decode still succeeds
               }
             }
-            await processSinglePageBytes(meta.id, pageSlice, pageFrameHint.get(meta.id) ?? currentFrame);
+            try {
+              await processSinglePageBytes(meta.id, pageSlice, pageFrameHint.get(meta.id) ?? currentFrame);
+            } catch (err) {
+              noteError(err);
+            }
           }
         } catch (err) {
-          fetchErrorCount++;
-          lastError = err;
-          throw err;
+          noteError(err);
         } finally {
-          for (let i = 0; i < span.pages.length; i++) inFlightPages.delete(span.pages[i].id);
+          for (let i = 0; i < span.pages.length; i++) release(span.pages[i].id);
         }
       };
 
@@ -2188,17 +2203,16 @@ export function createDagPageStreamer(manifest, opts = {}) {
       const running = [];
       for (let w = 0; w < workers; w++) running.push(runNext());
       await Promise.all(running);
-    })();
-
-    activeBatches.add(taskPromise);
-    taskPromise.catch(() => {
-      // Prevent unhandledRejection when caller checks getStats().lastError instead of flushPending()
-    });
-    taskPromise.finally(() => {
-      activeBatches.delete(taskPromise);
+    })().finally(() => {
+      // Pages the batch never got to must be requestable again
+      for (const pid of held) release(pid);
+      activeBatches.delete(batch);
       if (!disposed && pendingQueue.size > 0) pumpQueue();
-    }).catch(() => {
-      // Rejection is preserved on taskPromise for flushPending() and recorded in lastError
+    });
+    batch.done = Promise.race([run, firstError]);
+    batch.done.catch(() => {
+      // The error is in lastError and was given to a waiting flushPending(); the next one waits for the rest of the batch
+      batch.done = run;
     });
   }
 
@@ -2412,7 +2426,7 @@ export function createDagPageStreamer(manifest, opts = {}) {
     while (!disposed && (pendingQueue.size > 0 || activeBatches.size > 0)) {
       if (pendingQueue.size > 0 && activeBatches.size < maxConcurrentFetches) pumpQueue();
       if (activeBatches.size > 0) {
-        await Promise.all([...activeBatches]);
+        await Promise.all([...activeBatches].map((batch) => batch.done));
       }
     }
   }

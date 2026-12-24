@@ -100,7 +100,6 @@ export function solveIR(ir, { env = {}, maxWork } = {}) {
   const spanning = new Set(ir.layout.constraints.filter((c) => c.kind === 'span').map((c) => c.subject));
   const nodes = ids.map((id) => {
     const entry = ir.base[id];
-    shapes.set(id, geometryKey(entry));
     try {
       const built = buildEntryMesh(entry);
       if (isDrawable(built.problems)) meshes.set(id, built.mesh);
@@ -108,6 +107,7 @@ export function solveIR(ir, { env = {}, maxWork } = {}) {
     } catch (err) {
       problems.push(problem(err.code, id, `Cannot build "${id}": ${err.message}`, err.fixHint));
     }
+    shapes.set(id, geometryKey(entry));
     problems.push(...materialProblems(entry.material, id));
     const mesh = meshes.get(id);
     return {
@@ -418,7 +418,6 @@ export function solveIRIncremental(beforeIR, candidateIR, baseline, { env = {}, 
   const spanning = new Set(newConstraints.filter((c) => c.kind === 'span').map((c) => c.subject));
   const affectedNodes = affectedIds.map((id) => {
     const entry = candidateIR.base[id];
-    shapes.set(id, geometryKey(entry));
     try {
       const built = buildEntryMesh(entry);
       if (isDrawable(built.problems)) meshes.set(id, built.mesh);
@@ -426,6 +425,7 @@ export function solveIRIncremental(beforeIR, candidateIR, baseline, { env = {}, 
     } catch (err) {
       problems.push(problem(err.code, id, `Cannot build "${id}": ${err.message}`, err.fixHint));
     }
+    shapes.set(id, geometryKey(entry));
     problems.push(...materialProblems(entry.material, id));
     const mesh = meshes.get(id);
     return {

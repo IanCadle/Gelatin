@@ -1157,6 +1157,7 @@ export function text3D(text, opts = {}) {
     const line = [...lines[li]];
     const items = [];
     let cursorX = 0;
+    let inkEnd = 0; // spaces at the end of a line are not seen, so they do not count for its width
     let prevKey = '';
     let prevScale = 1.0;
 
@@ -1170,12 +1171,13 @@ export function text3D(text, opts = {}) {
         items.push({ x: cursorX, entry });
       }
       cursorX += entry.advance * size;
+      if (!entry.space) inkEnd = cursorX;
       prevKey = entry.key;
       prevScale = entry.scale;
     }
 
     // Trim trailing advance padding for tighter visual alignment
-    const visualWidth = items.length > 0 ? Math.max(0, cursorX - 0.06 * size) : 0;
+    const visualWidth = items.length > 0 ? Math.max(0, inkEnd - 0.06 * size) : 0;
     lineLayouts.push({ items, width: visualWidth });
   }
 

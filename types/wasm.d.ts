@@ -268,17 +268,54 @@ export declare function isWorkerSupported(): boolean;
 export declare function defaultWorkerPoolSize(): number;
 /** Spawn an inline `Blob` Web Worker from JS source text (zero COOP/COEP, auto-revokes object URL). */
 export declare function createBlobWorker(sourceCode: string, opts?: { type?: 'classic' | 'module'; name?: string }): BlobWorkerHandle | null;
-/** Create a persistent cancellable Transferable worker pool. */
-export declare function createWorkerPool(workerCode: string, opts?: { size?: number; name?: string }): {
-  submit<T = unknown>(payload: unknown, opts?: { priority?: number; signal?: AbortSignal | null; timeoutMs?: number; transferables?: Transferable[]; fallback?: () => T | Promise<T> }): Promise<T>;
+/**
+ * Create a persistent cancellable Transferable worker pool. A task runs on the main thread through its `fallback` (or
+ * the pool's) when workers are unavailable or one crashes. When it crashes after `transferables` were handed over, their
+ * data is lost: reading it in the payload throws, so a fallback that needs it rejects.
+ */
+export declare function createWorkerPool(workerCode: string, opts?: {
+  /** Workers at most, `1..16` (default: `defaultWorkerPoolSize()`, at most 4). */
+  maxWorkers?: number;
+  /** Other name for `maxWorkers`, which wins when both are given. */
+  size?: number;
+  name?: string;
+  /** Kind of worker script (default `'classic'`). */
+  type?: 'classic' | 'module';
+  /** Timeout of tasks without a `timeoutMs` of their own (default: none). */
+  defaultTimeoutMs?: number | null;
+  /** Main-thread version of the work, for tasks without a `fallback` of their own. */
+  fallback?: ((payload: any, taskOpts?: any) => unknown) | null;
+  /** `false`: a task whose worker crashes rejects and does not fall back (default `true`). */
+  fallbackOnError?: boolean;
+  /** `true`: a task resolves with the `result` field of the worker's answer, not with the whole message (default `false`). */
+  unwrapResult?: boolean;
+  /** Creates the workers in place of `workerCode`. `null` as the answer means that workers are unavailable. */
+  workerFactory?: ((slotId: number) => BlobWorkerHandle | null) | null;
+}): {
+  submit<T = unknown>(payload: unknown, opts?: { priority?: number; signal?: AbortSignal | null; timeoutMs?: number | null; transferables?: Transferable[]; fallback?: (payload: any, taskOpts?: any) => T | Promise<T> }): Promise<T>;
+  stats(): {
+    maxWorkers: number;
+    activeWorkers: number;
+    busyWorkers: number;
+    idleWorkers: number;
+    queued: number;
+    completed: number;
+    cancelled: number;
+    timedOut: number;
+    disposed: boolean;
+  };
+  /** Terminate every worker; queued and running tasks reject with an `AbortError`. */
   dispose(): void;
+  /** Same as `dispose()`. */
+  terminate(): void;
+  /** Workers at most, the `maxWorkers` of this pool. */
   readonly size: number;
 };
 /** Shared meshlet build worker pool. */
 export declare function getSharedMeshletWorkerPool(): ReturnType<typeof createWorkerPool>;
 /** Terminate shared worker pools. */
 export declare function disposeSharedWorkerPools(): void;
-/** Run a self-contained function inside a one-shot inline `Blob` Worker using Transferables, falling back on main thread when unavailable. */
+/** Run a self-contained function inside a one-shot inline `Blob` Worker using Transferables, falling back on main thread when unavailable. When the worker crashes after `transferables` were handed over, it rejects if `fn` reads their data. */
 export declare function runInBlobWorker<T, R>(fn: (payload: T) => R | Promise<R>, payload: T, transferables?: Transferable[]): Promise<R>;
 
 /** Unpack one 16-byte quantized meshlet vertex into `{ position, normal, uv }`. */

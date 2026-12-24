@@ -7,7 +7,7 @@
 //   - the width, deckThickness and lateralShift of a span are parameters of the spanning object
 // The rest of src/ir relies on that shape and does not check it again.
 
-import { didYouMean, MATERIAL_KEYS, normalizeTransform, RENDER_LAYERS } from '../core/index.mjs';
+import { didYouMean, MATERIAL_KEYS, normalizeTransform, RENDER_LAYERS, warnOnce } from '../core/index.mjs';
 import { paramTargets, resolveGeneratorName, takesParam, takesSize } from './generators.mjs';
 import { clone, isObject, nonFinitePath, problem } from './util.mjs';
 
@@ -226,7 +226,9 @@ export function readIR(raw) {
   for (const [id, pin] of readItems(raw.pins, 'pins', 'pin')) {
     if (pin.target === undefined && Object.hasOwn(ir.base, id)) pin.target = id;
     pin.space ??= pin.socket ? 'socket' : 'world';
-    delete pin[pin.space === 'socket' ? 'worldPos' : 'socket'];
+    const unused = pin.space === 'socket' ? 'worldPos' : 'socket';
+    if (pin[unused] != null) warnOnce(`IR pin "${id}" is ${pin.space === 'socket' ? 'on a socket' : 'in the world'}, so its "${unused}" is left out. Give a pin either "worldPos" or "socket".`);
+    delete pin[unused];
     ir.pins[id] = pin;
   }
 

@@ -671,6 +671,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     if (!w) return Promise.resolve();
     const rebind = w.sync();
     if (rebind) this._bind();
+    if (w.hasLines) opsMod?.prepareWireframesOp(w);
     if (w.bundlesDirty) { this._invalidateBundles(); w.bundlesDirty = false; }
     if (!w.waits.size) return Promise.resolve();
     const all = Promise.all(w.waits).then(() => undefined);
@@ -852,10 +853,9 @@ export class WebGpuCinemaRenderer extends SceneEdits {
       if (!isShadow) {
         const sub = (it.pipe === 'pPoint' || it.isPoint) ? [this._pointCloud, ptSlot] : (it.pipe === 'pSprite' || it.isSprite || look?.billboard) ? [this._sprites, spSlot] : null;
         if (sub?.[0]) { calls += sub[0].drawItem(pass, it, sub[0] === this._pointCloud ? ptSlot++ : spSlot++, w, dr, fmt, ms, dOpt); rst(); continue; }
-        const isWire = (!isPick && !it.sk && look?.wireframe && !it.pipe?.startsWith('pk') && !it.pipe?.includes(' pk')) || it.pipe === 'pWire';
+        const isWire = it.pipe === 'pWire';
         const isLine = it.pipe === 'pLine' || it.pipe === 'pLineStrip' || isWire;
         if (this._ribbons && isLine) {
-          if (isWire) opsMod?.ensureWireframeIndices?.(w, it.mesh);
           if (!isWire || it.mesh.wireCount > 0) {
             calls += this._ribbons.drawItem(pass, it, ribSlot++, w, dr, isWire ? (look?.wireframeWidth ?? 1.25) : (look?.lineWidth ?? 1.75), fmt, ms, isWire ? { ...dOpt, wireframe: true } : dOpt);
             rst(); continue;
@@ -1038,6 +1038,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
       const mkCtx = opsMod?.makePassCtx ?? ((_r, base, ex) => ({ ...base, ...ex }));
       for (const c of computes) if (!this._aside || c.runInRtt) c.updateUniforms?.(mkCtx(this, ctx, { resources: c.resources, pipeline: c.pipeline }));
       for (const c of custom) c.updateUniforms?.(mkCtx(this, ctx, { resources: c.resources, pipeline: c.pipeline }));
+      if (w.hasLines) opsMod?.prepareWireframesOp(w, true); // one of them may have set a mesh
     }
     for (const c of custom) if (typeof c.desc.traits === 'function') w.traits |= c.desc.traits() || 0;
     if (pipes.traits !== w.traits) { pipes.traits = w.traits; this._invalidateBundles(); }

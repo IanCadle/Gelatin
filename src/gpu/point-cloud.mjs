@@ -36,7 +36,7 @@ function recomputeNormalsCpu(src, vc) {
 let vScr = null, eScr = null, mScr = null;
 
 /** Shared in-place dynamic vertex streamer for `GpuScene`, WebGL 2, and Software backends (`0` index writes, `0` bundle invalidation). */
-export function streamVertices(w, ref, patch, opts = null, packV = null, packE = null, packM = null) {
+export function streamVertices(w, ref, patch, opts = null, packV = null, packM = null) {
   if (!w || !patch || typeof patch !== 'object') return refuse('updateMeshVertices needs a patch object.');
   const rec = (ref != null && typeof ref !== 'object') ? w.records.find(ref) : null;
   let e = (ref && typeof ref === 'object') ? (ref.source && ref.vertices != null ? ref : w.meshes.get(ref)) : (rec?.mesh ?? w.scatter.find((s) => s.id === ref || s.name === ref)?.mesh);
@@ -131,7 +131,7 @@ export function streamVertices(w, ref, patch, opts = null, packV = null, packE =
   }
   const mask = ((pos || nrm || uv || attr || sz || rN) ? 1 : 0) | ((col || uv1 || tan || (uv && !src.uvs1)) ? 2 : 0) | (sm ? 4 : 0);
   const s0 = rN ? 0 : start, c0 = rN ? vc : count;
-  if (w.put && packV && packE) {
+  if (w.put && packV) {
     if (mask & 1) {
       const vn = c0 * VERTEX_STRIDE_FLOATS;
       if (!vScr || vScr.length < vn) vScr = new Float32Array(Math.max(vn, 1024));
@@ -140,7 +140,7 @@ export function streamVertices(w, ref, patch, opts = null, packV = null, packE =
     if (mask & 2) {
       const en = c0 * 4;
       if (!eScr || eScr.length < en) eScr = new Float32Array(Math.max(en, 256));
-      w.put(w.extraBuffer, (e.baseVertex + s0) * 16, packE(src, c0, eScr.subarray(0, en), s0));
+      w.putExtras(e, eScr.subarray(0, en), s0, c0);
     }
     if ((mask & 4) && packM && w.ensureSurfaceMasksBuffer) {
       const had = Boolean(w.surfaceMasksBuffer), mn = c0 * 4;

@@ -51,6 +51,11 @@ export interface StateChangeEvent {
   to?: string | null;
 }
 
+/**
+ * One layer. The first layer that uses a clip plays the mixer action of that name; a later layer that uses the same clip
+ * plays its own copy, registered on the mixer as `<clip>@<layer index>:<layer name>`. `mixer.stop(clip)` stops the copies
+ * too, and `mixer.addClip(newClip, clip)` replaces the clip in them.
+ */
 export interface AnimationLayerDesc {
   name?: string;
   weight?: number;
@@ -95,6 +100,7 @@ export interface AnimationStateMachine {
     interruptible?: boolean;
   }): void;
   update(dt?: number, viewerOrOpts?: unknown, maybeOpts?: AnimationLodOptions | null): MixerUpdateResult | null;
+  /** Ends the machine. What it played stays on the mixer, except for the copies its later layers played. */
   dispose(): void;
 }
 

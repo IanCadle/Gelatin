@@ -253,7 +253,10 @@ export interface CompiledVertexField {
   hasSurfaceStage: boolean;
   hasControlFlow: boolean;
   hasPom?: boolean;
+  /** Derived `[minHeight, maxHeight]` for the declared uniform values. */
   heightRange?: readonly [number, number] | null;
+  /** The same range for other uniform values; uniforms left out keep their declared value. */
+  heightRangeAt?: ((uniforms?: Record<string, unknown> | null) => readonly [number, number]) | null;
   displacementSpace: DisplacementSpace;
   maxDisplacement: number;
   maxDisplacementSource: 'explicit' | 'interval-arithmetic' | 'interval' | 'zero' | 'unbounded-fallback' | 'fallback';
@@ -695,8 +698,10 @@ export interface MaterialFieldGraph {
   relief?: ReliefMode;
   /** True when POM ray-marching is active (`relief === 'pom'` with non-constant `height`). */
   hasPom?: boolean;
-  /** Derived `[minHeight, maxHeight]` interval for POM ray-marching. */
+  /** Derived `[minHeight, maxHeight]` interval for POM ray-marching, for the declared uniform values. */
   heightRange?: readonly [number, number] | null;
+  /** The same range for other uniform values; uniforms left out keep their declared value. */
+  heightRangeAt?: ((uniforms?: Record<string, unknown> | null) => readonly [number, number]) | null;
   /** Lightweight CPU height-only evaluator used by Software POM ray-marching. */
   heightCpu?: ((inputs?: FieldEvalInputs) => number) | null;
   optimizationReport: FieldOptimizationReport | null;

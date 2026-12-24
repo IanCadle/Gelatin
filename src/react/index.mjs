@@ -121,6 +121,7 @@ export function useGelatinViewer(react, containerRef, sceneOrFactory = null, opt
   const appliedRef = react.useRef({ scene: undefined, environment: undefined, aov: undefined, shadows: undefined });
   const prevMountRef = react.useRef({ mountKey: opts?.mountKey ?? 0, enabled: opts?.enabled !== false });
   const savedCamRef = react.useRef(null);
+  const updatesRef = react.useRef({});
 
   sceneRef.current = sceneOrFactory;
   optsRef.current = opts;
@@ -130,6 +131,22 @@ export function useGelatinViewer(react, containerRef, sceneOrFactory = null, opt
   const qualityProp = opts?.quality;
   const msaaProp = opts?.msaa;
   const hasOnTick = typeof opts?.onTick === 'function';
+
+  // Follows a live update. Each source ('scene', 'shadows') keeps its latest call and the error that still holds for it, so a promise
+  // that settles late changes nothing, and a success clears the error of its own source only.
+  const follow = (source, promise) => {
+    const update = { error: updatesRef.current[source]?.error ?? null };
+    updatesRef.current[source] = update;
+    const settle = (error) => {
+      const updates = updatesRef.current;
+      if (updates[source] !== update) return;
+      update.error = error;
+      const shown = error ?? updates.scene?.error ?? updates.shadows?.error ?? null;
+      setState((prev) => (prev.error === shown ? prev : { ...prev, error: shown }));
+      if (error) optsRef.current?.onError?.(error);
+    };
+    Promise.resolve(promise).then(() => settle(null), (rawErr) => { if (!isAbortError(rawErr)) settle(toError(rawErr)); });
+  };
 
   react.useEffect(() => {
     if (mountKey !== prevMountRef.current.mountKey || !prevMountRef.current.enabled || !enabled) {
@@ -163,7 +180,10 @@ export function useGelatinViewer(react, containerRef, sceneOrFactory = null, opt
     mountOpts.onDeviceRestored = (...args) => optsRef.current?.onDeviceRestored?.(...args);
     if (hasOnTick) mountOpts.onTick = (...args) => optsRef.current?.onTick?.(...args);
 
-    const onExternalAbort = () => controller.abort(externalSignal?.reason);
+    const onExternalAbort = () => {
+      updatesRef.current = {};
+      controller.abort(externalSignal?.reason);
+    };
     if (externalSignal) {
       if (externalSignal.aborted) controller.abort(externalSignal.reason);
       else externalSignal.addEventListener('abort', onExternalAbort, { once: true });
@@ -200,22 +220,12 @@ export function useGelatinViewer(react, containerRef, sceneOrFactory = null, opt
         }
         if (latestOpts.shadows !== undefined && latestOpts.shadows !== initialShadows) {
           appliedRef.current.shadows = latestOpts.shadows;
-          Promise.resolve(handle.setShadows?.(latestOpts.shadows)).catch((rawErr) => {
-            if (!active || controller.signal.aborted || isAbortError(rawErr)) return;
-            const error = toError(rawErr);
-            setState((prev) => ({ ...prev, error }));
-            optsRef.current?.onError?.(error);
-          });
+          follow('shadows', handle.setShadows?.(latestOpts.shadows));
         }
         if (sceneRef.current !== initialScene) {
           const nextScene = sceneRef.current;
           appliedRef.current.scene = nextScene;
-          Promise.resolve(handle.setScene(nextScene, latestOpts.setSceneOptions)).catch((rawErr) => {
-            if (!active || controller.signal.aborted || isAbortError(rawErr)) return;
-            const error = toError(rawErr);
-            setState((prev) => ({ ...prev, error }));
-            optsRef.current?.onError?.(error);
-          });
+          follow('scene', handle.setScene(nextScene, latestOpts.setSceneOptions));
         }
 
         setState({ viewer: handle, backend: handle.backend ?? null, ready: true, error: null });
@@ -238,6 +248,7 @@ export function useGelatinViewer(react, containerRef, sceneOrFactory = null, opt
         try { savedCamRef.current = current.getCamera(); } catch { /* viewer already disposed */ }
       }
       viewerRef.current = null;
+      updatesRef.current = {};
       appliedRef.current = { scene: undefined, environment: undefined, aov: undefined, shadows: undefined };
       safeDispose(current);
     };
@@ -245,16 +256,9 @@ export function useGelatinViewer(react, containerRef, sceneOrFactory = null, opt
 
   react.useEffect(() => {
     const viewer = viewerRef.current;
-    if (!viewer || sceneOrFactory === appliedRef.current.scene) return undefined;
+    if (!viewer || sceneOrFactory === appliedRef.current.scene) return;
     appliedRef.current.scene = sceneOrFactory;
-    let active = true;
-    Promise.resolve(viewer.setScene(sceneOrFactory, optsRef.current?.setSceneOptions)).catch((rawErr) => {
-      if (!active || isAbortError(rawErr)) return;
-      const error = toError(rawErr);
-      setState((prev) => ({ ...prev, error }));
-      optsRef.current?.onError?.(error);
-    });
-    return () => { active = false; };
+    follow('scene', viewer.setScene(sceneOrFactory, optsRef.current?.setSceneOptions));
   }, [sceneOrFactory]);
 
   const envProp = opts?.environment;
@@ -278,12 +282,7 @@ export function useGelatinViewer(react, containerRef, sceneOrFactory = null, opt
     const viewer = viewerRef.current;
     if (!viewer || shadowsProp === undefined || shadowsProp === appliedRef.current.shadows) return;
     appliedRef.current.shadows = shadowsProp;
-    Promise.resolve(viewer.setShadows?.(shadowsProp)).catch((rawErr) => {
-      if (isAbortError(rawErr)) return;
-      const error = toError(rawErr);
-      setState((prev) => ({ ...prev, error }));
-      optsRef.current?.onError?.(error);
-    });
+    follow('shadows', viewer.setShadows?.(shadowsProp));
   }, [shadowsProp]);
 
   return state;

@@ -52,6 +52,7 @@ export interface UseGelatinViewerResult {
   readonly viewer: ViewerHandle | null;
   readonly backend: ViewerBackend | null;
   readonly ready: boolean;
+  /** The error of the mount, or of the latest `scene` or `shadows` update that failed. An update of the same prop that succeeds clears it. */
   readonly error: Error | null;
 }
 

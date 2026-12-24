@@ -476,7 +476,8 @@ export async function loadSceneSnapshot(arrayBufferOrUint8, opts = {}) {
   const cwbvhSlab = decoded.byKind.get(G4PACK_SECTION.CWBVH_SLAB) ?? null;
   const texSlab = decoded.byKind.get(G4PACK_SECTION.TEXTURE_SLAB) ?? null;
   const probesSlab = decoded.byKind.get(G4PACK_SECTION.PROBES_SLAB) ?? null;
-  const scatterSlab = decoded.byKind.get(G4PACK_SECTION.SCATTER_SLAB) ?? null;
+  // Packs written up to v1.8.0 have no slab when every scatter layer is empty. A slice that is not empty throws on this one.
+  const scatterSlab = decoded.byKind.get(G4PACK_SECTION.SCATTER_SLAB) ?? new Uint8Array(0);
   const animSlab = decoded.byKind.get(G4PACK_SECTION.ANIM_SLAB) ?? null;
   const irBytes = decoded.byKind.get(G4PACK_SECTION.IR_JSON) ?? null;
   const bakedLightingBytes = decoded.byKind.get(G4PACK_SECTION.BAKED_LIGHTING) ?? null;
@@ -602,7 +603,6 @@ export async function loadSceneSnapshot(arrayBufferOrUint8, opts = {}) {
   const rawScatter = Array.isArray(manifest.scatterLayers) ? manifest.scatterLayers : [];
   for (let i = 0; i < rawScatter.length; i++) {
     const sl = rawScatter[i];
-    if (!scatterSlab) throw new RangeError(`g4pack: scatterLayers[${i}] references missing SCATTER_SLAB.`);
     const mi = sl.meshIndex;
     if (!Number.isInteger(mi) || mi < -1 || mi >= meshes.length) {
       throw new RangeError(`g4pack: scatterLayers[${i}].meshIndex ${mi} out of bounds.`);
@@ -695,7 +695,6 @@ export async function loadSceneSnapshot(arrayBufferOrUint8, opts = {}) {
     if (Number.isInteger(mi) && mi >= 0 && mi < meshes.length) meshes[mi].cwbvh = cwbvhBlas[i];
   }
   if (manifest.scatterSkyMap && typeof manifest.scatterSkyMap === 'object') {
-    if (!scatterSlab) throw new RangeError('g4pack: manifest.scatterSkyMap references missing SCATTER_SLAB.');
     const sm = manifest.scatterSkyMap;
     const rawData = readSlabBytesView(scatterSlab, sm.data, 'scatterSkyMap.data');
     scene.scatterSkyMap = {

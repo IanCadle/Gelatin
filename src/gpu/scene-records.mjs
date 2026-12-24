@@ -173,6 +173,7 @@ export function placeRecord(r) {
   const ey = Math.abs(m[1]) * h[0] + Math.abs(m[5]) * h[1] + Math.abs(m[9]) * h[2];
   const ez = Math.abs(m[2]) * h[0] + Math.abs(m[6]) * h[1] + Math.abs(m[10]) * h[2];
   r.radius = Math.max(0.05, Math.sqrt(ex * ex + ey * ey + ez * ez));
+  if (r.subRecords) for (const s of r.subRecords) { s.center = r.center; s.radius = r.radius; }
   r.mirrored = isMirrored(m);
   const t = r._fastTrs ? r.obj.transform : null;
   const tr = t?.rot, ts = t?.scale;

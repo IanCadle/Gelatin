@@ -1,4 +1,5 @@
 // Binary layouts shared with the GPU: vertices, instances and 32-byte scatter records.
+import { linearToSrgb, parseColorLinear, readColor } from './color.mjs';
 import { ANYTHING, numberFrom, readOptions, TRIPLE, warnOnce } from './names.mjs';
 
 const Q10_SCALE = 1023 * Math.SQRT1_2; // maps [-1/sqrt(2), +1/sqrt(2)] -> [-511.5, +511.5]
@@ -63,12 +64,19 @@ const packSeed = (seed, fallback, maxSeed, intSeeds) => {
   if (seed < 1 || (!intSeeds && seed === 1)) return Math.round(seed * maxSeed);
   return (Math.round(seed) | 0) & maxSeed;
 };
-function packTint555(t) {
-  if (typeof t === 'number' || typeof t === 'string') {
-    const n = typeof t === 'number' ? t : parseInt((t.startsWith('#') ? t.slice(1) : t).replace(/^(.)(.)(.)$/, '$1$1$2$2$3$3'), 16) || 0;
-    return packRgb555(((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255);
+const HEX6 = /^\s*(?:#|0x)?[0-9a-f]{6}\s*$/i;
+const HEX3 = /^\s*[0-9a-f]{3}\s*$/i;
+/** The upper 16 bits of a tinted record, or 0 (no tint) for what is not a colour. `named` keeps the strings read so far, since a million records share a few. */
+function packTint555(t, named) {
+  if (typeof t !== 'number' && typeof t !== 'string') return packRgb555(t[0] ?? 1, t[1] ?? 1, t[2] ?? 1);
+  const n = typeof t === 'number' ? t : HEX6.test(t) ? parseInt(t.trim().slice(-6), 16) : NaN;
+  if (!Number.isNaN(n)) return packRgb555(((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255);
+  let bits = named.get(t);
+  if (bits === undefined) {
+    const c = readColor(HEX3.test(t) ? `#${t.trim()}` : t);
+    named.set(t, bits = c ? packRgb555(linearToSrgb(c[0]), linearToSrgb(c[1]), linearToSrgb(c[2])) : 0);
   }
-  return packRgb555(t[0] ?? 1, t[1] ?? 1, t[2] ?? 1);
+  return bits;
 }
 
 const NUMBER = /* @__PURE__ */ numberFrom();
@@ -98,6 +106,8 @@ export function packCompactScatter(records) {
   const sqrt = Math.sqrt;
 
   let warnedMatWrap = false;
+  const named = new Map();
+  let badTint;
   let intSeeds = false;
   for (let i = 0; i < count; i++) { if (records[i]?.seed > 1) { intSeeds = true; break; } }
   let fOff = 0;
@@ -176,10 +186,12 @@ export function packCompactScatter(records) {
     u32[fOff + 6] = (((matId !== undefined ? matId : 0) & 0xffff) << 16) | ((archId !== undefined ? archId : 0) & 0xffff);
     const bend = r.bend;
     const seed = r.seed;
-    if (r.tint != null) {
+    const tint = r.tint != null ? packTint555(r.tint, named) : 0;
+    if (tint) {
       const b8 = bend === undefined || bend === null ? 0 : packBend8(bend);
-      u32[fOff + 7] = (packTint555(r.tint) | (b8 << 8) | packSeed(seed, i, 255, intSeeds)) >>> 0;
+      u32[fOff + 7] = (tint | (b8 << 8) | packSeed(seed, i, 255, intSeeds)) >>> 0;
     } else {
+      badTint ??= r.tint;
       const hiShift = bend === undefined || bend === null ? (16384 << 16) : packBendHi(bend);
       u32[fOff + 7] = (hiShift | packSeed(seed, i, 65535, intSeeds)) >>> 0;
     }
@@ -187,6 +199,7 @@ export function packCompactScatter(records) {
     fOff += 8;
     sOff += 16;
   }
+  parseColorLinear(badTint, null, 'packCompactScatter: tint'); // names the first one only: a million records can have a million different ones
   checkPacked(f32, 'packCompactScatter');
   return buf;
 }
@@ -237,16 +250,17 @@ export function packCompactScatterFlat(settings = {}) {
   const hasConstBend = typeof bends === 'number';
   const constBendShift = hasConstBend ? packBendHi(bends) : (16384 << 16);
   const constBend8 = hasConstBend ? packBend8(bends) : 0;
-  const hasTintsArr = tints != null;
+  const tinted = Math.floor((tints?.length ?? 0) / 3);
+  if (tints != null && tinted < n) warnOnce('packCompactScatterFlat: tints needs three numbers for each record; the records after its end are untinted.');
   const tintInv = (tints instanceof Uint8Array || tints instanceof Uint8ClampedArray) ? (1 / 255) : 1;
   const hasSeedsArr = seeds !== null && seeds !== undefined;
   let intSeeds = false;
   if (hasSeedsArr) for (let i = 0; i < n; i++) { if (seeds[i] > 1) { intSeeds = true; break; } }
   const packFlatW7 = (i) => {
     const s = hasSeedsArr ? seeds[i] : undefined;
-    if (hasTintsArr) {
+    if (i < tinted) {
       const b8 = hasBendsArr ? packBend8(bends[i]) : constBend8;
-      return (packRgb555((tints[i * 3] ?? 0) * tintInv, (tints[i * 3 + 1] ?? 0) * tintInv, (tints[i * 3 + 2] ?? 0) * tintInv) | (b8 << 8) | packSeed(s, i, 255, intSeeds)) >>> 0;
+      return (packRgb555(tints[i * 3] * tintInv, tints[i * 3 + 1] * tintInv, tints[i * 3 + 2] * tintInv) | (b8 << 8) | packSeed(s, i, 255, intSeeds)) >>> 0;
     }
     return ((hasBendsArr ? packBendHi(bends[i]) : constBendShift) | packSeed(s, i, 65535, intSeeds)) >>> 0;
   };
