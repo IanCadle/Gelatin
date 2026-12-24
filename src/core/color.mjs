@@ -58,8 +58,8 @@ function parseAngleDeg(t) {
   if (t === 'none') return 0;
   const v = parseFloat(t);
   if (!Number.isFinite(v)) return NaN;
+  if (t.endsWith('grad')) return v * 0.9; // before 'rad', which it also ends with
   if (t.endsWith('rad')) return v * (180 / Math.PI);
-  if (t.endsWith('grad')) return v * 0.9;
   if (t.endsWith('turn')) return v * 360;
   return v;
 }
@@ -85,8 +85,8 @@ function oklabToLinearSrgb(L, a, b) {
   ];
 }
 
-// Returns [r, g, b, alpha | null], or null for anything that is not a colour.
-function read(input) {
+/** [r, g, b, alpha | null] in linear light, or null, without a word, for anything that is not a colour. */
+export function readColor(input) {
   if (typeof input === 'number') {
     if (!(input >= 0)) return null;
     if (input <= 100 || (!Number.isInteger(input) && input < Infinity)) return [input, input, input, null];
@@ -189,7 +189,7 @@ function read(input) {
  */
 export function parseColorLinear(input, fallback = null, where = 'color') {
   if (input == null) return fallback;
-  const c = read(input);
+  const c = readColor(input);
   if (c) {
     // 0x000033 is the number 51, so the zero-padded codes cannot be told from a brightness. Nobody lights a scene by 16 or more.
     if (Number.isInteger(input) && input >= 16 && input <= 100) {
@@ -215,5 +215,5 @@ export function parseColorAlpha(input) {
     return input.length >= 4 && Number.isFinite(input[0]) && Number.isFinite(input[1]) && Number.isFinite(input[2]) && input[0] >= 0 && input[1] >= 0 && input[2] >= 0 && Number.isFinite(input[3])
       ? clamp(input[3], 0, 1) : null;
   }
-  return read(input)?.[3] ?? null;
+  return readColor(input)?.[3] ?? null;
 }

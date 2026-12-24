@@ -5,7 +5,6 @@ import { clamp, computeBounds, entryTransform, eulerToQuat, mat4, quatNormalize,
 import { buildTrimeshBVH, closestPoint } from './bvh.mjs';
 import { checkNumber, checkVector, idSet } from './checks.mjs';
 import { abs, hypot, max, min, quatToAxes, sqrt, toLocal, toWorld } from './math.mjs';
-import { createSpatialWorld } from './spatial-world.mjs';
 
 const SCRATCH_AXES = new Float32Array(9);
 const SCRATCH_LOCAL = new Float32Array(3);
@@ -73,9 +72,8 @@ function compileCollider(col, caller) {
     };
   }
 
-  // GelatinScene -> build temporary SpatialWorld of world-baked TrimeshBVH colliders
+  // GelatinScene -> one world-baked TrimeshBVH per object
   if (Array.isArray(col.objects)) {
-    const world = createSpatialWorld({ fixedDt: 1 / 60 });
     const bvhs = [];
     for (let i = 0; i < col.objects.length; i++) {
       const entry = col.objects[i];
@@ -92,11 +90,15 @@ function compileCollider(col, caller) {
         worldPos[v + 1] = m[1] * x + m[5] * y + m[9]  * z + m[13];
         worldPos[v + 2] = m[2] * x + m[6] * y + m[10] * z + m[14];
       }
-      const bvh = buildTrimeshBVH(worldPos, mesh.indices ?? null);
-      if (bvh.triCount > 0) {
-        bvhs.push(bvh);
-        world.addBody({ id: String(entry.id ?? `obj_${i}`), type: 'static', shape: 'trimesh', mesh: bvh });
+      let indices = mesh.indices ?? null;
+      const det = m[0] * (m[5] * m[10] - m[6] * m[9]) - m[4] * (m[1] * m[10] - m[2] * m[9]) + m[8] * (m[1] * m[6] - m[2] * m[5]);
+      if (det < 0) {
+        // Mirroring turns the triangles inside out, and the point query tells inside from outside by their winding.
+        indices = indices ? new Uint32Array(indices) : Uint32Array.from({ length: src.length / 3 }, (_, k) => k);
+        for (let t = 2; t < indices.length; t += 3) [indices[t - 1], indices[t]] = [indices[t], indices[t - 1]];
       }
+      const bvh = buildTrimeshBVH(worldPos, indices);
+      if (bvh.triCount > 0) bvhs.push(bvh);
     }
     const compiled = bvhs.map((b) => compileCollider(b, caller));
     const tmp = new Float32Array(3);
@@ -390,7 +392,8 @@ export function drapeCloth(mesh, colliders = [], opts = {}) {
       : 5e-3;
   const minSteps = Math.min(steps, Math.max(1, Math.round(opts.minSteps ?? Math.min(12, steps))));
 
-  const pos = opts.inPlace && mesh.positions instanceof Float32Array ? mesh.positions : new Float32Array(srcPos);
+  const pos = opts.inPlace ? srcPos : new Float32Array(srcPos);
+  const startPos = opts.inPlace ? new Float32Array(srcPos) : srcPos;
   const prevPos = new Float32Array(pos);
   const vel = new Float32Array(vCount * 3);
 
@@ -581,7 +584,7 @@ export function drapeCloth(mesh, colliders = [], opts = {}) {
   let maxDisplacement = 0;
   for (let i = 0; i < vCount; i++) {
     const o = i * 3;
-    const d = hypot(pos[o] - srcPos[o], pos[o + 1] - srcPos[o + 1], pos[o + 2] - srcPos[o + 2]);
+    const d = hypot(pos[o] - startPos[o], pos[o + 1] - startPos[o + 1], pos[o + 2] - startPos[o + 2]);
     if (d > maxDisplacement) maxDisplacement = d;
   }
 
@@ -603,36 +606,150 @@ export function drapeCloth(mesh, colliders = [], opts = {}) {
   };
 }
 
-/** Extract compact local-space contact sample points from a MeshData or box halfExtents. */
+/**
+ * Contact points tested per step: spread over the whole body, and for each surface it touches the vertices it would rest
+ * on there in its pose of that step.
+ */
+const SPREAD_SAMPLES = 64;
+const LATE_SAMPLES = 32; // room for vertices that are found inside a collider once the body lies calm
+const SUNK_IN = 0.002; // metres a calm vertex may be inside a collider before it becomes a sample
+const SPREAD_POOL = 4096; // the spread is picked from this many vertices, whatever the mesh has
+const REST_SAMPLES = 9;
+const REST_LEAN = 0.05;
+const SAME_POINT = 1e-8; // squared distance below which two vertices are one: a point that counts twice pushes twice, and tilts the body
+const REST_STILL = 0.002; // no new search while the direction has turned less than this
+const REST_DRIFT = 0.1; // no new search of all vertices while the direction has turned less than this
+const REST_SIDES = 3; // a floor and two walls
+const SAME_SIDE = 0.99; // contact normals with a larger dot product belong to one surface
+const SIDE_STEPS = 30; // a surface is forgotten when it was not touched for this many steps
+
+/** The vertex farthest along a direction, as an offset into `points`. */
+function supportVertex(points, dx, dy, dz) {
+  let best = -Infinity, at = 0;
+  for (let i = 0; i < points.length; i += 3) {
+    const d = points[i] * dx + points[i + 1] * dy + points[i + 2] * dz;
+    if (d > best) { best = d; at = i; }
+  }
+  return at;
+}
+
+/**
+ * Compact local-space contact samples of a MeshData or box halfExtents. `sampleIds` names the vertex or box point behind
+ * each sample. For a mesh, `createRestSearch()` returns a function that finds the vertices that touch a plane first when
+ * the body moves along a local direction, and `addRest(found, count)` writes them behind the first `count` samples and
+ * returns the new count.
+ */
 function buildRigidContactSamples(mesh, halfExtents, scale) {
   const sx = scale[0], sy = scale[1], sz = scale[2];
   if (mesh?.positions?.length >= 9) {
-    const pos = mesh.positions;
-    const vCount = (pos.length / 3) | 0;
-    const b = mesh.bounds ?? computeBounds(pos);
-    const minY = b.min[1];
-    const maxY = b.max[1];
-    const samples = [];
-    const seen = new Set();
-    const cell = max(1e-3, hypot(b.size[0], b.size[1], b.size[2]) * 0.04);
-    const addSample = (x, y, z) => {
-      const kx = Math.round(x / cell), ky = Math.round(y / cell), kz = Math.round(z / cell);
-      const key = `${kx},${ky},${kz}`;
-      if (seen.has(key)) return;
-      seen.add(key);
-      samples.push(x * sx, y * sy, z * sz);
+    const b = mesh.bounds ?? computeBounds(mesh.positions);
+    const vCount = (mesh.positions.length / 3) | 0;
+    const points = new Float32Array(vCount * 3);
+    let reach = 0;
+    for (let i = 0; i < points.length; i += 3) {
+      points[i] = mesh.positions[i] * sx; points[i + 1] = mesh.positions[i + 1] * sy; points[i + 2] = mesh.positions[i + 2] * sz;
+      const r = points[i] * points[i] + points[i + 1] * points[i + 1] + points[i + 2] * points[i + 2];
+      if (r > reach) reach = r;
+    }
+    reach = sqrt(reach);
+    const samples = new Float32Array((SPREAD_SAMPLES + LATE_SAMPLES + REST_SAMPLES * REST_SIDES) * 3);
+    const sampleIds = new Uint32Array(samples.length / 3);
+    let sampleCount = 0;
+
+    const putSample = (at, s) => {
+      samples[s * 3] = points[at]; samples[s * 3 + 1] = points[at + 1]; samples[s * 3 + 2] = points[at + 2];
+      sampleIds[s] = at;
     };
-    // Prioritize extremal + bottom vertices, then stride-sample up to 64 total points
-    const stride = Math.max(1, Math.floor(vCount / 48));
-    for (let i = 0; i < vCount; i++) {
-      const x = pos[i * 3], y = pos[i * 3 + 1], z = pos[i * 3 + 2];
-      if (y <= minY + (maxY - minY) * 0.15 || y >= maxY - (maxY - minY) * 0.1 || i % stride === 0) {
-        addSample(x, y, z);
-        if (samples.length >= 64 * 3) break;
+    // Squared distance from a vertex to one sample, and to the nearest of the first `count`.
+    const gapTo = (at, s) => {
+      const dx = points[at] - samples[s * 3], dy = points[at + 1] - samples[s * 3 + 1], dz = points[at + 2] - samples[s * 3 + 2];
+      return dx * dx + dy * dy + dz * dz;
+    };
+    const nearestGap = (at, count) => {
+      let gap = Infinity;
+      for (let s = 0; s < count; s++) gap = min(gap, gapTo(at, s));
+      return gap;
+    };
+    // The extremes towards the corners, edges and faces of a cube, then whichever vertex is farthest from the samples
+    // so far, until all are in or the budget is used. On a step a body also rests on vertices that are not its lowest, and
+    // only the spread tests those: one left out can sink in as deep as its distance to the next sample.
+    const cell = max(1e-3, hypot(b.size[0] * sx, b.size[1] * sy, b.size[2] * sz) * 0.04);
+    for (const axes of [3, 2, 1]) {
+      for (let d = 0; d < 27; d++) {
+        const dx = (d % 3) - 1, dy = (((d / 3) | 0) % 3) - 1, dz = ((d / 9) | 0) - 1;
+        if (abs(dx) + abs(dy) + abs(dz) !== axes) continue;
+        const at = supportVertex(points, dx, dy, dz);
+        if (nearestGap(at, sampleCount) > cell * cell) putSample(at, sampleCount++);
       }
     }
+    const stride = Math.ceil(vCount / SPREAD_POOL) * 3;
+    const gaps = Float32Array.from({ length: Math.ceil(points.length / stride) }, (_, k) => nearestGap(k * stride, sampleCount));
+    while (sampleCount < SPREAD_SAMPLES) {
+      let far = 0;
+      for (let k = 1; k < gaps.length; k++) if (gaps[k] > gaps[far]) far = k;
+      if (!(gaps[far] > SAME_POINT)) break;
+      putSample(far * stride, sampleCount);
+      for (let k = 0; k < gaps.length; k++) gaps[k] = min(gaps[k], gapTo(k * stride, sampleCount));
+      sampleCount++;
+    }
+
+    // The vertex farthest along the direction, and along that direction leaned a little to 8 sides: the corners of a flat
+    // face, both ends of a lying cylinder, the lowest patch of a sphere. A search of all vertices keeps the ones in
+    // `front`: no other vertex can be the farthest before the direction has turned by REST_DRIFT.
+    const depth = (at, dx, dy, dz) => points[at] * dx + points[at + 1] * dy + points[at + 2] * dz;
+    const leanU = Float64Array.from({ length: REST_SAMPLES }, (_, k) => (k > 0 ? Math.cos((k * Math.PI) / 4) * REST_LEAN : 0));
+    const leanV = Float64Array.from({ length: REST_SAMPLES }, (_, k) => (k > 0 ? Math.sin((k * Math.PI) / 4) * REST_LEAN : 0));
+    const createRestSearch = () => {
+      const best = new Float64Array(REST_SAMPLES);
+      const found = new Uint32Array(REST_SAMPLES);
+      const front = new Uint32Array(vCount);
+      let frontCount = 0;
+      let lx = 0, ly = 0, lz = 0; // direction of the last search
+      let ax = 0, ay = 0, az = 0; // direction of the last search of all vertices
+      return (dx, dy, dz) => {
+        if (hypot(dx - lx, dy - ly, dz - lz) < REST_STILL) return found;
+        lx = dx; ly = dy; lz = dz;
+        if (hypot(dx - ax, dy - ay, dz - az) > REST_DRIFT) {
+          ax = dx; ay = dy; az = dz;
+          const enough = depth(supportVertex(points, dx, dy, dz), dx, dy, dz) - 2 * (REST_LEAN + REST_DRIFT) * reach;
+          frontCount = 0;
+          for (let i = 0; i < points.length; i += 3) if (depth(i, dx, dy, dz) >= enough) front[frontCount++] = i;
+        }
+        let ux = 0, uy = dz, uz = -dy; // across it: its cross product with x, or with y when it is close to x
+        if (abs(dx) > 0.7) { ux = -dz; uy = 0; uz = dx; }
+        const uLen = hypot(ux, uy, uz) || 1;
+        ux /= uLen; uy /= uLen; uz /= uLen;
+        const vx = dy * uz - dz * uy, vy = dz * ux - dx * uz, vz = dx * uy - dy * ux;
+        const enough = depth(found[0], dx, dy, dz) - 2 * REST_LEAN * reach; // leaning cannot bring a vertex above this to the front
+        best.fill(-Infinity);
+        for (let n = 0; n < frontCount; n++) {
+          const i = front[n];
+          const d = depth(i, dx, dy, dz);
+          if (d < enough) continue;
+          const du = depth(i, ux, uy, uz), dv = depth(i, vx, vy, vz);
+          for (let k = 0; k < REST_SAMPLES; k++) {
+            const lean = d + du * leanU[k] + dv * leanV[k];
+            if (lean > best[k]) { best[k] = lean; found[k] = i; }
+          }
+        }
+        return found;
+      };
+    };
+    const addRest = (found, count) => {
+      for (let k = 0; k < REST_SAMPLES; k++) {
+        let s = 0;
+        while (s < count && gapTo(found[k], s) >= SAME_POINT) s++;
+        if (s === count) putSample(found[k], count++);
+      }
+      return count;
+    };
     return {
-      samples: Float32Array.from(samples),
+      samples,
+      sampleIds,
+      sampleCount,
+      // The spread already holds every point of a mesh with few vertices, like a plain box.
+      createRestSearch: stride === 3 && gaps.every((gap) => gap < SAME_POINT) ? null : createRestSearch,
+      addRest, points, stride, putSample,
       halfExtents: [max(1e-3, b.size[0] * 0.5 * abs(sx)), max(1e-3, b.size[1] * 0.5 * abs(sy)), max(1e-3, b.size[2] * 0.5 * abs(sz))],
     };
   }
@@ -646,7 +763,8 @@ function buildRigidContactSamples(mesh, halfExtents, scale) {
       0, -hy,   0,   0,  hy,   0, -hx,   0,   0,  hx,   0,   0,
       0,   0, -hz,   0,   0,  hz,
   ]);
-  return { samples, halfExtents: [hx, hy, hz] };
+  const sampleIds = [...Array(samples.length / 3).keys()];
+  return { samples, sampleIds, sampleCount: sampleIds.length, halfExtents: [hx, hy, hz] };
 }
 
 /**
@@ -707,8 +825,7 @@ export function dropToRest(meshOrBox, worldOrBvh, opts = {}) {
     throw new RangeError(`${who}: provide a world, BVH, Heightfield, Scene, collider, or opts.groundY.`);
   }
 
-  const { samples, halfExtents: he } = buildRigidContactSamples(mesh, halfExtents, scale);
-  const sampleCount = (samples.length / 3) | 0;
+  let { samples, sampleIds, sampleCount, createRestSearch, addRest, points, stride, putSample, halfExtents: he } = buildRigidContactSamples(mesh, halfExtents, scale);
 
   // Inverse mass & principal box inertia (m = 1)
   const invMass = 1.0;
@@ -734,6 +851,11 @@ export function dropToRest(meshOrBox, worldOrBvh, opts = {}) {
   let restNormal = [0, 1, 0];
   let lastSupportPoints = [];
   let minClearance = Infinity;
+  // The surfaces a mesh touches. Each has its own resting vertices: one search along their mean would miss both walls of a ditch.
+  let sides = createRestSearch ? [{ normal: restNormal, step: 0, search: createRestSearch() }] : [];
+  // How hard each sample was pushed in the last step. A body at rest needs the same pushes again. Started from zero every
+  // time, the few solver passes always leave the same small spin, so the body creeps along and never settles.
+  const pushes = new Map();
 
   const evalPoint = (x, y, z, outN) => {
     let best = Infinity;
@@ -795,7 +917,12 @@ export function dropToRest(meshOrBox, worldOrBvh, opts = {}) {
     minClearance = Infinity;
     lastSupportPoints = [];
 
-    for (let s = 0; s < sampleCount; s++) {
+    let testCount = sampleCount;
+    for (const { normal, search } of sides) {
+      toLocal(SCRATCH_AXES, 0, -normal[0], -normal[1], -normal[2], SCRATCH_LOCAL);
+      testCount = addRest(search(SCRATCH_LOCAL[0], SCRATCH_LOCAL[1], SCRATCH_LOCAL[2]), testCount);
+    }
+    for (let s = 0; s < testCount; s++) {
       const so = s * 3;
       toWorld(SCRATCH_AXES, 0, samples[so], samples[so + 1], samples[so + 2], worldSample);
       const rx = worldSample[0], ry = worldSample[1], rz = worldSample[2];
@@ -809,15 +936,18 @@ export function dropToRest(meshOrBox, worldOrBvh, opts = {}) {
       sumNx += nx; sumNy += ny; sumNz += nz;
       lastSupportPoints.push([sxW, syW, szW]);
       if (pen > deepestPen) { deepestPen = pen; deepNx = nx; deepNy = ny; deepNz = nz; }
-      active.push({ rx, ry, rz, nx, ny, nz, pen });
+      active.push({ rx, ry, rz, nx, ny, nz, pen, id: sampleIds[s], push: pushes.get(sampleIds[s]) ?? 0 });
     }
+    pushes.clear();
 
     const contactCount = active.length;
     if (contactCount > 0) {
       // Catto sequential impulse with accumulated normal impulse clamping & alternating sweep order
       // (eliminates corner-to-corner asymmetry and micro-bounce on flat multi-point supports).
+      // Pass -1 repeats the pushes of the last step, the others correct them. Friction has to act in it too, or a body on a
+      // slope creeps when there are few passes. The last pass goes without, so that there is as much friction as `iterations` say.
       const accN = new Float64Array(contactCount);
-      for (let pass = 0; pass < iterations; pass++) {
+      for (let pass = -1; pass < iterations; pass++) {
         const rev = (pass & 1) === 1;
         for (let k = 0; k < contactCount; k++) {
           const ci = rev ? contactCount - 1 - k : k;
@@ -839,7 +969,7 @@ export function dropToRest(meshOrBox, worldOrBvh, opts = {}) {
           const e = pass === 0 && vn < -0.5 ? restitution : 0;
           const dJn = -(1 + e) * vn / max(1e-6, effMass);
           const oldJn = accN[ci];
-          const newJn = max(0, oldJn + dJn);
+          const newJn = pass < 0 ? active[ci].push : max(0, oldJn + dJn);
           const jn = newJn - oldJn;
           accN[ci] = newJn;
           if (jn !== 0) {
@@ -854,7 +984,7 @@ export function dropToRest(meshOrBox, worldOrBvh, opts = {}) {
           }
 
           // Coulomb tangent friction impulse bounded by total normal impulse
-          if (newJn > 0 && friction > 0) {
+          if (pass < max(1, iterations - 1) && newJn > 0 && friction > 0) {
             const fpX = vx + (wy * rz - wz * ry);
             const fpY = vy + (wz * rx - wx * rz);
             const fpZ = vz + (wx * ry - wy * rx);
@@ -868,7 +998,7 @@ export function dropToRest(meshOrBox, worldOrBvh, opts = {}) {
               const irty = I01 * rtx + I11 * rty + I12 * rtz;
               const irtz = I02 * rtx + I12 * rty + I22 * rtz;
               const tAng = (irty * rz - irtz * ry) * tx + (irtz * rx - irtx * rz) * ty + (irtx * ry - irty * rx) * tz;
-              const jt = -min(friction * newJn, tSp / max(1e-6, invMass + max(0, tAng)));
+              const jt = -min((iterations === 1 ? 0.5 : 1) * friction * newJn, tSp / max(1e-6, invMass + max(0, tAng)));
               vx += tx * jt * invMass;
               vy += ty * jt * invMass;
               vz += tz * jt * invMass;
@@ -881,6 +1011,8 @@ export function dropToRest(meshOrBox, worldOrBvh, opts = {}) {
           }
         }
       }
+
+      for (let ci = 0; ci < contactCount; ci++) pushes.set(active[ci].id, accN[ci]);
 
       // Full linear de-penetration along deepest contact normal + balanced rotational tilt correction
       px += deepNx * deepestPen;
@@ -916,6 +1048,19 @@ export function dropToRest(meshOrBox, worldOrBvh, opts = {}) {
 
       const nl = hypot(sumNx, sumNy, sumNz);
       if (nl > 1e-6) restNormal = [sumNx / nl, sumNy / nl, sumNz / nl];
+
+      if (createRestSearch) {
+        for (const { nx, ny, nz } of active) {
+          let side = sides.find(({ normal }) => normal[0] * nx + normal[1] * ny + normal[2] * nz > SAME_SIDE);
+          if (!side) {
+            if (sides.length < REST_SIDES) sides.push(side = { search: createRestSearch() });
+            else side = sides.reduce((a, b) => (b.step < a.step ? b : a));
+          }
+          side.normal = [nx, ny, nz];
+          side.step = steps;
+        }
+        sides = sides.filter(({ step }) => steps - step < SIDE_STEPS);
+      }
     }
 
     const linSp = hypot(vx, vy, vz);
@@ -923,8 +1068,22 @@ export function dropToRest(meshOrBox, worldOrBvh, opts = {}) {
     if (contactCount > 0 && linSp < settleVel && angSp < settleAngVel) {
       calmStreak++;
       if (calmStreak >= 12) {
-        settled = true;
-        break;
+        // The samples lie calm. A vertex between them can still be inside the higher of two contacts: it becomes a sample too.
+        let low = -SUNK_IN, at = -1;
+        if (createRestSearch && sampleCount < SPREAD_SAMPLES + LATE_SAMPLES) {
+          quatToAxes([qx, qy, qz, qw], 0, SCRATCH_AXES, 0);
+          for (let i = 0; i < points.length; i += stride) {
+            toWorld(SCRATCH_AXES, 0, points[i], points[i + 1], points[i + 2], worldSample);
+            const sd = evalPoint(px + worldSample[0], py + worldSample[1], pz + worldSample[2], colN);
+            if (sd < low) { low = sd; at = i; }
+          }
+        }
+        if (at < 0) {
+          settled = true;
+          break;
+        }
+        putSample(at, sampleCount++);
+        calmStreak = 0;
       }
     } else {
       calmStreak = 0;

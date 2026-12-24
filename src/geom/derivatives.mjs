@@ -908,7 +908,7 @@ export function mergeMeshes(meshes) {
   }
   return {
     ...out,
-    ...(morphTargets ? { morphTargets } : {}),
+    ...(morphTargets ? { morphTargets, ...morphLabels(valid, sharedMorphNames(valid)) } : {}),
     ...(mergedGroups ? { groups: mergedGroups } : {}),
     ...(valid.some(hasCsrSkin) ? mergeCsrSkin(valid) : {}),
     ...(valid.some(hasCsrMorph) ? mergeCsrMorph(valid) : {}),
@@ -941,10 +941,25 @@ function mergeCsrSkin(valid) {
   return { skinOffsets: Uint32Array.from(offs), skinJointIds: Uint32Array.from(ids), skinJointWeights: Float32Array.from(wts) };
 }
 
+/** The `morphTargetNames` of the meshes: null when none has any, undefined when they differ. */
+function sharedMorphNames(valid) {
+  const names = valid.find((m) => m.morphTargetNames?.length)?.morphTargetNames ?? null;
+  return names && valid.some((m) => m.morphTargetNames?.length && m.morphTargetNames.some((nm, i) => nm !== names[i])) ? undefined : names;
+}
+
+/** What a merged mesh says about its morph targets: their names, and the weights of the first mesh that has any. */
+function morphLabels(valid, names) {
+  const weights = valid.find((m) => m.morphWeights?.length)?.morphWeights;
+  return {
+    ...(names ? { morphTargetNames: [...names] } : {}),
+    ...(weights ? { morphWeights: Float32Array.from(weights) } : {}),
+  };
+}
+
 /** Concatenate sparse CSR morph deltas; meshes with dense `morphTargets` are converted, others get no deltas. */
 function mergeCsrMorph(valid) {
-  const names = valid.find((m) => m.morphTargetNames?.length)?.morphTargetNames ?? null;
-  if (names && valid.some((m) => m.morphTargetNames?.length && m.morphTargetNames.some((nm, i) => nm !== names[i]))) {
+  const names = sharedMorphNames(valid);
+  if (names === undefined) {
     warnOnce('mergeMeshes: meshes have different morphTargetNames, so their sparse (CSR) morph deltas are dropped. Give every merged mesh the same morph targets or keep them apart.');
     return {};
   }
@@ -969,12 +984,10 @@ function mergeCsrMorph(valid) {
       offs.push(tids.length);
     }
   }
-  const weights = valid.find((m) => m.morphWeights?.length)?.morphWeights;
   return {
     morphOffsets: Uint32Array.from(offs), morphTargetIds: Uint32Array.from(tids), morphPosDeltas: Float32Array.from(pd),
     ...(withNorm ? { morphNormDeltas: Float32Array.from(nd) } : {}),
-    ...(names ? { morphTargetNames: [...names] } : {}),
-    ...(weights ? { morphWeights: Float32Array.from(weights) } : {}),
+    ...morphLabels(valid, names),
   };
 }
 
@@ -1016,6 +1029,17 @@ export function transformMesh(mesh, matrix) {
     if (t.positions) t.positions = addTurned(linear, t.positions, new Float32Array(vc * 3));
     if (t.tangents) t.tangents = addTurned(linear, t.tangents, new Float32Array(vc * 3));
     if (t.normals) t.normals = addTurned(cofactor, t.normals, new Float32Array(vc * 3)).map((d, i) => d / (lengthAt(out.normals, i - (i % 3)) || 1));
+  }
+  if (hasCsrMorph(mesh)) {
+    const { morphOffsets: offs, morphPosDeltas: pd, morphNormDeltas: nd } = out;
+    out.morphPosDeltas = addTurned(linear, pd, new Float32Array(pd.length));
+    if (nd) {
+      const turned = out.morphNormDeltas = addTurned(cofactor, nd, new Float32Array(nd.length));
+      for (let v = 0; v < vc; v++) {
+        const l = lengthAt(out.normals, v * 3) || 1;
+        for (let k = offs[v] * 3; k < offs[v + 1] * 3; k++) turned[k] /= l;
+      }
+    }
   }
   for (let o = 0; o < vc * 3; o += 3) {
     const l = lengthAt(out.normals, o);

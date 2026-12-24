@@ -309,6 +309,8 @@ export function renderSoftware(input, camera = null, opts = {}) {
   const items = readItems(scene).filter((it) => ((it.entry.layerMask ?? 1) & camMask) !== 0).sort((a, b) => ro(a) - ro(b));
   for (const item of items) {
     if (!idMap.has(item.pickId)) idMap.set(item.pickId, { id: item.id, name: item.name, layer: item.layer, objectIndex: item.index });
+    const relief = item.material.fieldGraph;
+    item.pomRange = relief?.hasPom ? relief.heightRangeAt?.(item.material.uniforms) ?? relief.heightRange : null;
     item.image = imageOf(scene, item, opts.loading, opts.errors);
     item.ccNormImg = item.material.clearcoatNormalTexture ? imageOf(scene, item, opts.loading, opts.errors, 'clearcoatNormalTexture') : null;
   }
@@ -424,7 +426,7 @@ export function renderSoftware(input, camera = null, opts = {}) {
       fieldExt.pomShadow = 1;
       let hitPx = px, hitPy = py, hitPz = pz, hitU = P[10], hitV = P[11], hitLx = P[LPOS], hitLy = P[LPOS + 1], hitLz = P[LPOS + 2];
       let pR1x = 0, pR1y = 0, pR1z = 0, pR2x = 0, pR2y = 0, pR2z = 0, pInv = 0;
-      if (fg.hasPom && fg.heightRange && m.normalStrength > 0) {
+      if (item.pomRange && m.normalStrength > 0) {
         const dx0 = pomD[0], dx1 = pomD[1], dx2 = pomD[2], dy0 = pomD[3], dy1 = pomD[4], dy2 = pomD[5];
         const ux0 = pomD[6], ux1 = pomD[7], uy0 = pomD[8], uy1 = pomD[9];
         const lx0 = pomD[10], lx1 = pomD[11], lx2 = pomD[12], ly0 = pomD[13], ly1 = pomD[14], ly2 = pomD[15];
@@ -434,7 +436,7 @@ export function renderSoftware(input, camera = null, opts = {}) {
         pInv = Math.abs(pDt) > 1e-24 ? 1 / pDt : 0;
         const vx = fieldInput.viewDir[0], vy = fieldInput.viewDir[1], vz = fieldInput.viewDir[2];
         const noV = gx * vx + gy * vy + gz * vz;
-        const hMin = fg.heightRange[0], hMax = fg.heightRange[1], hSpan = Math.max(hMax - hMin, 0);
+        const [hMin, hMax] = item.pomRange, hSpan = Math.max(hMax - hMin, 0);
         const pf0 = clamp((noV - 0.05) / 0.2, 0, 1), pomFade = pf0 * pf0 * (3 - 2 * pf0);
         const hUnitScale = (m.heightUnits ?? fg.heightUnits) === 'metres' ? 1 : 0.35;
         const pDepth = hSpan * Math.max(m.normalStrength * hUnitScale, 0) * pomFade;

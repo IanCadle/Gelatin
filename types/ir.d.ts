@@ -53,6 +53,7 @@ export interface IRPin {
   id: string;
   /** The object it holds. A pin without one only keeps its place clear. */
   target?: string;
+  /** Left out in a document: `socket` when there is a `socket`, otherwise `world`. The place that belongs to the other one is left out, with a warning. */
   space: 'world' | 'socket';
   worldPos?: Vec3Input;
   socket?: string;
@@ -81,8 +82,10 @@ export type IRPatchOp =
   | { op: 'delete_base'; target: string; reason?: string }
   | { op: 'restore_tombstone'; target: string }
   | { op: 'add_constraint'; constraint: Constraint }
+  // `index` or `constraintId` picks a constraint by itself, `subject` the first one about it. Selectors given together have to agree; null counts as left out.
   | { op: 'update_constraint'; index?: number; constraintId?: string; subject?: string; kind?: string; changes: Partial<Constraint> }
   | { op: 'remove_constraint'; index?: number; constraintId?: string; subject?: string; kind?: string }
+  // `worldPos` makes it a world pin and `socket` a socket pin; giving both, or a `space` that contradicts them, throws.
   | { op: 'set_pin'; pinId: string; target?: string; space?: 'world' | 'socket'; socket?: string; worldPos?: Vec3Input; offset?: Vec3Input; lock?: PinLockMode; clearanceRadius?: number }
   | { op: 'remove_pin'; pinId: string };
 
@@ -359,6 +362,11 @@ export interface IRGeneratorSpec {
   work?: (params: Record<string, unknown>) => number;
   cacheable?: boolean;
   nameAliases?: readonly string[];
+  /**
+   * Results are shared between entries with the same parameters. When `build` takes `ctx.entry`, these also need the same fields, with the
+   * same values in those that it reads; a change of that builds the mesh again. The place of the entry (`pos`, `rot`, `scale`) counts
+   * only when `build` reads it. Read what you need during `build`, not later.
+   */
   build(params: Record<string, unknown>, ctx?: { entry: IRBaseEntry }): MeshData | IRGeneratorBundle;
 }
 

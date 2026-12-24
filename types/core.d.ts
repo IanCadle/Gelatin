@@ -169,7 +169,7 @@ export interface CompactScatterRecord {
   bend?: number;
   /** Optional per-instance random seed: accepts float `[0, 1]` or integer (`0..65535` untinted, `0..255` tinted) without truncating `[0, 1]` floats to `0`. */
   seed?: number;
-  /** Optional per-instance sRGB tint (`[r, g, b]` in `[0, 1]`, `'#rrggbb'`, or `0xRRGGBB`) packed into upper 16 bits (`bit 31 = hasTint`, `bits 16..30 = R5G5B5`) alongside 8-bit `bend` (`bits 8..15`) and 8-bit `seed` (`bits 0..7`). */
+  /** Optional per-instance sRGB tint (`[r, g, b]` in `[0, 1]`, any CSS colour string, or `0xRRGGBB`; a string that is not a colour leaves the record untinted, and each call warns only about the first one) packed into upper 16 bits (`bit 31 = hasTint`, `bits 16..30 = R5G5B5`) alongside 8-bit `bend` (`bits 8..15`) and 8-bit `seed` (`bits 0..7`). */
   tint?: Vec3Input | string | number | null;
 }
 
@@ -184,7 +184,7 @@ export interface CompactScatterFlatOptions {
   archetypeId?: NumericArray | number;
   bends?: NumericArray | number | null;
   seeds?: NumericArray | null;
-  /** Optional flat `[r, g, b, ...]` sRGB tints (`Float32Array` in `[0, 1]` or `Uint8Array` in `[0, 255]`). */
+  /** Optional flat `[r, g, b, ...]` sRGB tints (`Float32Array` in `[0, 1]` or `Uint8Array` in `[0, 255]`), three numbers for each record. Records after the end of a shorter array are untinted, with a warning. */
   tints?: NumericArray | null;
 }
 

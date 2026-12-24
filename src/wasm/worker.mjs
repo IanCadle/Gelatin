@@ -92,13 +92,61 @@ export function createBlobWorker(sourceCode, opts = {}) {
 }
 
 /**
+ * The payload as a main-thread fallback may read it: the original, unless data of it went to a worker. Such data would
+ * read as empty here, so the fallback then gets a copy that holds something in its place that throws when it is read.
+ * A buffer tells by itself whether it is gone, any other transferable is once a worker took the message (`crashed`).
+ */
+function fallbackPayload(payload, transferables, reason, crashed = false) {
+  const isLost = (v) => {
+    const data = ArrayBuffer.isView(v) ? v.buffer : v;
+    if (!(data instanceof ArrayBuffer)) return crashed && transferables.includes(data);
+    try {
+      return !new Uint8Array(data);
+    } catch {
+      // Only a detached buffer refuses a view: its data was transferred
+      return true;
+    }
+  };
+  // Only the transferables and the fields of the payload are looked at, so this costs nothing when all is there.
+  const fields = typeof payload !== 'object' || ArrayBuffer.isView(payload) ? [] : Object.values(payload ?? {});
+  if (!isLost(payload) && !transferables.some(isLost) && !fields.some(isLost)) return payload;
+
+  const copies = new Map();
+  const safe = (v, key) => {
+    if (v === null || typeof v !== 'object') return v;
+    if (isLost(v)) {
+      const get = () => {
+        throw new TypeError(`${reason}; the fallback cannot read "${String(key)}", because its data was transferred to the worker. Keep a copy for the fallback, or do not transfer it.`);
+      };
+      return new Proxy({}, new Proxy({}, { get })); // whatever is done with it asks its handler first
+    }
+    if (!copies.has(v)) {
+      copies.set(v, Array.isArray(v) ? [] : v instanceof Map ? new Map() : v instanceof Set ? new Set()
+        : Object.prototype.toString.call(v) === '[object Object]' ? Object.setPrototypeOf({ ...v }, Object.getPrototypeOf(v)) : v);
+    }
+    return copies.get(v);
+  };
+  const result = safe(payload, 'payload');
+  for (const [v, copy] of copies) { // it grows on the way, so this reaches every level
+    if (copy === v) continue;
+    if (v instanceof Map) for (const [key, x] of v) copy.set(key, safe(x, key));
+    else if (v instanceof Set) for (const x of v) copy.add(safe(x, 'a Set'));
+    else for (const [key, x] of Array.isArray(v) ? v.entries() : Object.entries(v)) copy[key] = safe(x, key);
+  }
+  return result;
+}
+
+/**
  * Create a bounded, priority-queued, cancellable (`AbortSignal` + per-task timeout) persistent
  * Transferable `ArrayBuffer` worker pool. Zero `SharedArrayBuffer` / COOP-COEP headers required;
  * falls back cleanly to `opts.fallback` when Workers are unavailable (SSR / Node / strict CSP).
+ * When a worker crashes after `transferables` were handed over, their data is lost: the fallback still runs, but
+ * reading that data in its payload throws, so the task rejects instead of returning a wrong result.
  *
  * @param {string} workerCode
  * @param {{
  *   maxWorkers?: number,
+ *   size?: number,
  *   type?: 'classic' | 'module',
  *   name?: string,
  *   defaultTimeoutMs?: number | null,
@@ -109,7 +157,7 @@ export function createBlobWorker(sourceCode, opts = {}) {
  * }} [opts]
  */
 export function createWorkerPool(workerCode, opts = {}) {
-  const maxWorkers = Math.max(1, Math.min(Math.floor(opts.maxWorkers ?? defaultWorkerPoolSize(4)), 16));
+  const maxWorkers = Math.max(1, Math.min(Math.floor(opts.maxWorkers ?? opts.size ?? defaultWorkerPoolSize(4)), 16));
   const workerType = opts.type ?? 'classic';
   const baseName = opts.name ?? 'gelatin-pool-worker';
   const defaultTimeoutMs = opts.defaultTimeoutMs ?? null;
@@ -154,7 +202,8 @@ export function createWorkerPool(workerCode, opts = {}) {
     }
   };
 
-  const runFallback = (task) => {
+  // `reason`: why no worker did the task. Set when the payload may have been transferred, now or in an earlier try
+  const runFallback = (task, reason = '', crashed = false) => {
     const fb = task.fallback ?? poolFallback;
     if (!fb) {
       clearTaskHooks(task);
@@ -165,7 +214,7 @@ export function createWorkerPool(workerCode, opts = {}) {
       return;
     }
     Promise.resolve()
-      .then(() => fb(task.payload, task.taskOpts))
+      .then(() => fb(reason ? fallbackPayload(task.payload, task.transferables, reason, crashed) : task.payload, task.taskOpts))
       .then(
         (res) => {
           clearTaskHooks(task);
@@ -231,14 +280,14 @@ export function createWorkerPool(workerCode, opts = {}) {
       const task = slot.task;
       removeSlot(slot);
       if (task && !task.settled) {
-        const fb = task.fallback ?? poolFallback;
-        if (fallbackOnError && fb) {
+        const reason = err?.message || 'Worker runtime error';
+        if (fallbackOnError && (task.fallback ?? poolFallback)) {
           warnOnce(`Gelatin worker pool error (${err?.message ?? 'unknown'}); falling back to main thread.`);
-          runFallback(task);
+          runFallback(task, reason, true);
         } else {
           clearTaskHooks(task);
           task.settled = true;
-          task.reject(new Error(err?.message ?? 'Worker runtime error'));
+          task.reject(new Error(reason));
         }
       }
       pump();
@@ -256,7 +305,7 @@ export function createWorkerPool(workerCode, opts = {}) {
         if (!slot) {
           // Worker creation blocked (e.g. strict CSP): drain queued task onto fallback cleanly.
           const fallbackTask = popNextTask();
-          if (fallbackTask && !fallbackTask.settled) runFallback(fallbackTask);
+          if (fallbackTask && !fallbackTask.settled) runFallback(fallbackTask, 'Web Workers unavailable');
           continue;
         }
       }
@@ -278,7 +327,7 @@ export function createWorkerPool(workerCode, opts = {}) {
         task.slot = null;
         const fb = task.fallback ?? poolFallback;
         if (fallbackOnError && fb) {
-          runFallback(task);
+          runFallback(task, err?.message || 'Worker postMessage failed');
         } else {
           clearTaskHooks(task);
           task.settled = true;
@@ -404,13 +453,15 @@ export function createWorkerPool(workerCode, opts = {}) {
     stats,
     dispose,
     terminate: dispose,
+    size: maxWorkers,
   };
 }
 
 /**
  * Execute a self-contained pure function `fn(payload)` inside a one-shot inline Blob Worker
  * using Transferable ArrayBuffers, falling back synchronously on the main thread when
- * Workers are unavailable (SSR / Node / strict CSP).
+ * Workers are unavailable (SSR / Node / strict CSP). When the worker crashes after `transferables`
+ * were handed over, their data no longer exists on the main thread: `fn` then rejects as soon as it reads some.
  *
  * @template T, R
  * @param {(payload: T) => R} fn
@@ -422,6 +473,7 @@ export async function runInBlobWorker(fn, payload, transferables = []) {
   if (!isWorkerSupported()) {
     return fn(payload);
   }
+  const sent = Array.isArray(transferables) ? transferables : [];
   const code = `const __fn = (${fn.toString()});
 self.onmessage = async (ev) => {
   try {
@@ -447,27 +499,30 @@ self.onmessage = async (ev) => {
 
   const handle = createBlobWorker(code, { type: 'classic', name: 'gelatin-blob-task' });
   if (!handle) {
-    return fn(payload);
+    return fn(fallbackPayload(payload, sent, 'Web Workers unavailable'));
   }
 
   return new Promise((resolve, reject) => {
     const { worker, terminate } = handle;
+    const runInline = (reason, crashed) => {
+      terminate();
+      Promise.resolve().then(() => fn(fallbackPayload(payload, sent, reason, crashed))).then(resolve, reject);
+    };
     worker.onmessage = (ev) => {
       terminate();
       if (ev.data?.ok) resolve(ev.data.result);
       else reject(new Error(ev.data?.error ?? 'Blob Worker execution failed'));
     };
     worker.onerror = (err) => {
-      terminate();
-      warnOnce(`Gelatin Blob Worker runtime error (${err?.message ?? 'unknown'}); falling back to main thread.`);
-      Promise.resolve().then(() => fn(payload)).then(resolve, reject);
+      const reason = `Gelatin Blob Worker runtime error (${err?.message || 'unknown'})`;
+      warnOnce(`${reason}; falling back to main thread.`);
+      runInline(reason, true);
     };
     try {
       worker.postMessage(payload, transferables);
-    } catch {
+    } catch (err) {
       // Structured-clone or transferable failure (e.g. non-cloneable payload): run locally.
-      terminate();
-      Promise.resolve().then(() => fn(payload)).then(resolve, reject);
+      runInline(err?.message || 'Worker postMessage failed', false);
     }
   });
 }

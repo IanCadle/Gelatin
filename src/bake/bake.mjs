@@ -3,7 +3,7 @@
 // 16-byte aligned binary snapshot with pre-solved world transforms, optional CLOD meshlet DAGs,
 // optional 8-wide CWBVH BLAS, baked materials/textures, scatter slabs, animations, and baked DDGI probes.
 
-import { computeBounds, entryTransform, mat4, warnOnce } from '../core/index.mjs';
+import { COMPACT_SCATTER_BYTES, computeBounds, entryTransform, mat4, warnOnce } from '../core/index.mjs';
 import { isIRDocument, materializeIRToScene } from '../ir/index.mjs';
 import { buildCwbvhWasm, buildMeshletDagWasm, loadBvhWasm, loadMeshletWasm } from '../wasm/index.mjs';
 import {
@@ -795,6 +795,12 @@ export async function bakeSceneSnapshot(sceneOrIr, opts = {}) {
       emitWarn(`g4pack bake: scatterLayers["${slId}"].records must be packed bytes from packCompactScatter(); skipped.`);
       continue;
     }
+    const total = Math.floor(sl.records.byteLength / COMPACT_SCATTER_BYTES);
+    let count = sl.count ?? total;
+    if (!Number.isInteger(count) || count < 0 || count > total) {
+      emitWarn(`g4pack bake: scatterLayers["${slId}"] says count = ${count} but holds ${total} records, so ${total} is written. Pass the number of packed records as count.`);
+      count = total;
+    }
     const { materialIndex: matIdx, materialIndices } = resolveMaterialBinding(sl.material, sl.materialIndex);
     const recSlice = scatterSlab.appendBytes(sl.records);
     let instanceTransforms;
@@ -814,7 +820,7 @@ export async function bakeSceneSnapshot(sceneOrIr, opts = {}) {
       materialIndices,
       groups: serializeGroups(sl.groups, ensureMaterialIndex, emitWarn, `scatterLayers["${slId}"].groups`),
       layer: sl.layer ?? 'opaque',
-      count: sl.count ?? 0,
+      count,
       boundsRadius: sl.boundsRadius ?? 1,
       maxDistance: sl.maxDistance ?? 0,
       minDistance: sl.minDistance > 0 ? sl.minDistance : undefined,
@@ -950,7 +956,7 @@ export async function bakeSceneSnapshot(sceneOrIr, opts = {}) {
     sections.push({ kind: G4PACK_SECTION.PROBES_SLAB, bytes: probesBytes });
   }
   const scatterBytes = scatterSlab.finish();
-  if (scatterBytes.byteLength > 0) {
+  if (scatterManifest.length > 0 || scatterBytes.byteLength > 0) { // layers without a record point into it as well
     sections.push({ kind: G4PACK_SECTION.SCATTER_SLAB, bytes: scatterBytes });
   }
   const animBytes = animSlab.finish();

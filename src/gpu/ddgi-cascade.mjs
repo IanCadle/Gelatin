@@ -11,7 +11,7 @@
 // - DDGI_BLEND_CASCADE_WGSL: 1 storage buffer, 2 sampled snapshot textures, 2 rgba16float write storage textures, <= 3.1 KiB LDS
 // - DDGI_SAMPLE_INCLUDE_WGSL: 0 storage buffers, 2 sampled texture arrays (@binding(23, 24)) + 1 uniform (@binding(25))
 
-import { warnOnce } from '../core/index.mjs';
+import { parseColorLinear, warnOnce } from '../core/index.mjs';
 import { CWBVH_TRAVERSE_WGSL } from './scene-buffers.mjs';
 import { VSM_UNIFORMS_WGSL } from './vsm.mjs';
 
@@ -1695,21 +1695,16 @@ export class CascadedDdgiSystem {
         .slice(0, DDGI_MAX_LIGHTS)
         .map((s) => s.l);
     }
-    const srgbCh = (u) => (u <= 0.04045 ? u / 12.92 : Math.pow((u + 0.055) / 1.055, 2.4));
     for (let i = 0; i < selected.length; i++) {
       const l = selected[i], o = i * 16;
       const type = l.type ?? (l.dir != null ? 'spot' : 'point');
       const power = Number.isFinite(l.intensity) ? Math.max(0, l.intensity) : 10;
-      let c0 = 1, c1 = 0.85, c2 = 0.55;
+      let c0, c1, c2;
       const col = l.color;
       if (col && typeof col === 'object' && col.length >= 3) {
         c0 = Math.max(0, Number(col[0]) || 0); c1 = Math.max(0, Number(col[1]) || 0); c2 = Math.max(0, Number(col[2]) || 0);
-      } else if (typeof col === 'string' && /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i.test(col)) {
-        const h = col.slice(1);
-        const r = h.length === 3 ? parseInt(h[0] + h[0], 16) : parseInt(h.slice(0, 2), 16);
-        const g = h.length === 3 ? parseInt(h[1] + h[1], 16) : parseInt(h.slice(2, 4), 16);
-        const b = h.length === 3 ? parseInt(h[2] + h[2], 16) : parseInt(h.slice(4, 6), 16);
-        c0 = srgbCh(r / 255); c1 = srgbCh(g / 255); c2 = srgbCh(b / 255);
+      } else {
+        [c0, c1, c2] = parseColorLinear(col, [1, 0.85, 0.55], 'packLightUniforms: lamp color');
       }
       const dir = l.dir;
       let d0 = 0, d1 = -1, d2 = 0;

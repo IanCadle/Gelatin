@@ -154,6 +154,9 @@ export const HANDLED_MATERIAL_EXTS = new Set([
   'KHR_materials_specular',
 ]);
 
+/** For each extension kept on an imported material, what the importer put in it. A setting that has the same value there is the newer one. */
+export const IMPORTED_EXTENSIONS = /* @__PURE__ */ new WeakMap();
+
 // A material has one texture transform and one wrap mode, taken from the first of these it has.
 const DRAWN_TEXTURES = ['baseColorTexture', 'metallicRoughnessTexture', 'normalTexture', 'occlusionTexture', 'emissiveTexture', 'transmissionTexture'];
 const WRAP_REPEAT = 10497;
@@ -349,6 +352,7 @@ function parseMaterial(glMat, idx, textures, warnOnce) {
         if (res) parsed[tKey] = res.slotObj;
       }
       (mat.extensions ??= {})[name] = parsed;
+      IMPORTED_EXTENSIONS.set(parsed, { ...parsed });
       if (!HANDLED_MATERIAL_EXTS.has(name)) {
         warnOnce(`mat_ext_${name}`, `Material extension "${name}" is not drawn; it is kept in material.extensions.`);
       }
@@ -366,6 +370,7 @@ function parseMaterial(glMat, idx, textures, warnOnce) {
       }
       if (Object.keys(rest).length === 0) continue;
       (mat.extensions ??= {})[name] = rest;
+      IMPORTED_EXTENSIONS.set(rest, { ...rest });
       continue;
     }
     (mat.extensions ??= {})[name] = value;
@@ -1361,6 +1366,7 @@ function buildAsset(json, binBuffers, opts, preloaded = {}) {
       if (nextIdx === undefined || !scene.materials[nextIdx]) continue;
       item.materialIndex = nextIdx;
       item.material = scene.materials[nextIdx];
+      item.activeVariant = hit ? targetIdx : -1;
     }
     return targetIdx;
   };

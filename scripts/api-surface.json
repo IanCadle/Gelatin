@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "major": 1,
   "sinceVersion": "1.5.0",
-  "lockedAtVersion": "1.8.0",
+  "lockedAtVersion": "1.9.0",
   "abi": {
     "WASM_ABI_VERSION": 7,
     "G4PACK_MAGIC": "G4PK",
@@ -3057,6 +3057,7 @@
           "hasSurfaceStage",
           "hasVertexStage",
           "heightRange?",
+          "heightRangeAt?",
           "hoistedNonUniformTextureIds",
           "maxDisplacement",
           "maxDisplacementSource",
@@ -3482,6 +3483,7 @@
           "heightCpu?",
           "heightGradFn",
           "heightRange?",
+          "heightRangeAt?",
           "heightUnits?",
           "hoistCandidates",
           "hoistedNonUniformTextureIds?",
@@ -4641,6 +4643,7 @@
           "textures"
         ],
         "GltfSceneObject": [
+          "activeVariant?",
           "defaultMaterialIndex?",
           "instanceMatrix?",
           "mesh",

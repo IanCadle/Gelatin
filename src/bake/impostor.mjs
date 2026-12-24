@@ -2,7 +2,7 @@
 // Single-pass Wave 5 MRT `renderToTexture` hemisphere/full capture (with deterministic CPU software
 // rasterizer fallback for offline baking) -> 3-cell barycentric octahedral billboard shader with
 // depth parallax, PBR lighting, and `hashedAlpha` LOD crossfade. Zero impact on `loadSceneSnapshot`.
-import { clamp, computeBounds, mat4, vec3 } from '../core/index.mjs';
+import { clamp, computeBounds, linearToSrgb, mat4, parseColorLinear, vec3 } from '../core/index.mjs';
 
 export const IMPOSTOR_MAGIC = 'G4IMP1';
 
@@ -475,28 +475,14 @@ fn evalImpostorColor(i: ImpVsOut) -> vec4f {
 // 3. Bounding-Sphere Extraction & Deterministic CPU Orthographic Impostor Rasterizer
 // ============================================================================
 
-function parseColorRgb(col, fallback = [0.72, 0.72, 0.72]) {
-  if (!col) return fallback;
-  if (typeof col === 'string') {
-    const hex = col.trim().replace(/^#/, '');
-    if (hex.length === 3) {
-      const r = parseInt(hex[0] + hex[0], 16) / 255;
-      const g = parseInt(hex[1] + hex[1], 16) / 255;
-      const b = parseInt(hex[2] + hex[2], 16) / 255;
-      return [r, g, b];
-    }
-    if (hex.length >= 6) {
-      const r = parseInt(hex.slice(0, 2), 16) / 255;
-      const g = parseInt(hex.slice(2, 4), 16) / 255;
-      const b = parseInt(hex.slice(4, 6), 16) / 255;
-      return [r, g, b];
-    }
-    return fallback;
-  }
+/** A material colour as the atlas keeps it: colour codes and names as their sRGB bytes, linear colours as they are. */
+function parseColorRgb(col, fallback) {
   if (Array.isArray(col) || ArrayBuffer.isView(col)) {
     return [Number(col[0] ?? fallback[0]), Number(col[1] ?? fallback[1]), Number(col[2] ?? fallback[2])];
   }
-  return fallback;
+  const text = typeof col === 'string', c = parseColorLinear(text ? col.replace(/^\s*(?=[0-9a-f]{3,8}\s*$)/i, '#') : col, null, 'bakeOctahedralImpostor: material color'); // hex works without its '#' here
+  if (!c) return fallback;
+  return text || (Number.isInteger(col) && col > 100) ? c.map((v) => Math.round(linearToSrgb(v) * 255) / 255) : c;
 }
 
 function collectBakeMeshes(meshOrScene, fallbackMat = null) {

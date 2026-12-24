@@ -4,7 +4,7 @@ import {
   encodePNG, entryTransform, eulerToQuat, findMaterial, mat4, normalizeLight, normalizeMaterial, quatNormalize, unpackCompactScatter, vec3, warnOnce, warnUnknownKeys,
 } from '../core/index.mjs';
 import { invertOrNull, isNearIdentityMatrix, quatFromToUnit } from '../anim/math.mjs';
-import { HANDLED_MATERIAL_EXTS } from './import.mjs';
+import { HANDLED_MATERIAL_EXTS, IMPORTED_EXTENSIONS } from './import.mjs';
 import { isKTX2, toUint8View } from './ktx2.mjs';
 import {
   COMPONENT_TYPES, GLB_CHUNK_BIN, GLB_CHUNK_JSON, GLB_MAGIC, GLB_VERSION, IS_LITTLE_ENDIAN, PRIMITIVE_MODES, TYPE_COMPONENTS,
@@ -16,6 +16,14 @@ const EXPORT_OPTIONS = new Set(['generator', 'copyright', 'sceneName', 'includeH
 const TARGET_ARRAY_BUFFER = 34962;
 const TARGET_ELEMENT_ARRAY_BUFFER = 34963;
 const WRAP_CODES = [10497, 33071, 33648]; // repeat, clamp, mirror
+
+// The material setting behind a member of a handled extension. Most have the same name, but for a "Factor" at the end;
+// these are the others.
+const EXTENSION_SETTINGS = {
+  specularFactor: 'specularFactor', emissiveStrength: 'emissiveIntensity',
+  attenuationColor: 'absorption', attenuationDistance: 'absorption', anisotropyStrength: 'anisotropy', anisotropyRotation: 'anisoAngle',
+  iridescenceThicknessMinimum: 'iridescenceThicknessRange', iridescenceThicknessMaximum: 'iridescenceThicknessRange',
+};
 
 function isDrawableImage(v) {
   if (!v || typeof v !== 'object') return false;
@@ -505,12 +513,25 @@ export function exportGLB(sceneOrAsset, opts = {}) {
 
   inputMaterials.forEach((m, i) => { allMaterials.push(m); if (!materialMap.has(m)) materialMap.set(m, i); });
 
+  // The entries of a list of variant mappings that can be used; the export goes on without the others.
+  function usableMappings(list) {
+    if (inputVariants.length === 0) return [];
+    return [list ?? []].flat().filter((m) => {
+      const usable = m?.materialIndex !== undefined && Array.isArray(m.variants);
+      if (!usable) warnOnce('exportGLB: an entry of variantMappings is left out. It has to be { materialIndex, variants: [index, ...] }.');
+      return usable && m.variants.length > 0;
+    });
+  }
+
   // The same choice the renderers make: the object's own material, else the listed one, else the first in the scene.
   const plain = { name: 'default' };
   function materialIndexOf(obj, what) {
     const ref = obj.material ?? obj.materialIndex;
-    if (ref && typeof ref === 'object') return registerMaterial(ref);
-    const found = findMaterial({ materials: inputMaterials }, ref ?? 0);
+    const found = ref && typeof ref === 'object' ? ref : findMaterial({ materials: inputMaterials }, ref ?? 0);
+    // The file lists the variants beside the default material, so one that is switched on does not take its place.
+    const variant = usableMappings(obj.variantMappings).find((v) => v.variants.includes(obj.activeVariant));
+    const base = inputMaterials[obj.defaultMaterialIndex];
+    if (variant && base && found === inputMaterials[variant.materialIndex]) return registerMaterial(base);
     if (!found && ref != null && !(ref === 0 && inputMaterials.length === 0)) {
       console.warn(`[Gelatin/gltf] exportGLB: ${what} uses material ${JSON.stringify(ref)}, which is not in the scene; exporting it with the default material.`);
     }
@@ -604,22 +625,16 @@ export function exportGLB(sceneOrAsset, opts = {}) {
     return out;
   }
 
-  // Extension data kept/normalized: remaps texture slots & per-slot KHR_texture_transform.
-  function keptExtension(value, m) {
-    const out = {};
-    for (const [key, v] of Object.entries(value ?? {})) {
-      if (!key.endsWith('Texture') || !v || typeof v !== 'object') {
-        out[key] = v;
-        continue;
-      }
-      const extra = {
-        ...(v.scale !== undefined ? { scale: v.scale } : {}),
-        ...(v.strength !== undefined ? { strength: v.strength } : {}),
-      };
-      const slotVal = textureSlot(v, m, extra, false);
-      if (slotVal) out[key] = slotVal;
+  // The slot of a texture that only an extension has: it does not follow the texture transform of the material.
+  const extensionSlot = (ref, m) => textureSlot(ref, m, { scale: ref?.scale, strength: ref?.strength }, false);
+
+  // What clips move on the materials, as "<material>/<extension or property>".
+  const movedOnMaterials = new Set();
+  for (const anim of inputAnimations) {
+    for (const pt of (anim?.pointerTracks ?? [])) {
+      const hit = /^\/materials\/(\d+)\/(?:extensions\/)?([^/]+)/.exec(pt?.pointer);
+      if (hit) movedOnMaterials.add(`${hit[1]}/${hit[2]}`);
     }
-    return out;
   }
 
   const glMaterials = allMaterials.map((desc, i) => {
@@ -629,6 +644,7 @@ export function exportGLB(sceneOrAsset, opts = {}) {
       const value = textureSlot(m[key], m, extra);
       return value ? { [key]: value } : {};
     };
+    const extensionSlots = (...keys) => Object.fromEntries(keys.map((key) => [key, extensionSlot(m[key], m)]).filter(([, value]) => value));
     if (m.fieldGraph) {
       console.warn(`[Gelatin/gltf] exportGLB: material "${name}" uses a procedural fieldGraph; exporting sampled PBR constants only.`);
     }
@@ -636,90 +652,88 @@ export function exportGLB(sceneOrAsset, opts = {}) {
       console.warn(`[Gelatin/gltf] exportGLB: material "${name}" uses procedural texture "${m.texture}", which has no native glTF representation.`);
     }
 
-    // glTF splits brightness above 1 off into an extension.
-    const glow = m.emissive.map((c) => c * m.emissiveIntensity);
-    const strength = Math.max(1, ...glow);
+    const animated = (part) => movedOnMaterials.has(`${i}/${part}`);
+    // glTF splits brightness above 1 off into an extension. Where a clip moves the colour or the strength, the other keeps its own value.
+    const apart = animated('emissiveFactor') || animated('KHR_materials_emissive_strength');
+    const glow = apart ? m.emissive : m.emissive.map((c) => c * m.emissiveIntensity);
+    const brightest = Math.max(1, ...glow);
+    const strength = apart ? brightest * m.emissiveIntensity : brightest;
     // On the glass and water layers see-through is a separate choice, which only the description records.
     const alphaMode = m.layer === 'cutout' ? 'MASK'
       : m.layer === 'wboit' ? 'BLEND'
       : m.layer === 'opaque' ? 'OPAQUE'
       : desc.alphaMode ?? (m.opacity < 1 ? 'BLEND' : 'OPAQUE');
 
-    const extensions = {};
-    const extend = (key, value) => { extensions[key] = value; };
-    if (strength > 1) extend('KHR_materials_emissive_strength', { emissiveStrength: strength });
-    if (m.ior !== 1.5) extend('KHR_materials_ior', { ior: m.ior });
-    if (m.transmission > 0) {
-      extend('KHR_materials_transmission', { transmissionFactor: m.transmission, ...slot('transmissionTexture') });
-      // Absorption a per metre is the same as keeping exp(-a * d) of the light over a distance d.
-      const strongest = Math.max(...m.absorption);
-      if (strongest > 0) {
-        const distance = strongest > 4 ? 4 / strongest : 1;
-        extend('KHR_materials_volume', {
-          thicknessFactor: m.thickness,
-          attenuationDistance: distance,
-          attenuationColor: m.absorption.map((a) => Math.exp(-a * distance)),
-        });
-      } else if (m.thickness > 0) extend('KHR_materials_volume', { thicknessFactor: m.thickness });
-      if (m.dispersion > 0) extend('KHR_materials_dispersion', { dispersion: m.dispersion });
-    }
-    if (m.anisotropy !== 0) {
-      // glTF has no negative strength: it is the same stretch turned by 90 degrees.
-      extend('KHR_materials_anisotropy', {
-        anisotropyStrength: Math.abs(m.anisotropy),
-        anisotropyRotation: m.anisoAngle + (m.anisotropy < 0 ? Math.PI / 2 : 0),
-      });
-    }
-    if (m.clearcoat > 0) extend('KHR_materials_clearcoat', { clearcoatFactor: m.clearcoat, clearcoatRoughnessFactor: m.clearcoatRoughness });
-    if (m.unlit) extend('KHR_materials_unlit', {});
-    const sheenCol = desc.sheenColor ?? m.sheenColor;
-    const sheenRgh = desc.sheenRoughness ?? m.sheenRoughness;
-    if ((Array.isArray(sheenCol) && sheenCol.some((c) => c > 0)) || (sheenRgh > 0) || desc.sheenColorTexture || desc.sheenRoughnessTexture) {
-      const sh = {
-        ...(Array.isArray(sheenCol) ? { sheenColorFactor: [...sheenCol] } : {}),
-        ...(sheenRgh !== undefined ? { sheenRoughnessFactor: sheenRgh } : {}),
-      };
-      const scT = textureSlot(desc.sheenColorTexture ?? m.sheenColorTexture, m, {}, false);
-      const srT = textureSlot(desc.sheenRoughnessTexture ?? m.sheenRoughnessTexture, m, {}, false);
-      if (scT) sh.sheenColorTexture = scT;
-      if (srT) sh.sheenRoughnessTexture = srT;
-      extend('KHR_materials_sheen', sh);
-    }
-    const iridVal = desc.iridescence ?? m.iridescence;
-    if ((iridVal > 0) || desc.iridescenceTexture || desc.iridescenceThicknessTexture) {
-      const ir = {
-        iridescenceFactor: iridVal ?? 0,
-        ...(desc.iridescenceIor !== undefined || m.iridescenceIor !== undefined ? { iridescenceIor: desc.iridescenceIor ?? m.iridescenceIor } : {}),
-      };
-      const tr = desc.iridescenceThicknessRange ?? m.iridescenceThicknessRange;
-      if (Array.isArray(tr) && tr.length === 2) {
-        ir.iridescenceThicknessMinimum = tr[0];
-        ir.iridescenceThicknessMaximum = tr[1];
+    // The settings of each extension. It is written when they do something, and when a clip moves one of them: a fade
+    // starts at nothing, and needs the extension and its other settings in the file.
+    const extensions = {}, settings = {};
+    const extend = (key, used, value) => {
+      settings[key] = value;
+      if (used || animated(key)) extensions[key] = value;
+    };
+    extend('KHR_materials_emissive_strength', strength !== 1, { emissiveStrength: strength });
+    extend('KHR_materials_ior', m.ior !== 1.5, { ior: m.ior });
+    extend('KHR_materials_transmission', m.transmission > 0 || m.transmissionTexture, { transmissionFactor: m.transmission, ...slot('transmissionTexture') });
+    // The default tint and dispersion come with the transmission, so a fade to glass needs those of its clear end.
+    const glass = animated('KHR_materials_transmission') ? normalizeMaterial({ ...desc, transmission: 1 }) : m;
+    // Absorption a per metre is the same as keeping exp(-a * d) of the light over a distance d.
+    const strongest = Math.max(...glass.absorption);
+    const distance = strongest > 4 ? 4 / strongest : 1;
+    extend('KHR_materials_volume', strongest > 0 || (glass.thickness > 0 && (glass.transmission > 0 || desc.thickness != null)), {
+      thicknessFactor: glass.thickness,
+      ...(strongest > 0 ? { attenuationDistance: distance, attenuationColor: glass.absorption.map((a) => Math.exp(-a * distance)) } : {}),
+    });
+    extend('KHR_materials_dispersion', glass.dispersion > 0, { dispersion: glass.dispersion });
+    // glTF has no negative strength: it is the same stretch turned by 90 degrees.
+    extend('KHR_materials_anisotropy', m.anisotropy !== 0, {
+      anisotropyStrength: Math.abs(m.anisotropy),
+      anisotropyRotation: m.anisoAngle + (m.anisotropy < 0 ? Math.PI / 2 : 0),
+    });
+    extend('KHR_materials_clearcoat', m.clearcoat > 0, { clearcoatFactor: m.clearcoat, clearcoatRoughnessFactor: m.clearcoatRoughness });
+    extend('KHR_materials_unlit', m.unlit, {});
+    extend('KHR_materials_sheen', m.sheenColor.some((c) => c > 0) || m.sheenRoughness > 0 || m.sheenColorTexture || m.sheenRoughnessTexture, {
+      sheenColorFactor: [...m.sheenColor], sheenRoughnessFactor: m.sheenRoughness, ...extensionSlots('sheenColorTexture', 'sheenRoughnessTexture'),
+    });
+    extend('KHR_materials_iridescence', m.iridescence > 0 || m.iridescenceTexture || m.iridescenceThicknessTexture, {
+      iridescenceFactor: m.iridescence,
+      iridescenceIor: m.iridescenceIor,
+      iridescenceThicknessMinimum: m.iridescenceThicknessRange[0],
+      iridescenceThicknessMaximum: m.iridescenceThicknessRange[1],
+      ...extensionSlots('iridescenceTexture', 'iridescenceThicknessTexture'),
+    });
+    extend('KHR_materials_specular', m.specularFactor !== 1 || m.specularColor.some((c) => c !== 1), {
+      specularFactor: m.specularFactor, specularColorFactor: [...m.specularColor],
+    });
+    // A texture that an extension has besides its factors: the extension may not be there yet when they are all zero.
+    const addTexture = (name, key) => {
+      const value = extensionSlot(m[key], m);
+      if (value) extensions[name] = { ...settings[name], [key]: value };
+    };
+    addTexture('KHR_materials_anisotropy', 'anisotropyTexture');
+    addTexture('KHR_materials_volume', 'thicknessTexture');
+    addTexture('KHR_materials_clearcoat', 'clearcoatNormalTexture');
+
+    // What the material keeps in glTF form. A setting wins over its copy in here: the setting is what is drawn and
+    // edited, and a copy made by the importer is stale even when the setting was deleted.
+    for (const [name, value] of Object.entries(desc.extensions ?? {})) {
+      const handled = HANDLED_MATERIAL_EXTS.has(name), kept = {}, replaced = {};
+      for (const [key, v] of Object.entries(value ?? {})) {
+        const setting = EXTENSION_SETTINGS[key] ?? key.replace(/Factor$/, '');
+        // The specularFactor of specular-glossiness is a colour, and no setting stands for it.
+        if (handled && setting in m && name !== 'KHR_materials_pbrSpecularGlossiness') {
+          if (IMPORTED_EXTENSIONS.get(value)?.[key] === v) continue;
+          if (setting in desc) {
+            replaced[key] = settings[name][key];
+            continue;
+          }
+        }
+        if (!key.endsWith('Texture') || !v || typeof v !== 'object') kept[key] = v;
+        else {
+          const slotVal = extensionSlot(v, m);
+          if (slotVal) kept[key] = slotVal;
+        }
       }
-      const iT = textureSlot(desc.iridescenceTexture ?? m.iridescenceTexture, m, {}, false);
-      const itT = textureSlot(desc.iridescenceThicknessTexture ?? m.iridescenceThicknessTexture, m, {}, false);
-      if (iT) ir.iridescenceTexture = iT;
-      if (itT) ir.iridescenceThicknessTexture = itT;
-      extend('KHR_materials_iridescence', ir);
-    }
-    const specFac = desc.specularFactor ?? m.specularFactor;
-    const specCol = desc.specularColor ?? m.specularColor;
-    if ((specFac !== undefined && specFac !== 1) || (Array.isArray(specCol) && specCol.some((c) => c !== 1))) {
-      extend('KHR_materials_specular', {
-        ...(specFac !== undefined ? { specularFactor: specFac } : {}),
-        ...(Array.isArray(specCol) ? { specularColorFactor: [...specCol] } : {}),
-      });
-    }
-    const anisoTex = textureSlot(desc.anisotropyTexture ?? m.anisotropyTexture, m, {}, false);
-    if (anisoTex) (extensions.KHR_materials_anisotropy ??= { anisotropyStrength: Math.abs(m.anisotropy), anisotropyRotation: m.anisoAngle }).anisotropyTexture = anisoTex;
-    const thickTex = textureSlot(desc.thicknessTexture ?? m.thicknessTexture, m, {}, false);
-    if (thickTex) (extensions.KHR_materials_volume ??= { thicknessFactor: m.thickness }).thicknessTexture = thickTex;
-    const ccNormTex = textureSlot(desc.clearcoatNormalTexture ?? m.clearcoatNormalTexture, m, {}, false);
-    if (ccNormTex) (extensions.KHR_materials_clearcoat ??= { clearcoatFactor: m.clearcoat, clearcoatRoughnessFactor: m.clearcoatRoughness }).clearcoatNormalTexture = ccNormTex;
-    for (const [key, value] of Object.entries(desc.extensions ?? {})) {
-      const kept = keptExtension(value, m);
-      if (extensions[key]) Object.assign(extensions[key], kept);
-      else if (!HANDLED_MATERIAL_EXTS.has(key) || Object.keys(kept).length > 0) extend(key, kept);
+      if (!handled || Object.keys(kept).length > 0) extensions[name] = { ...replaced, ...extensions[name], ...kept };
     }
     for (const key of Object.keys(extensions)) extensionsUsed.add(key);
 
@@ -735,7 +749,7 @@ export function exportGLB(sceneOrAsset, opts = {}) {
       ...slot('normalTexture', m.normalStrength !== 1 ? { scale: m.normalStrength } : {}),
       ...slot('occlusionTexture', m.aoStrength !== 1 ? { strength: m.aoStrength } : {}),
       ...slot('emissiveTexture'),
-      ...(glow.some((c) => c > 0) ? { emissiveFactor: glow.map((c) => c / strength) } : {}),
+      ...(glow.some((c) => c > 0) ? { emissiveFactor: glow.map((c) => c / brightest) } : {}),
       ...(alphaMode !== 'OPAQUE' ? { alphaMode } : {}),
       ...(alphaMode === 'MASK' ? { alphaCutoff: m.alphaCutoff || (desc.alphaCutoff ?? 0.5) } : {}),
       ...(m.doubleSided ? { doubleSided: true } : {}),
@@ -953,14 +967,10 @@ export function exportGLB(sceneOrAsset, opts = {}) {
     if (cached.indicesAccessor !== undefined) prim.indices = cached.indicesAccessor;
     if (materialIndex !== undefined && materialIndex !== null && materialIndex >= 0) prim.material = materialIndex;
     if (cached.targets) prim.targets = cached.targets;
-    if (Array.isArray(variantMappings) && variantMappings.length > 0 && inputVariants.length > 0) {
-      const mappings = variantMappings
-        .filter((m) => m && m.materialIndex !== undefined && Array.isArray(m.variants) && m.variants.length > 0)
-        .map((m) => ({ material: m.materialIndex, variants: [...m.variants] }));
-      if (mappings.length > 0) {
-        prim.extensions = { KHR_materials_variants: { mappings } };
-        extensionsUsed.add('KHR_materials_variants');
-      }
+    const mappings = usableMappings(variantMappings).map((m) => ({ material: m.materialIndex, variants: [...m.variants] }));
+    if (mappings.length > 0) {
+      prim.extensions = { KHR_materials_variants: { mappings } };
+      extensionsUsed.add('KHR_materials_variants');
     }
     return prim;
   }
@@ -1107,9 +1117,24 @@ export function exportGLB(sceneOrAsset, opts = {}) {
   const ownNode = [];
   for (const entry of exported) (onNode[entry.obj.nodeIndex] ?? ownNode).push(entry);
 
+  // glTF hides a node with everything below it, a scene hides one object at a time. So the flag of a node gives way to
+  // whatever is shown in its branch, and what is hidden there gets a node and a flag of its own.
+  const showing = new Set();
+  const showBranch = (i) => { for (let p = i; sourceNodes[p] && !showing.has(p); p = sourceNodes[p].parent) showing.add(p); };
+  for (const { obj } of exported) if (obj.visible !== false) showBranch(obj.nodeIndex);
+  for (const { sl } of scatter) if (sl.visible !== false) showBranch(sl.nodeIndex);
+  for (const light of inputLights) if (light && light.enabled !== false) showBranch(light.nodeIndex);
+  const hiddenFromAbove = (i) => {
+    for (let p = sourceNodes[i].parent, k = 0; sourceNodes[p] && k < sourceNodes.length; p = sourceNodes[p].parent, k++) {
+      if (sourceNodes[p].visible === false && !showing.has(p)) return true;
+    }
+    return false;
+  };
+
   // Imported nodes keep their index, parent and rest transform, because skins and clips refer to them.
-  // An object still where its node puts it becomes part of the node's mesh; one that was moved, or
-  // that is one of several instances, becomes a child node.
+  // An object still where its node puts it becomes part of the node's mesh; one that was moved, is hidden
+  // beside something shown, or is one of several instances, becomes a child node.
+  const posed = new Set(inputAnimations.flatMap((a) => (a?.tracks ?? []).filter((t) => t?.path === 'weights').map((t) => t.targetNode)));
   const moved = [];
   sourceNodes.forEach((n, i) => {
     const glNode = {};
@@ -1121,18 +1146,18 @@ export function exportGLB(sceneOrAsset, opts = {}) {
       animatedNodeSet.has(i),
     );
 
+    let hidden; // the first object that is apart from the node only because it is hidden
     const inPlace = onNode[i].filter((entry) => {
       const { obj } = entry;
       const skin = inputSkins[obj.skinIndex];
       const world = entryTransform(obj).matrix;
-      if (skin) {
-        if (!matricesClose(skin.invMeshMatrix ? mat4.invert(skin.invMeshMatrix) : mat4.identity(), world)) {
-          console.warn(`[Gelatin/gltf] exportGLB: skinned object "${obj.id}" was moved, but glTF places skinned meshes by their joints; it is exported where its skeleton is.`);
-        }
-        return true;
+      if (skin && !matricesClose(skin.invMeshMatrix ? mat4.invert(skin.invMeshMatrix) : mat4.identity(), world)) {
+        console.warn(`[Gelatin/gltf] exportGLB: skinned object "${obj.id}" was moved, but glTF places skinned meshes by their joints; it is exported where its skeleton is.`);
       }
-      if (matricesClose(n.worldMatrix, world)) return true;
-      moved.push({ entry, i, world });
+      const still = Boolean(skin) || matricesClose(n.worldMatrix, world);
+      if (still && (obj.visible !== false || !showing.has(i))) return true;
+      if (still) hidden ??= obj;
+      moved.push({ entry, i, world, still });
       return false;
     });
     if (inPlace.length > 0) {
@@ -1145,20 +1170,26 @@ export function exportGLB(sceneOrAsset, opts = {}) {
       console.warn(`[Gelatin/gltf] exportGLB: camera ${n.camera} of node "${n.name}" is not in the scene; pass the whole loaded asset to keep its cameras.`);
     }
     // Where a clip plays, the object holds the weights of the moment and the node those at rest.
-    const posed = inputAnimations.some((a) => a?.tracks?.some((t) => t.path === 'weights' && t.targetNode === i));
-    const weights = posed ? n.weights : inPlace[0]?.obj.morphWeights ?? n.weights;
+    const weights = posed.has(i) ? n.weights : (inPlace[0]?.obj ?? hidden)?.morphWeights ?? n.weights;
     if (weights?.length > 0) glNode.weights = Array.from(weights);
-    if (n.visible === false) {
+    if (!showing.has(i) && (n.visible === false || (inPlace.length > 0 && !hiddenFromAbove(i)))) {
       glNode.extensions = { ...glNode.extensions, KHR_node_visibility: { visible: false } };
       extensionsUsed.add('KHR_node_visibility');
     }
     addNode(glNode);
   });
-  for (const { entry, i, world } of moved) {
+  const morphParts = [];
+  for (const { entry, i, world, still } of moved) {
     const inverse = invertOrNull(sourceNodes[i].worldMatrix);
     const idx = addObjectNode(entry, inverse ? mat4.multiply(inverse, world) : world);
     if (inverse) (glNodes[i].children ??= []).push(idx);
+    if (glMeshes[glNodes[idx].mesh].primitives[0].targets) {
+      if (still) glNodes[idx].weights = glNodes[i].weights; // one that was moved keeps its own
+      (morphParts[i] ??= []).push(idx);
+    }
   }
+  // The nodes a clip has to aim at to move the morph weights of node `i`: its objects may have nodes of their own now.
+  const morphNodes = (i) => (morphParts[i] ? [...(glNodes[i].mesh === undefined ? [] : [i]), ...morphParts[i]] : [i]);
   for (const entry of ownNode) addObjectNode(entry);
 
   // 7. Export scatter layers via EXT_mesh_gpu_instancing
@@ -1247,6 +1278,7 @@ export function exportGLB(sceneOrAsset, opts = {}) {
 
   // 8. Export Skins (reuse imported node indices & wire joint.parent -> children for hand-built rigs)
   const glSkins = [];
+  const skinRemap = new Map(); // a skin without joints is not written, so the ones after it move up
   const isImportedHierarchy = Boolean(inputNodes && inputNodes.length > 0);
   for (let si = 0; si < inputSkins.length; si++) {
     const skin = inputSkins[si];
@@ -1321,7 +1353,14 @@ export function exportGLB(sceneOrAsset, opts = {}) {
       });
     }
 
-    glSkins.push(glSkin);
+    skinRemap.set(si, glSkins.push(glSkin) - 1);
+  }
+  for (const n of glNodes) {
+    if (n.skin === undefined) continue;
+    if (!skinRemap.has(n.skin)) {
+      console.warn(`[Gelatin/gltf] exportGLB: "${n.name}" uses skin ${n.skin}, which has no joints or is not in the scene; it is exported without a skin.`);
+    }
+    n.skin = skinRemap.get(n.skin); // undefined is not written
   }
 
   // 9. Export Animations (standard node channels + KHR_animation_pointer channels)
@@ -1389,13 +1428,9 @@ export function exportGLB(sceneOrAsset, opts = {}) {
         output: outputAcc,
       });
 
-      channels.push({
-        sampler: samplerIdx,
-        target: {
-          node: targetNodeIdx,
-          path: track.path,
-        },
-      });
+      for (const node of track.path === 'weights' ? morphNodes(targetNodeIdx) : [targetNodeIdx]) {
+        channels.push({ sampler: samplerIdx, target: { node, path: track.path } });
+      }
     }
 
     for (const pt of (anim.pointerTracks ?? [])) {
@@ -1413,13 +1448,10 @@ export function exportGLB(sceneOrAsset, opts = {}) {
         interpolation: interp,
         output: builder.addAccessor(values, { componentType: COMPONENT_TYPES.FLOAT, type: valueType }),
       });
-      channels.push({
-        sampler: samplerIdx,
-        target: {
-          path: 'pointer',
-          extensions: { KHR_animation_pointer: { pointer: pt.pointer } },
-        },
-      });
+      const node = /^\/nodes\/(\d+)\/weights$/.exec(pt.pointer)?.[1];
+      for (const pointer of node ? morphNodes(+node).map((n) => `/nodes/${n}/weights`) : [pt.pointer]) {
+        channels.push({ sampler: samplerIdx, target: { path: 'pointer', extensions: { KHR_animation_pointer: { pointer } } } });
+      }
       extensionsUsed.add('KHR_animation_pointer');
     }
 

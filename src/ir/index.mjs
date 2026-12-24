@@ -154,13 +154,15 @@ function entryOf(ir, op) {
   return ir.base[id];
 }
 
+/** The first constraint that agrees with everything the operation says about it. A null says nothing, like a key that is left out. */
 function constraintIndex(ir, op) {
-  const list = ir.layout.constraints;
-  if (op.index !== undefined && !Number.isInteger(op.index)) throw new RangeError(`Constraint index must be an integer, got ${op.index}`);
-  const at = op.index ?? list.findIndex((c) =>
-    (op.constraintId !== undefined && c.id === op.constraintId) ||
-    (op.subject !== undefined && c.subject === op.subject && (op.kind === undefined || c.kind === op.kind)));
-  if (at < 0 || at >= list.length) {
+  const { index, constraintId, subject, kind } = op;
+  if (index != null && !Number.isInteger(index)) throw new RangeError(`Constraint index must be an integer, got ${index}`);
+  if (index == null && constraintId == null && subject == null) throw new TypeError(`${op.op} needs an "index", a "constraintId" or a "subject"`);
+  const at = ir.layout.constraints.findIndex((c, i) =>
+    (index == null || i === index) && (constraintId == null || c.id === constraintId) &&
+    (subject == null || c.subject === subject) && (kind == null || c.kind === kind));
+  if (at < 0) {
     throw new Error(`${op.op}: no constraint matches ${JSON.stringify({ ...op, op: undefined, changes: undefined })}`);
   }
   return at;
@@ -248,7 +250,16 @@ function runOp(ir, op) {
     case 'set_pin': {
       const { op: name, pinId, ...fields } = op;
       if (typeof pinId !== 'string' || !pinId.trim()) throw new TypeError('set_pin needs a "pinId", the name of the pin');
-      ir.pins[pinId] = { ...(Object.hasOwn(ir.pins, pinId) ? ir.pins[pinId] : {}), ...fields, id: pinId };
+      for (const key of ['space', 'socket', 'worldPos']) if (fields[key] === null) delete fields[key]; // says nothing
+      const { socket, worldPos, space = worldPos !== undefined ? 'world' : socket !== undefined ? 'socket' : undefined } = fields;
+      if ((space === 'world' && socket !== undefined) || (space === 'socket' && worldPos !== undefined)) {
+        throw new TypeError(`set_pin "${pinId}": a pin is either in the world ("worldPos") or on a "socket"; give one of them`);
+      }
+      const pin = ir.pins[pinId] = { ...(Object.hasOwn(ir.pins, pinId) ? ir.pins[pinId] : {}), ...fields, id: pinId };
+      if (space !== undefined) {
+        pin.space = space;
+        delete pin[space === 'socket' ? 'worldPos' : 'socket']; // where it was held before
+      }
       return;
     }
     case 'remove_pin': {

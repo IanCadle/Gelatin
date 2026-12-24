@@ -385,7 +385,7 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
   let prevBatchBuf = new Uint8Array(batch.buf).slice();
   const rteOrigin = new Float64Array(3);
   let disposed = false, attached = false, reading = false, depthAsked = false, shadowDirty = true, runShadowCull = true, drawPassRegistered = false, visPending = false;
-  let cullMode = 'back', holes = false, field = null, traits = 0, runHiZ = false, pass2Pending = false, skipMainCull = false, device = null, queue = null;
+  let cullMode = 'back', holes = false, field = null, drawnUniforms = null, lookPending = false, traits = 0, runHiZ = false, pass2Pending = false, skipMainCull = false, device = null, queue = null;
   let depthTest = true, depthWrite = true, colorWrite = true, depthBias = 0, depthBiasSlopeScale = 0, stencil = null, stencilKey = '', hasLightmap = false, ownHasLm = false, visEligible = true, lastDdgiWgsl = '';
   let batchVer = 1, lastCullKey = '', steadyCullHits = 0, lastPullKey = '';
   let g = {}, textures = null, texturesProm = null, texturesDirty = false, ownMatData = null, lastStats = null;
@@ -632,6 +632,7 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
     const fallFwd = () => { if (!disposed && attached && !state.visBufferActive && !drawPassRegistered) registerForwardDraw(); };
     const mountVis = (visMod, statsMod) => {
       if (disposed || !attached || visController || !visEligible) return;
+      noteUniforms();
       visController = statsMod.mountMeshletVisBufferImpl(visMod, id, device, queue, host, opts, () => ({ batch, field, cullMode, g, textures, looks: looks(), ownMatCount: !useSceneMaterials && ownHasLm && own ? own.length : 0 }), multiSlab, core, useSceneMaterials, state, TEXTURE_SLOTS, encodePass2HiZ, dropFwd, changed);
     };
     if (wantVis) {
@@ -666,12 +667,16 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
     if (texturesDirty) placeMaterials();
     if (useSceneMaterials) syncSceneMaterials();
     const lookCh = readLooks();
-    if (lookCh) queueMicrotask(() => { if (attached && !disposed) { applyLookChange(lookCh); changed(); } });
+    if (lookCh) {
+      lookPending = true;
+      queueMicrotask(() => { lookPending = false; if (attached && !disposed) { applyLookChange(lookCh); changed(); } });
+    }
     if (ctx.rteOrigin64) setRteOrigin(ctx.rteOrigin64[0], ctx.rteOrigin64[1], ctx.rteOrigin64[2]);
     if (dagStreamer) {
       dagStreamer.beginFrame?.();
       dagStreamer.uploadDirtyPageTable?.();
     }
+    if (field && drawnUniforms && !lookPending) checkUniforms();
     const { width, height } = ctx;
     const camIn = (ctx.viewProj && ctx.eyeRel && (rteOrigin[0] || rteOrigin[1] || rteOrigin[2]))
       ? { ...ctx.camera, viewProjReversedZ: ctx.viewProj, eye: ctx.eyeRel }
@@ -805,6 +810,20 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
     const fwdCh = depthTest !== was[6] || depthWrite !== was[7] || colorWrite !== was[8] || depthBias !== was[9] || depthBiasSlopeScale !== was[10] || stencilKey !== was[11] || hasLightmap !== was[12] || visEligible !== was[13] || curDg !== was[14];
     return structCh ? 2 : (fwdCh ? 1 : 0);
   };
+  // A meshlet shader holds the uniforms of defineMaterial() as they were when it was built, those of the first material.
+  const noteUniforms = () => {
+    if (!field) { drawnUniforms = null; return; }
+    const text = loadStatsMod.s.m.uniformAssigner(field.fieldGraph.wgsl, field.fieldGraph);
+    drawnUniforms = { text, drawn: text(field.uniforms), checked: new Set([field.uniforms]) };
+  };
+  const checkUniforms = () => {
+    const { text, drawn, checked } = drawnUniforms, now = looks();
+    const other = now.find((m) => !checked.has(m.uniforms) && text(m.uniforms) !== drawn);
+    drawnUniforms.checked = new Set(now.map((m) => m.uniforms));
+    if (!other) return;
+    drawnUniforms = null; // said once
+    warnOnce(`Meshlet runtime "${id}": material "${other.id ?? other.name ?? 'unnamed'}" has uniform values that its shader does not have, so they are not drawn. Set uniforms before attachMeshletRuntime(), and give materials with other values a runtime of their own.`);
+  };
   const applyLookChange = (ch) => {
     if (ch === 2) { attach(); return; }
     if (state.visBufferActive && !visEligible && visController) {
@@ -830,6 +849,7 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
     const needOwnLm = hasLightmap && !useSceneMaterials;
     if ((field || needOwnLm) && !loadStatsMod.s.m) { needStats(() => { if (!state.visBufferActive) registerForwardDraw(true); }); return; }
     const drawable = () => batch.count > 0 && batch.totalWork > 0;
+    noteUniforms();
     let wgsl = field ? loadStatsMod.s.m.buildMeshletFieldRenderWgsl(field.fieldGraph.wgsl, MESHLET_RENDER_PRE, MESHLET_VIZ, MESHLET_FS_ENTRIES, field) : holes ? MESHLET_RENDER_WGSL : MESHLET_RENDER_WGSL.replace(HOLES, '');
     if (hasLightmap) {
       if (needOwnLm && loadStatsMod.s.m) wgsl = loadStatsMod.s.m.injectMeshletLightmapWgsl(wgsl);
@@ -923,6 +943,7 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
     lastCullKey = '';
     steadyCullHits = 0;
     lastPullKey = '';
+    drawnUniforms = null; // until the new shader is there
     if (!selectionOnly) readLooks();
     const V = SS.VERTEX, C = SS.COMPUTE;
     const drawable = () => batch.count > 0 && batch.totalWork > 0;

@@ -1946,19 +1946,19 @@ export function createAnimationMixer(target = null, opts = null) {
         if (pb) pointerBindings.push(pb);
       }
     }
-    const cursors = createTrackCursor(bindings.length);
-    const pointerCursors = createTrackCursor(pointerBindings.length);
     const existing = actionsByName.get(name);
     if (existing) {
       console.warn(
         `[Gelatin/anim] Animation clip "${name}" already exists on this mixer and is being overwritten. Pass a unique alias to addClip(clip, alias) to keep both.`,
       );
-      existing.clip = normClip;
-      existing.bindings = bindings;
-      existing.pointerBindings = pointerBindings;
-      existing._cursors = cursors;
-      existing._pointerCursors = pointerCursors;
-      existing._maskWeights = existing.mask ? buildBindingMaskWeights(bindings, existing.mask) : null;
+      for (const action of [existing, ...existing._copies]) {
+        action.clip = normClip;
+        action.bindings = bindings;
+        action.pointerBindings = pointerBindings;
+        action._cursors = createTrackCursor(bindings.length);
+        action._pointerCursors = createTrackCursor(pointerBindings.length);
+        action._maskWeights = action.mask ? buildBindingMaskWeights(bindings, action.mask) : null;
+      }
       return existing;
     }
     const action = {
@@ -1966,8 +1966,9 @@ export function createAnimationMixer(target = null, opts = null) {
       clip: normClip,
       bindings,
       pointerBindings,
-      _cursors: cursors,
-      _pointerCursors: pointerCursors,
+      _cursors: createTrackCursor(bindings.length),
+      _pointerCursors: createTrackCursor(pointerBindings.length),
+      _copies: [], // the same clip in later layers of a state machine; stop(name) and addClip(clip, name) reach them too
       active: false,
       paused: false,
       time: 0,
@@ -2171,7 +2172,9 @@ export function createAnimationMixer(target = null, opts = null) {
       actionList.forEach(stopAction);
       for (const rig of rigs) rig.inertial.cancel();
     } else {
-      stopAction(getAction(name));
+      const action = getAction(name);
+      stopAction(action);
+      action._copies.forEach(stopAction);
     }
     wakePose();
   }

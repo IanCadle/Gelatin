@@ -189,6 +189,7 @@ export interface ChunkEvictRecord<THandle = unknown> {
   handles: THandle;
 }
 
+/** A failure of one chunk that is not settled yet. */
 export interface ChunkErrorRecord {
   key: string;
   cx: number;
@@ -197,9 +198,12 @@ export interface ChunkErrorRecord {
   lod: number;
   error: unknown;
   message: string;
+  /** Failed builds and commits in a row. */
   attempts: number;
   maxRetries: number;
+  /** Builds that may still fail before the chunk is given up; `Infinity` after a failed commit, which is always retried. */
   retriesRemaining: number;
+  /** The chunk is given up: its build failed more than `maxRetries` times in a row. */
   exhausted: boolean;
   firstFailedAtMs: number;
   lastFailedAtMs: number;
@@ -219,7 +223,7 @@ export interface WorldStreamerOptions<TPayload = unknown, THandle = unknown> {
   maxCommitMsPerFrame?: number;
   frameCommitBudgetMs?: number;
   maxCollidersPerFrame?: number;
-  /** Maximum exponential-backoff retries after a chunk fails its initial build (default `3`). */
+  /** Maximum exponential-backoff retries after a chunk first fails to build (default `3`). A successful build starts the count again. */
   maxRetries?: number;
   /** Initial retry backoff delay in milliseconds, doubling per failed attempt (default `250`). */
   retryBaseDelayMs?: number;
@@ -231,10 +235,15 @@ export interface WorldStreamerOptions<TPayload = unknown, THandle = unknown> {
   vsm?: VirtualShadowMapSystem | null;
   nowFn?: () => number;
   generateChunk?: (ctx: ChunkGenerateContext) => TPayload | Promise<TPayload>;
+  /**
+   * Upload one built chunk and return its handles. If this throws, `update()` rethrows the error, the other chunks are unaffected,
+   * and the chunk counts as failed: it is built and committed again under the same backoff as a failed build. `maxRetries` does not
+   * apply: the retries go on, at most `retryMaxDelayMs` apart, for as long as the chunk is wanted.
+   */
   onCommitChunk?: (record: ChunkCommitRecord<TPayload, THandle>) => THandle;
   onEvictChunk?: (record: ChunkEvictRecord<THandle>) => void;
   evictChunk?: (record: ChunkEvictRecord<THandle>) => void;
-  /** Called once when a chunk first fails to generate/load (subsequent retries update `getErrors()`). */
+  /** Called once when a chunk first fails to generate/load or commit (subsequent retries update `getErrors()`). */
   onChunkError?: (error: ChunkErrorRecord) => void;
 }
 

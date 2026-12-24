@@ -43,6 +43,11 @@ export type CdlodHeightSource =
       originZ?: number;
       sample?: (x64: number, z64: number) => CdlodHeightSampleResult;
       heightAt?: (x64: number, z64: number) => CdlodHeightSampleResult;
+      /**
+       * Loads `tileResolution` * `tileResolution` heights, or one texel more on each side. `null` means that `sample()` heights are right for this tile.
+       * If it rejects or the length is wrong, the terrain warns once per kind of error, shows a coarser tile or `sample()` heights
+       * meanwhile, and asks again with a growing delay (0.25 to 30 s) while the tile is in view.
+       */
       loadTile?: (tx: number, tz: number, lod: number, signal?: AbortSignal) => Promise<Float32Array | { heights: NumericArray } | null>;
     };
 
@@ -145,9 +150,10 @@ export interface CdlodTerrainStats {
   materialMode: CdlodTerrainMaterialMode;
 }
 
+/** `bakedBrushes` is the number of brushes already in `heights`. Keep it when you rebuild a payload, so that later edits are added at commit. */
 export interface CdlodStreamerHooks {
-  generateChunk(ctx: { cx: number; cz: number; lod: number; signal?: AbortSignal }): Promise<{ heights: Float32Array; byteLength: number }>;
-  onCommitChunk(record: { cx: number; cz: number; lod: number; payload?: { heights?: Float32Array } | null }, payload?: { heights?: Float32Array } | null): void;
+  generateChunk(ctx: { cx: number; cz: number; lod: number; signal?: AbortSignal }): Promise<{ heights: Float32Array; byteLength: number; bakedBrushes?: number }>;
+  onCommitChunk(record: { cx: number; cz: number; lod: number; payload?: { heights?: Float32Array; bakedBrushes?: number } | null }, payload?: { heights?: Float32Array; bakedBrushes?: number } | null): void;
   onEvictChunk(record: { cx: number; cz: number; lod: number }): void;
 }
 

@@ -1,5 +1,91 @@
 # Changelog
 
+## v1.9.0 — Bug Fixes Across the Engine (2026-12-24)
+
+No API of `v1.x` is removed (`G4PACK_VERSION = 1` and `WASM_ABI_VERSION = 7` unchanged). Bug fixes, each with a test that fails on `v1.8.0`. The API only grows: `GltfSceneObject.activeVariant`, `heightRangeAt()` on a compiled field graph and the missing members of `createWorkerPool` in the types are new.
+
+### What can change for existing code
+
+- **Workers:** `runInBlobWorker` and `createWorkerPool` reject when a worker crashes and the fallback reads data that was transferred to it. They used to return a wrong result.
+- **IR patches:** `update_constraint` and `remove_constraint` throw when no constraint matches all of the `constraintId`, `index`, `subject` and `kind` they give. An unknown `constraintId` used to fall back to another constraint of the same subject. `set_pin` throws when it is given both `worldPos` and `socket`; one of them used to be dropped.
+- **Command line:** `bake`, `build-meshlets` and stills refuse scatter records without a usable position among the first `count`. They used to leave the layer out.
+- **World streamer:** A chunk whose `onCommitChunk` throws is built and committed again with a growing delay (at most `retryMaxDelayMs`) for as long as it is wanted. It used to be tried again on every update. `maxRetries` only limits failed builds.
+- **Terrain:** A `loadTile()` that returns the wrong number of heights gets a warning and is asked again. The tile used to be flat, or to take the heights of `sample()`, without a word.
+- **Animation:** A later layer that uses the same clip as an earlier one plays its own copy, which is on the mixer as `<clip>@<layer index>:<layer name>`.
+- **Character:** `grounded` is right as soon as a controller is created or teleported. A new controller used to say `false`, and a teleported one kept its old value and could jump in the air. With `gravity: 0` it stays `false`.
+- **Physics:** Rest poses and step counts of `dropToRest()` change slightly, because bodies settle faster and no longer sink in. A ball on a slope now rolls, and can still be moving when the time is over.
+- **Scatter:** `packCompactScatter` warns about the first tint in a call that is not a colour, and `packCompactScatterFlat` about a `tints` array that is too short. Those records stay untinted; they used to become black.
+- **Labels:** Spaces and tabs at the end of a line no longer count when a label is aligned, anchored or wrapped, and a line can break at a tab, so a label with `maxWidth` can wrap at another word. `setStyle({ rot })` replaces an older `quat`.
+- **Meshlets:** A `defineMaterial()` material is drawn with the uniform values it has when the runtime is attached, not with the declared ones. A later `setUniform()` that cannot reach the meshlets warns once.
+
+### World
+
+- **Terrain:** A height tile whose `loadTile()` fails is reported once for each kind of error and retried with backoff. It used to stay flat for good, or to be requested again on every update.
+- **Terrain:** Brush edits made while a height tile is being generated or loaded are no longer lost.
+- **World streamer:** When `onCommitChunk` throws, chunks that were already committed are no longer committed twice.
+- **World streamer:** `dispose()` evicts every chunk, also when `onEvictChunk` throws or when it is called from inside a callback.
+- `CascadedDdgiSystem.packLightUniforms` reads every colour the engine knows and warns about what is not a colour.
+
+### GPU
+
+- Compacting GPU memory, which also happens by itself after a large object is removed, moves baked surface masks together with their vertices, and morphing meshes keep their shape.
+- `setMesh()` with a mesh of the same size no longer keeps the vertex colours, second UV set, tangents, morph targets, morph weights, joints or wireframe of the old mesh, and warns about an index beyond the last vertex.
+- A wireframe that needs a larger index buffer no longer makes the frame it first appears in fail validation.
+- A material group can be drawn as a wireframe. It used to throw on small meshes, and to show the edges of another group.
+- The material groups of a mesh that grows are culled by its new bounds, so their shadows no longer go missing.
+- A scatter layer keeps drawing the right triangles when an object with the same mesh becomes a wireframe, and stays visible after `compactMemory()` while the camera stands still.
+- An object with material groups that gets a mesh of another size with `setMesh()` draws the new mesh. It used to keep drawing the old one.
+- Tangents that first arrive with `updateMeshVertices()` are used by the shaders.
+
+### Meshlets and workers
+
+- `createDagPageStreamer` can request every page of a failed batch again, a page that fails no longer keeps the others from loading, and `opfsCache: false` no longer runs one fetch too many.
+- `OutOfCoreDagStreamer.commitLoadedPage` no longer evicts the parent of the page it commits, keeps evicting until a contiguous block is free, and evicts nothing for a page that can never fit.
+- `createWorkerPool` honours its declared `size` option and property.
+
+### glTF and geometry
+
+- `exportGLB()` writes the current sheen, specular, iridescence, clearcoat, anisotropy, volume and dispersion settings of an imported material, not the values it was imported with, and also when it has no transmission.
+- `exportGLB()` keeps an extension that a clip fades in from its neutral value.
+- `exportGLB()` follows the `visible` of each object in an imported scene, keeps the default material while a material variant is switched on, and points each node at the right skin when a skin without joints is left out.
+- A morph-weights clip still drives an object that was moved or hidden before `exportGLB()`.
+- `transformMesh()` also turns and scales sparse morph deltas, and `mergeMeshes()` keeps `morphWeights` and matching `morphTargetNames`.
+- `MeshBuilder` works out the normals and UVs of vertices that `addVertex()` was not given, also when other parts bring their own.
+- `text3D()` ignores spaces at the end of a line when it centres or right-aligns it.
+
+### Physics and animation
+
+- `dropToRest()` no longer lets meshes with many vertices sink through the floor, into a ditch or into a wall, and settles small bodies within the default time. Crates, tables and chairs no longer sink into steps and stairs.
+- `drapeCloth()` and `dropToRest()` treat objects with a mirrored (negative) scale as solid from the outside, and accept a scene with two objects of the same id.
+- `drapeCloth()` with `inPlace: true` reports the real `maxDisplacement`, not 0.
+- Animation layers that use the same clip no longer overwrite each other's blend mode, bone mask and time.
+- A jump in the first `move()` of a new or teleported character is no longer dropped.
+- A character that stands or walks slowly on a walkable slope no longer slides downhill.
+- `verifyWalkability()` no longer reports slow walkers as blocked, and names no obstacle when only the time ran out.
+
+### Materials and scene documents
+
+- Materials with `relief: 'pom'` that differ only in the declared value of a height uniform no longer share one shader, and relief follows a height uniform that changes at run time, on every backend.
+- Custom generators that read `ctx.entry` are cached per entry, by the fields they read.
+- `set_pin` with `worldPos` turns a socket pin into a world pin, and with `socket` the other way round.
+- Loading a document whose pin has both a `socket` and a `worldPos` warns which of the two is left out.
+
+### Text, colours and React
+
+- `addText` honours `visible: false` on WebGL 2 and the software renderer, `setStyle()` applies `visible`, `pos`, `rot`, `quat` and `scale` at once on every backend, changes to a label and its removal ask for a new frame on WebGPU, and `shadowOpacity: 0` is no longer replaced by 0.65.
+- Hues in `grad` in `hsl()` and `oklch()` are no longer read as radians.
+- `packCompactScatter` and the CPU path of `bakeOctahedralImpostor` read CSS names, `rgb()`, `hsl()` and `#rgba`.
+- `useGelatinViewer` clears `state.error` when a later update succeeds, and an update that settles late no longer changes the state of a newer one.
+
+### Baking, command line and MCP
+
+- Snapshots of a scene whose scatter layers are all empty can be opened, also those written by earlier versions.
+- Baking a scatter layer whose `count` does not fit its records warns and writes the number of records it holds.
+- WebGPU stills of plain scenes draw scatter layers and respect every scene, object and mesh setting. What cannot be sent to the browser is listed in `omittedFeatures`.
+- `check`, `bake`, `build-meshlets` and `lintScene()` draw and keep scatter layers whose records are written as JSON.
+- The MCP server accepts JSON-RPC batches of up to 64 messages, as protocol version 2025-03-26 requires.
+- `gelatin_step_sim` performs a jump that is asked for on the first tick.
+
 ## v1.8.0 — Photorealism, Lighting, Surface Fidelity & World Reliability (2026-12-23)
 
 100% backwards compatible with `v1.7.x` (`G4PACK_VERSION = 1` and `WASM_ABI_VERSION = 7` unchanged; all new features are opt-in or transparent quality/correctness upgrades).

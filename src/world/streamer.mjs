@@ -631,7 +631,6 @@ export class WorldStreamer {
           return;
         }
         this._inFlight.delete(item.key);
-        this._failures.delete(item.key);
         this.stats.generatedCount++;
 
         const uploadBytes = estimatePayloadBytes(payload);
@@ -641,7 +640,9 @@ export class WorldStreamer {
           uploadBytes,
           hasCollider: Boolean(payload?.collider),
           priority: this._computePriority(item.bounds, item.lod),
+          failure: this._failures.get(item.key), // settled by this build, and taken up again if its commit fails
         };
+        this._failures.delete(item.key);
         this._readyMap.set(item.key, readyEntry);
         this._readyQueue.push(readyEntry);
       } catch (err) {
@@ -650,36 +651,7 @@ export class WorldStreamer {
         if (this._disposed || controller.signal.aborted || err?.name === 'AbortError' || !isCurrent) {
           /* cancelled or superseded chunk generation is expected during fast camera motion */
         } else {
-          this.stats.failedCount++;
-          const failAt = this._nowFn();
-          const prev = this._failures.get(item.key);
-          const attempts = (prev?.attempts ?? 0) + 1;
-          const exhausted = attempts > this.maxRetries;
-          const delayMs = exhausted
-            ? null
-            : Math.min(this.retryMaxDelayMs, this.retryBaseDelayMs * Math.pow(2, attempts - 1));
-          const message = err?.message ?? String(err);
-          const info = {
-            key: item.key,
-            cx: item.cx,
-            cy: item.cy,
-            cz: item.cz,
-            lod: item.lod,
-            error: err,
-            message,
-            attempts,
-            maxRetries: this.maxRetries,
-            retriesRemaining: Math.max(0, this.maxRetries - attempts + 1),
-            exhausted,
-            firstFailedAtMs: prev?.firstFailedAtMs ?? failAt,
-            lastFailedAtMs: failAt,
-            nextRetryAtMs: exhausted ? null : failAt + delayMs,
-          };
-          this._failures.set(item.key, info);
-          if (!prev) {
-            warnOnce(`WorldStreamer chunk ${item.key} failed: ${message}`);
-            if (this.onChunkError) this.onChunkError({ ...info });
-          }
+          this._recordFailure(item, err);
         }
       }
     };
@@ -687,19 +659,70 @@ export class WorldStreamer {
     entry.promise = run();
   }
 
+  /**
+   * Report a chunk that failed to build or commit (once), and schedule its next try with exponential backoff.
+   * Only builds that fail in a row use up `maxRetries`. A commit throws because of what the app is in (no renderer yet, a lost
+   * device), not because of the chunk, so it is retried for as long as the chunk is wanted.
+   */
+  _recordFailure(item, err, prev = this._failures.get(item.key), isCommit = false) {
+    this.stats.failedCount++;
+    const failAt = this._nowFn();
+    const attempts = (prev?.attempts ?? 0) + 1;
+    const retriesRemaining = isCommit ? Infinity : Math.min(this.maxRetries, (prev?.retriesRemaining ?? Infinity) - 1);
+    const exhausted = retriesRemaining === 0;
+    const delayMs = exhausted
+      ? null
+      : Math.min(this.retryMaxDelayMs, this.retryBaseDelayMs * Math.pow(2, attempts - 1));
+    const message = err?.message ?? String(err);
+    const info = {
+      key: item.key,
+      cx: item.cx,
+      cy: item.cy,
+      cz: item.cz,
+      lod: item.lod,
+      error: err,
+      message,
+      attempts,
+      maxRetries: this.maxRetries,
+      retriesRemaining,
+      exhausted,
+      firstFailedAtMs: prev?.firstFailedAtMs ?? failAt,
+      lastFailedAtMs: failAt,
+      nextRetryAtMs: exhausted ? null : failAt + delayMs,
+    };
+    this._failures.set(item.key, info);
+    if (!prev) {
+      warnOnce(`WorldStreamer chunk ${item.key} failed: ${message}`);
+      if (this.onChunkError) this.onChunkError({ ...info });
+    }
+  }
+
+  /** Commit one ready chunk. If `onCommitChunk` throws, the chunk counts as failed: it leaves the queue and is built again after its backoff, however often that happens. */
   _commitReadyItem(next) {
+    this._readyMap.delete(next.record.key);
     let handles = null;
     if (this.onCommitChunk) {
-      handles = this.onCommitChunk({
-        ...next.record,
-        payload: next.payload,
-        uploadBytes: next.uploadBytes,
-        relOrigin32: this.floatingOrigin.chunkOriginToRelative(next.record.bounds.origin64),
-      });
+      try {
+        handles = this.onCommitChunk({
+          ...next.record,
+          payload: next.payload,
+          uploadBytes: next.uploadBytes,
+          relOrigin32: this.floatingOrigin.chunkOriginToRelative(next.record.bounds.origin64),
+        });
+      } catch (err) {
+        if (!this._disposed) this._recordFailure(next.record, err, next.failure, true);
+        throw err;
+      }
     }
     next.record.handles = handles ?? next.payload ?? null;
     this._active.set(next.record.key, next.record);
     this._bumpAncestors(this._activeDescCount, next.record.cx, next.record.cy, next.record.cz, next.record.lod, 1);
+    this.stats.committedCount++;
+    this.stats.committedBytesTotal += next.uploadBytes;
+    if (this._disposed) { // onCommitChunk() itself called dispose(), which could not know the handles of this chunk yet
+      this._evictRecord(next.record);
+      return;
+    }
 
     // Notify attached RVT & VSM systems of newly committed terrain/geometry rect
     const b = next.record.bounds;
@@ -717,9 +740,6 @@ export class WorldStreamer {
         warnOnce('WorldStreamer: attached vsm lacks invalidateWorldRect64(); streamed chunks will not invalidate cached shadow pages.');
       }
     }
-
-    this.stats.committedCount++;
-    this.stats.committedBytesTotal += next.uploadBytes;
   }
 
   _pumpCommitQueue() {
@@ -735,101 +755,78 @@ export class WorldStreamer {
     let bytesUsed = 0;
     let collidersUsed = 0;
     let committed = 0;
-    const deferred = [];
     const skippedAncestors = new Set();
-    const consumedKeys = new Set();
 
-    for (let idx = 0; idx < this._readyQueue.length; idx++) {
-      const next = this._readyQueue[idx];
-      const key = next.record.key;
-      if (consumedKeys.has(key)) continue;
+    try {
+      for (const next of this._readyQueue) {
+        const key = next.record.key;
+        if (!this._readyMap.has(key)) continue; // committed with its group
 
-      // Case A: Active coarser ancestor covers this chunk -> hold until ALL desired leaves inside that ancestor are ready, then swap atomically!
-      const anc = this._findActiveAncestor(next.record.cx, next.record.cy, next.record.cz, next.record.lod);
-      if (anc) {
-        if (skippedAncestors.has(anc.key)) { deferred.push(next); continue; }
-        const group = [];
-        let allReady = true;
-        for (const d of this._desired.values()) {
-          if (!isAncestorChunk(anc, d, is3d)) continue;
-          const readyItem = this._readyMap.get(d.key);
-          if (!readyItem) { allReady = false; break; }
-          group.push(readyItem);
-        }
-        if (!allReady || group.length === 0) {
-          skippedAncestors.add(anc.key);
-          deferred.push(next);
+        // Case A: Active coarser ancestor covers this chunk -> hold until ALL desired leaves inside that ancestor are ready, then swap atomically!
+        const anc = this._findActiveAncestor(next.record.cx, next.record.cy, next.record.cz, next.record.lod);
+        if (anc) {
+          if (skippedAncestors.has(anc.key)) continue;
+          const group = [];
+          let allReady = true;
+          for (const d of this._desired.values()) {
+            if (!isAncestorChunk(anc, d, is3d)) continue;
+            const readyItem = this._readyMap.get(d.key);
+            if (!readyItem) { allReady = false; break; }
+            group.push(readyItem);
+          }
+          if (!allReady || group.length === 0) {
+            skippedAncestors.add(anc.key);
+            continue;
+          }
+          let groupBytes = 0, groupColliders = 0;
+          for (const g of group) { groupBytes += g.uploadBytes; if (g.hasCollider) groupColliders++; }
+          const elapsedMs = this._nowFn() - tStart;
+          if (committed > 0 && (
+            bytesUsed + groupBytes > this.maxCommitBytesPerFrame
+            || elapsedMs >= this.maxCommitMsPerFrame
+            || (groupColliders > 0 && collidersUsed + groupColliders > this.maxCollidersPerFrame)
+          )) break;
+          this._evictRecord(anc);
+          for (const g of group) {
+            if (this._disposed) return; // by a callback of this swap
+            this._commitReadyItem(g);
+            bytesUsed += g.uploadBytes;
+            if (g.hasCollider) collidersUsed++;
+            committed++;
+          }
+          if (this._nowFn() - tStart >= this.maxCommitMsPerFrame) break;
           continue;
         }
-        let groupBytes = 0, groupColliders = 0;
-        for (const g of group) { groupBytes += g.uploadBytes; if (g.hasCollider) groupColliders++; }
+
+        // Case B: Empty ground OR coarsening swap (evict all active descendants inside `next` + commit `next` atomically!)
         const elapsedMs = this._nowFn() - tStart;
         if (committed > 0 && (
-          bytesUsed + groupBytes > this.maxCommitBytesPerFrame
+          bytesUsed + next.uploadBytes > this.maxCommitBytesPerFrame
           || elapsedMs >= this.maxCommitMsPerFrame
-          || (groupColliders > 0 && collidersUsed + groupColliders > this.maxCollidersPerFrame)
-        )) {
-          for (let k = idx; k < this._readyQueue.length; k++) {
-            if (!consumedKeys.has(this._readyQueue[k].record.key)) deferred.push(this._readyQueue[k]);
+          || (next.hasCollider && collidersUsed >= this.maxCollidersPerFrame)
+        )) break;
+
+        if ((this._activeDescCount.get(key) ?? 0) > 0) {
+          for (const rec of [...this._active.values()]) {
+            if (isAncestorChunk(next.record, rec, is3d)) this._evictRecord(rec);
           }
-          break;
+          if (this._disposed) return; // by onEvictChunk()
         }
-        this._evictRecord(anc);
-        for (const g of group) {
-          consumedKeys.add(g.record.key);
-          this._readyMap.delete(g.record.key);
-          this._commitReadyItem(g);
-          bytesUsed += g.uploadBytes;
-          if (g.hasCollider) collidersUsed++;
-          committed++;
-        }
-        if (this._nowFn() - tStart >= this.maxCommitMsPerFrame) {
-          for (let k = idx + 1; k < this._readyQueue.length; k++) {
-            if (!consumedKeys.has(this._readyQueue[k].record.key)) deferred.push(this._readyQueue[k]);
-          }
-          break;
-        }
-        continue;
-      }
+        this._commitReadyItem(next);
+        bytesUsed += next.uploadBytes;
+        if (next.hasCollider) collidersUsed++;
+        committed++;
 
-      // Case B: Empty ground OR coarsening swap (evict all active descendants inside `next` + commit `next` atomically!)
-      const elapsedMs = this._nowFn() - tStart;
-      if (committed > 0 && (
-        bytesUsed + next.uploadBytes > this.maxCommitBytesPerFrame
-        || elapsedMs >= this.maxCommitMsPerFrame
-        || (next.hasCollider && collidersUsed >= this.maxCollidersPerFrame)
-      )) {
-        for (let k = idx; k < this._readyQueue.length; k++) {
-          if (!consumedKeys.has(this._readyQueue[k].record.key)) deferred.push(this._readyQueue[k]);
-        }
-        break;
+        // Enforce ms budget after committing even the first chunk
+        if (this._nowFn() - tStart >= this.maxCommitMsPerFrame) break;
       }
-
-      if ((this._activeDescCount.get(key) ?? 0) > 0) {
-        for (const rec of [...this._active.values()]) {
-          if (isAncestorChunk(next.record, rec, is3d)) this._evictRecord(rec);
-        }
-      }
-      consumedKeys.add(key);
-      this._readyMap.delete(key);
-      this._commitReadyItem(next);
-      bytesUsed += next.uploadBytes;
-      if (next.hasCollider) collidersUsed++;
-      committed++;
-
-      // Enforce ms budget after committing even the first chunk
-      if (this._nowFn() - tStart >= this.maxCommitMsPerFrame) {
-        for (let k = idx + 1; k < this._readyQueue.length; k++) {
-          if (!consumedKeys.has(this._readyQueue[k].record.key)) deferred.push(this._readyQueue[k]);
-        }
-        break;
-      }
+    } finally {
+      // Also when a user callback threw: what was taken out of `_readyMap` is done, the rest waits for the next update.
+      this._readyQueue = this._readyQueue.filter((item) => this._readyMap.has(item.record.key));
+      this.stats.lastFrameCommitBytes = bytesUsed;
+      this.stats.lastFrameCommitMs = +(this._nowFn() - tStart).toFixed(4);
+      this.stats.lastFrameCommittedChunks = committed;
     }
-
-    this._readyQueue = deferred;
-    this.stats.lastFrameCommitBytes = bytesUsed;
-    this.stats.lastFrameCommitMs = +(this._nowFn() - tStart).toFixed(4);
-    this.stats.lastFrameCommittedChunks = committed;
   }
 
   _evictRecord(rec) {
@@ -862,7 +859,7 @@ export class WorldStreamer {
     return [...this._active.values()];
   }
 
-  /** Return snapshot of recorded chunk generation errors and exponential-backoff retry state. */
+  /** Return snapshot of recorded chunk build and commit errors and exponential-backoff retry state. */
   getErrors() {
     return [...this._failures.values()].map((e) => ({ ...e }));
   }
@@ -884,7 +881,7 @@ export class WorldStreamer {
     };
   }
 
-  /** Cancel all pending/in-flight jobs and evict every active chunk with zero leaks. */
+  /** Cancel all pending/in-flight jobs and evict every active chunk with zero leaks. An error of `onEvictChunk` is thrown after the last chunk. */
   dispose() {
     if (this._disposed) return;
     this._disposed = true;
@@ -900,10 +897,13 @@ export class WorldStreamer {
     this._desired.clear();
     this._desiredDescCount.clear();
     this._failures.clear();
+    const errors = [];
     for (const rec of [...this._active.values()]) {
-      this._evictRecord(rec);
+      try { this._evictRecord(rec); } catch (err) { errors.push(err); }
     }
     this._activeDescCount.clear();
+    for (const err of errors.slice(1)) warnOnce(`WorldStreamer.dispose(): onEvictChunk failed for more than one chunk: ${err?.message ?? err}`);
+    if (errors.length > 0) throw errors[0];
   }
 }
 

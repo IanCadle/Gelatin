@@ -4,7 +4,9 @@
 // synced `getHeightAt(x, z)` for `PhysicsSector64`, and WebGL 2 / Software fallback mesh.
 // Exported via `@gelatin/engine/world/terrain` (`0 B` added to `@gelatin/engine/world`!).
 import { FloatingOrigin64 } from '../core/floating-origin.mjs';
+import { warnOnce } from '../core/names.mjs';
 import { terrainMesh } from '../geom/terrain.mjs';
+import { DEFAULT_RETRY_BASE_DELAY_MS, DEFAULT_RETRY_MAX_DELAY_MS } from './streamer.mjs';
 
 export const CDLOD_HOLE_SENTINEL = -1e30;
 
@@ -325,10 +327,13 @@ export class CdlodTerrain {
     this._brushes = [];
 
     // O(1) LRU tile cache mapping `lod:tx,tz` -> { key, tx, tz, lod, layer, heights: Float32Array, originX64, originZ64, size }
+    // (`placeholder: true` marks a tile that only stands in until its `loadTile()` succeeds).
     this._tiles = new Map();
     this._freeLayers = [];
     for (let i = this.atlasCapacity - 1; i >= 0; i--) this._freeLayers.push(i);
     this._loadingTiles = new Map(); // key -> AbortController
+    this._loadFailures = new Map(); // key -> { attempts, retryAtMs } of tiles whose last `loadTile()` failed, oldest failure first
+    this._loadWarnings = new Set(); // names of the load errors that were reported, e.g. 'TypeError'
 
     this._patchScratch = new Float32Array(this.maxPatches * PATCH_STRIDE_FLOATS);
     this._lastCam64 = new Float64Array(3);
@@ -412,10 +417,10 @@ export class CdlodTerrain {
     return Number.isFinite(h) ? h : 0;
   }
 
-  _applyBrushesToPoint(h, x64, z64) {
+  _applyBrushesToPoint(h, x64, z64, firstBrush = 0) {
     if (h < -1e19 || this._brushes.length === 0) return h;
     let cur = h;
-    for (let i = 0; i < this._brushes.length; i++) {
+    for (let i = firstBrush; i < this._brushes.length; i++) {
       const b = this._brushes[i];
       const dx = x64 - b.x;
       const dz = z64 - b.z;
@@ -437,13 +442,15 @@ export class CdlodTerrain {
     const x = Number(x64) || 0;
     const z = Number(z64) || 0;
     // Check finest resident tile covering (x, z) so GPU height atlas and CPU physics agree bit-for-bit
+    // (as in `_ensureTileForPatch`, a placeholder counts only when no loaded tile covers the point).
     let bestTile = null;
     for (let lod = 0; lod < this.lodLevels; lod++) {
       const size = this.basePatchSize * Math.pow(2, lod);
       const tx = Math.floor((x - this.originX) / size);
       const tz = Math.floor((z - this.originZ) / size);
       const hit = this._tiles.get(tileKey(tx, tz, lod));
-      if (hit) { bestTile = hit; break; }
+      if (hit && !hit.placeholder) { bestTile = hit; break; }
+      bestTile ??= hit;
     }
     if (bestTile) {
       const n = this.tileResolution;
@@ -537,7 +544,7 @@ export class CdlodTerrain {
         const { tx, tz, lod } = mapTileCoords(job);
         const built = await this._buildTileHeightsAsync(tx, tz, lod, job.signal);
         const heights = this._extractInteriorHeights(built.atlasHeights);
-        return { heights, atlasHeights: built.atlasHeights, borderSynthetic: built.borderSynthetic, tx, tz, lod, byteLength: heights.byteLength };
+        return { heights, ...built, tx, tz, lod, byteLength: heights.byteLength };
       },
       onCommitChunk: (record, legacyPayload) => {
         const payload = legacyPayload ?? record?.payload;
@@ -545,7 +552,8 @@ export class CdlodTerrain {
           const tx = payload.tx ?? mapTileCoords(record).tx;
           const tz = payload.tz ?? mapTileCoords(record).tz;
           const lod = payload.lod ?? (record.lod | 0);
-          this._commitTileData(tx, tz, lod, payload.atlasHeights ?? payload.heights, Boolean(payload.borderSynthetic));
+          // Copied: live brushes write into the resident tile, and the payload must keep matching its `bakedBrushes`.
+          this._commitTileData(tx, tz, lod, { ...payload, atlasHeights: Float32Array.from(payload.atlasHeights ?? payload.heights) });
         }
       },
       onEvictChunk: (record) => {
@@ -588,6 +596,24 @@ export class CdlodTerrain {
       out.set(atlasHeights.subarray((iz + 1) * a + 1, (iz + 1) * a + 1 + n), iz * n);
     }
     return out;
+  }
+
+  /** Apply the brushes from `firstBrush` on, in place, to a bordered or plain N*N height grid of tile `(tx, tz, lod)`. */
+  _applyBrushesToGrid(heights, tx, tz, lod, firstBrush = 0) {
+    if (firstBrush >= this._brushes.length) return;
+    const side = heights.length === this.atlasResolution * this.atlasResolution ? this.atlasResolution : this.tileResolution;
+    const border = side === this.atlasResolution ? this.tileBorder : 0;
+    const size = this.basePatchSize * Math.pow(2, lod);
+    const ox = this.originX + tx * size;
+    const oz = this.originZ + tz * size;
+    const step = size / (this.tileResolution - 1);
+    for (let iz = 0; iz < side; iz++) {
+      const wz = oz + (iz - border) * step;
+      for (let ix = 0; ix < side; ix++) {
+        const at = iz * side + ix;
+        heights[at] = this._applyBrushesToPoint(heights[at], ox + (ix - border) * step, wz, firstBrush);
+      }
+    }
   }
 
   _sampleTileSync(tx, tz, lod) {
@@ -662,7 +688,7 @@ export class CdlodTerrain {
     ];
     for (const [dx, dz, axis, myGutter, nbSrc, nbGutter, mySrc] of cardinals) {
       const nb = this._tiles.get(tileKey(tile.tx + dx, tile.tz + dz, tile.lod));
-      if (!nb) continue;
+      if (!nb || nb.placeholder) continue;
       const nh = nb.atlasHeights;
       if (tile.borderSynthetic) {
         if (axis === 'x') {
@@ -685,7 +711,7 @@ export class CdlodTerrain {
     for (const dx of [-1, 1]) {
       for (const dz of [-1, 1]) {
         const nb = this._tiles.get(tileKey(tile.tx + dx, tile.tz + dz, tile.lod));
-        if (!nb) continue;
+        if (!nb || nb.placeholder) continue;
         const myX = dx < 0 ? 0 : n + 1;
         const myZ = dz < 0 ? 0 : n + 1;
         const nbSrcX = dx < 0 ? n - 1 : 2;
@@ -703,6 +729,7 @@ export class CdlodTerrain {
     }
   }
 
+  /** Heights of one tile. `bakedBrushes` counts the brushes already in them; `_commitTileData` adds the ones made since. */
   async _buildTileHeightsAsync(tx, tz, lod, signal) {
     if (this._source.loadTile) {
       const loaded = await this._source.loadTile(tx, tz, lod, signal);
@@ -710,83 +737,93 @@ export class CdlodTerrain {
         const raw = loaded instanceof Float32Array ? loaded : (loaded.heights instanceof Float32Array ? loaded.heights : Float32Array.from(loaded.heights ?? loaded));
         const n = this.tileResolution;
         const a = this.atlasResolution;
-        const size = this.basePatchSize * Math.pow(2, lod);
-        const ox = this.originX + tx * size;
-        const oz = this.originZ + tz * size;
-        const step = size / (n - 1);
-        if (raw.length === a * a) {
-          const atlasHeights = Float32Array.from(raw);
-          if (this._brushes.length > 0) {
-            for (let az = 0; az < a; az++) {
-              const wz = oz + (az - 1) * step;
-              for (let ax = 0; ax < a; ax++) {
-                atlasHeights[az * a + ax] = this._applyBrushesToPoint(atlasHeights[az * a + ax], ox + (ax - 1) * step, wz);
-              }
-            }
-          }
-          return { atlasHeights, borderSynthetic: false };
+        if (raw.length !== a * a && raw.length !== n * n) {
+          throw new RangeError(`loadTile() returned ${raw.length} heights, but tileResolution ${n} needs ${n} * ${n}, or ${a} * ${a} with a border of one texel`);
         }
-        if (raw.length === n * n) {
-          const interior = Float32Array.from(raw);
-          if (this._brushes.length > 0) {
-            for (let iz = 0; iz < n; iz++) {
-              const wz = oz + iz * step;
-              for (let ix = 0; ix < n; ix++) {
-                interior[iz * n + ix] = this._applyBrushesToPoint(interior[iz * n + ix], ox + ix * step, wz);
-              }
-            }
-          }
-          return this._padUnborderedTile(interior, tx, tz, lod);
-        }
+        const heights = Float32Array.from(raw);
+        this._applyBrushesToGrid(heights, tx, tz, lod);
+        const bordered = raw.length === a * a ? { atlasHeights: heights, borderSynthetic: false } : this._padUnborderedTile(heights, tx, tz, lod);
+        return { ...bordered, bakedBrushes: this._brushes.length };
       }
     }
-    return { atlasHeights: this._sampleTileSync(tx, tz, lod), borderSynthetic: false };
+    return { atlasHeights: this._sampleTileSync(tx, tz, lod), borderSynthetic: false, bakedBrushes: this._brushes.length };
   }
 
-  _commitTileData(tx, tz, lod, heightsOrBordered, borderSynthetic = false) {
+  /**
+   * Make a tile resident. `atlasHeights` (bordered or plain N*N, owned by the tile from here on) gets the brushes made after its
+   * `bakedBrushes`; without that count it is taken as up to date.
+   */
+  _commitTileData(tx, tz, lod, { atlasHeights, borderSynthetic = false, bakedBrushes = this._brushes.length }, placeholder = false) {
     const key = tileKey(tx, tz, lod);
     const size = this.basePatchSize * Math.pow(2, lod);
     const ox = this.originX + tx * size;
     const oz = this.originZ + tz * size;
-    let atlasHeights = heightsOrBordered;
-    let synthetic = borderSynthetic;
-    if (heightsOrBordered.length === this.tileResolution * this.tileResolution) {
-      const padded = this._padUnborderedTile(heightsOrBordered, tx, tz, lod);
+    let synthetic = Boolean(borderSynthetic);
+    this._applyBrushesToGrid(atlasHeights, tx, tz, lod, bakedBrushes);
+    if (atlasHeights.length === this.tileResolution * this.tileResolution) {
+      const padded = this._padUnborderedTile(atlasHeights, tx, tz, lod);
       atlasHeights = padded.atlasHeights;
       synthetic = padded.borderSynthetic;
     }
     let tile = this._touchTile(key);
     if (!tile) {
       const layer = this._allocateLayer();
-      tile = { key, tx, tz, lod, layer, atlasHeights, borderSynthetic: synthetic, originX64: ox, originZ64: oz, size };
+      tile = { key, tx, tz, lod, layer, atlasHeights, borderSynthetic: synthetic, placeholder, originX64: ox, originZ64: oz, size };
       this._tiles.set(key, tile);
     } else {
       tile.atlasHeights = atlasHeights;
       tile.borderSynthetic = synthetic;
+      tile.placeholder = placeholder;
     }
-    this._stitchNeighborBorders(tile);
+    if (!placeholder) {
+      this._loadFailures.delete(key);
+      this._stitchNeighborBorders(tile);
+      const reach = (this._fallbackSpan + size) * 0.5;
+      if (this._source.loadTile && Math.abs(ox + size * 0.5 - this._fallbackOriginX) <= reach && Math.abs(oz + size * 0.5 - this._fallbackOriginZ) <= reach) {
+        this._fallbackOriginX = NaN; // the fallback mesh covers this tile and was built without its heights
+      }
+    }
     this._gpuPass?.uploadHeightTile(tile.layer, tile.atlasHeights);
     return tile;
   }
 
+  /** Start loading a tile unless it is on its way already, or its last load failed and the backoff has not passed. */
+  _requestTile(key, { tx, tz, lod }) {
+    if (this._loadingTiles.has(key) || performance.now() < this._loadFailures.get(key)?.retryAtMs) return;
+    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    this._loadingTiles.set(key, ctrl);
+    this._buildTileHeightsAsync(tx, tz, lod, ctrl?.signal).then((built) => {
+      this._loadingTiles.delete(key);
+      if (!this._disposed) this._commitTileData(tx, tz, lod, built);
+    }).catch((e) => {
+      this._loadingTiles.delete(key);
+      if (this._disposed) return;
+      const cancelled = e?.name === 'AbortError'; // by the source itself: no failure, but the tile is still needed
+      const attempts = (this._loadFailures.get(key)?.attempts ?? 0) + (cancelled ? 0 : 1);
+      const delayMs = Math.min(DEFAULT_RETRY_MAX_DELAY_MS, DEFAULT_RETRY_BASE_DELAY_MS * Math.pow(2, Math.max(0, attempts - 1)));
+      const nowMs = performance.now();
+      this._loadFailures.delete(key); // to the end
+      this._loadFailures.set(key, { attempts, retryAtMs: nowMs + delayMs });
+      for (const [oldKey, { retryAtMs }] of this._loadFailures) {
+        if (nowMs - retryAtMs < DEFAULT_RETRY_MAX_DELAY_MS) break;
+        this._loadFailures.delete(oldKey); // due for that long and not asked for: the tile left the view
+      }
+      if (!cancelled && !this._loadWarnings.has(e?.name)) {
+        this._loadWarnings.add(e?.name);
+        warnOnce(`CdlodTerrain "${this.id}": height tile ${key} failed to load: ${e?.message ?? e}. A coarser tile or a placeholder stands in; loading is retried every ${DEFAULT_RETRY_BASE_DELAY_MS / 1000} to ${DEFAULT_RETRY_MAX_DELAY_MS / 1000} s while the tile is in view. Other tiles that fail like this are not reported.`);
+      }
+    });
+  }
+
   _ensureTileForPatch(patch) {
     const key = tileKey(patch.tx, patch.tz, patch.lod);
-    const hit = this._touchTile(key);
-    if (hit) return { tile: hit, uMin: 0, vMin: 0, uSpan: 1, vSpan: 1 };
+    // Touch only the tile that is drawn: with one recent tile per patch, no tile of this update is ever the oldest in the atlas.
+    const hit = this._tiles.get(key);
+    if (hit && !hit.placeholder) return { tile: this._touchTile(key), uMin: 0, vMin: 0, uSpan: 1, vSpan: 1 };
 
     if (this._source.loadTile) {
-      if (!this._loadingTiles.has(key)) {
-        const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
-        this._loadingTiles.set(key, ctrl);
-        this._buildTileHeightsAsync(patch.tx, patch.tz, patch.lod, ctrl?.signal).then((built) => {
-          this._loadingTiles.delete(key);
-          if (!this._disposed && built?.atlasHeights) this._commitTileData(patch.tx, patch.tz, patch.lod, built.atlasHeights, built.borderSynthetic);
-        }).catch(() => {
-          /* cancelled or failed async tile load falls back cleanly to coarser ancestor */
-          this._loadingTiles.delete(key);
-        });
-      }
-      // Look for resident coarser ancestor tile for zero-popping fallback while fine tile streams in
+      this._requestTile(key, patch);
+      // Look for a loaded coarser ancestor tile for zero-popping fallback while fine tile streams in
       let ax = patch.tx, az = patch.tz, uMin = 0, vMin = 0, span = 1;
       for (let alod = patch.lod + 1; alod < this.lodLevels; alod++) {
         span *= 0.5;
@@ -794,15 +831,13 @@ export class CdlodTerrain {
         if ((az & 1) !== 0) vMin = vMin * 0.5 + 0.5; else vMin *= 0.5;
         ax = Math.floor(ax / 2);
         az = Math.floor(az / 2);
-        const anc = this._touchTile(tileKey(ax, az, alod));
-        if (anc) return { tile: anc, uMin, vMin, uSpan: span, vSpan: span };
+        const anc = this._tiles.get(tileKey(ax, az, alod));
+        if (anc && !anc.placeholder) return { tile: this._touchTile(anc.key), uMin, vMin, uSpan: span, vSpan: span };
       }
-      // Seed root synchronously on first boot so frame 0 is never blank
-      const rootTile = this._commitTileData(patch.tx, patch.tz, patch.lod, this._sampleTileSync(patch.tx, patch.tz, patch.lod));
-      return { tile: rootTile, uMin: 0, vMin: 0, uSpan: 1, vSpan: 1 };
+      // Nothing loaded covers the patch: seed a placeholder synchronously so frame 0 is never blank
     }
 
-    const tile = this._commitTileData(patch.tx, patch.tz, patch.lod, this._sampleTileSync(patch.tx, patch.tz, patch.lod));
+    const tile = this._touchTile(key) ?? this._commitTileData(patch.tx, patch.tz, patch.lod, { atlasHeights: this._sampleTileSync(patch.tx, patch.tz, patch.lod) }, Boolean(this._source.loadTile));
     return { tile, uMin: 0, vMin: 0, uSpan: 1, vSpan: 1 };
   }
 
@@ -1112,6 +1147,7 @@ export class CdlodTerrain {
       try { ctrl?.abort?.(); } catch { /* abort controller already completed */ }
     }
     this._loadingTiles.clear();
+    this._loadFailures.clear();
     this._tiles.clear();
     this._brushes.length = 0;
     this._lastPatches = [];

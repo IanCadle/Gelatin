@@ -606,8 +606,8 @@ export function emitGLSL(exprOrMaterial, opts = {}) {
   const blPlan = bandLimit ? planBandLimit(graph, { bumpScale }) : null;
   const useBl = Boolean(blPlan?.hasAny);
   const wantPom = Boolean(opts.relief === 'pom' && graph.isMaterial && graph.channels.height && graph.channels.height.op !== 'const');
-  const heightRange = wantPom ? deriveHeightRange(graph.channels.height) : null;
-  const hasPom = Boolean(wantPom && heightRange && heightRange[1] > heightRange[0] + 1e-6);
+  const pomRange = wantPom ? deriveHeightRange(graph.channels.height) : null;
+  const hasPom = Boolean(pomRange?.hasPom);
 
   const canPosOnly = !graph.isMaterial && !useBl &&
     Array.from(graph.usedInputs).every((inp) => inp === 'pos');
@@ -657,9 +657,6 @@ export function emitGLSL(exprOrMaterial, opts = {}) {
         .join('\n');
       sections.push(`struct G4MaterialOut {\n${matFields}\n};`);
     }
-    if (hasPom) {
-      sections.push(`const float G4_POM_MIN = ${fmtFloat(heightRange[0])};\nconst float G4_POM_MAX = ${fmtFloat(heightRange[1])};`);
-    }
     if (graph.usedUniforms.size > 0) {
       const uList = Array.from(graph.usedUniforms.values());
       const fields = uList
@@ -669,6 +666,7 @@ export function emitGLSL(exprOrMaterial, opts = {}) {
       sections.push(`struct G4FieldUniforms {\n${fields}\n};\nconst G4FieldUniforms g4uDefaults = G4FieldUniforms(${defaults});`);
       sections.push(`G4FieldUniforms g4_default_uniforms() {\n  return G4FieldUniforms(${defaults});\n}`);
     }
+    if (hasPom) sections.push(pomRange.glsl());
   }
 
   // Tree-shaken GLSL helpers (static + unrolled fractals + band-limit helpers)

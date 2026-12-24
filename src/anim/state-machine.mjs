@@ -150,6 +150,13 @@ function resolveAction(mixer, clipName, where) {
   return act;
 }
 
+/** Take an action out of the pose. Its clock stays, so a machine that still plays it goes on from there. */
+function silence(action) {
+  action.active = false;
+  action.weight = 0;
+  action.fading = false;
+}
+
 /**
  * Create a zero-allocation hierarchical animation state machine with 1D/2D blend trees,
  * foot-cycle phase synchronization, triggers, `anyState`, `exitTime`, and Bollo inertialized transitions.
@@ -237,17 +244,36 @@ export function createAnimationStateMachine(mixer, config = {}) {
         onStateExit: config.onStateExit,
       }];
 
-  // Unique action table for zero-alloc weight accumulation across layers & crossfades
+  // Unique action table for zero-alloc weight accumulation across layers & crossfades.
+  // An action has one clock, blend mode and mask, so each layer needs its own: the first layer to use a clip plays the
+  // clip's own action, and every later layer plays a copy under an alias. States of one layer share the action.
   const uniqueActions = [];
+  const copies = []; // { copy, own }: own is the clip's own action
+  const slotLayer = [];
   const actionToSlot = new Map();
-  const registerAction = (act) => {
-    let idx = actionToSlot.get(act);
-    if (idx === undefined) {
-      idx = uniqueActions.length;
-      actionToSlot.set(act, idx);
-      uniqueActions.push(act);
+  const registerAction = (clipName, li, layerName, stateName) => {
+    const own = resolveAction(mixer, clipName, `${layerName}.${stateName}`);
+    let action = own;
+    let slot = actionToSlot.get(own);
+    // An earlier machine may still have copies of this clip in the pose. If it is in use, its next update() plays them again.
+    if (slot === undefined) own._copies.forEach(silence);
+    else if (slotLayer[slot] !== li) {
+      const alias = `${clipName}@${li}:${layerName}`;
+      action = mixer.getAction(alias);
+      if (action?.clip !== own.clip) {
+        action = mixer.addClip(own.clip, alias);
+        own._copies.push(action);
+      }
+      slot = actionToSlot.get(action);
+      if (slot === undefined) copies.push({ copy: action, own });
     }
-    return idx;
+    if (slot === undefined) {
+      slot = uniqueActions.length;
+      actionToSlot.set(action, slot);
+      uniqueActions.push(action);
+      slotLayer.push(li);
+    }
+    return { action, slot };
   };
 
   // Compile each layer, state, blend tree, and transition once
@@ -268,8 +294,7 @@ export function createAnimationStateMachine(mixer, config = {}) {
       const speed = Number.isFinite(rawS.speed) ? Number(rawS.speed) : 1;
 
       if (type === 'clip') {
-        const action = resolveAction(mixer, rawS.clip, `${layerName}.${stateName}`);
-        const slot = registerAction(action);
+        const { action, slot } = registerAction(rawS.clip, li, layerName, stateName);
         const dur = Math.max(action.clip.duration || 0, 0);
         statesMap.set(stateName, {
           name: stateName,
@@ -293,8 +318,8 @@ export function createAnimationStateMachine(mixer, config = {}) {
         })).sort((a, b) => a.threshold - b.threshold);
         const thresholds = Float32Array.from(sorted, (n) => n.threshold);
         const nodes = sorted.map((n) => {
-          const action = resolveAction(mixer, n.clip, `${layerName}.${stateName}`);
-          return { clip: n.clip, action, slot: registerAction(action), speed: n.speed, duration: Math.max(action.clip.duration || 0, 0) };
+          const { action, slot } = registerAction(n.clip, li, layerName, stateName);
+          return { clip: n.clip, action, slot, speed: n.speed, duration: Math.max(action.clip.duration || 0, 0) };
         });
         statesMap.set(stateName, {
           name: stateName,
@@ -322,8 +347,8 @@ export function createAnimationStateMachine(mixer, config = {}) {
           posX[ni] = px;
           posY[ni] = py;
           mags[ni] = Math.hypot(px, py);
-          const action = resolveAction(mixer, n.clip, `${layerName}.${stateName}`);
-          return { clip: n.clip, action, slot: registerAction(action), speed: Number.isFinite(n.speed) ? Number(n.speed) : 1, duration: Math.max(action.clip.duration || 0, 0) };
+          const { action, slot } = registerAction(n.clip, li, layerName, stateName);
+          return { clip: n.clip, action, slot, speed: Number.isFinite(n.speed) ? Number(n.speed) : 1, duration: Math.max(action.clip.duration || 0, 0) };
         });
         statesMap.set(stateName, {
           name: stateName,
@@ -588,6 +613,8 @@ export function createAnimationStateMachine(mixer, config = {}) {
       accumulateStateActions(layer, layer.current, curGain, stepDt, curDur);
     }
 
+    for (let i = 0; i < copies.length; i++) copies[i].copy.additiveRef = copies[i].own.additiveRef;
+
     // Apply accumulated action weights & playback properties directly into mixer (0 allocs!)
     for (let s = 0; s < actionCount; s++) {
       const act = uniqueActions[s];
@@ -613,9 +640,7 @@ export function createAnimationStateMachine(mixer, config = {}) {
           }
         }
       } else if (act.active || act.weight > 0) {
-        act.active = false;
-        act.weight = 0;
-        act.fading = false;
+        silence(act);
       }
     }
 
@@ -680,6 +705,7 @@ export function createAnimationStateMachine(mixer, config = {}) {
     update,
     dispose() {
       disposed = true;
+      for (const { copy } of copies) silence(copy);
     },
   };
 }

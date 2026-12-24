@@ -361,14 +361,19 @@ export class DualSlabAllocator {
 
   /**
    * Return an allocation back to its slab and coalesce adjacent free blocks.
+   * Returns the size of the free block it is now part of.
    */
   free(slabIdx, byteOffset, byteLen) {
     const slab = this.slabs[slabIdx];
-    if (!slab) return;
+    if (!slab) return 0;
     const fl = slab.freeList;
     const end = byteOffset + byteLen;
     let insertAt = 0;
-    while (insertAt < fl.length && fl[insertAt].offset < byteOffset) insertAt++;
+    for (let hi = fl.length; insertAt < hi;) {
+      const mid = (insertAt + hi) >>> 1;
+      if (fl[mid].offset < byteOffset) insertAt = mid + 1;
+      else hi = mid;
+    }
     fl.splice(insertAt, 0, { offset: byteOffset, size: byteLen });
 
     // Coalesce with next block
@@ -378,12 +383,14 @@ export class DualSlabAllocator {
     }
     // Coalesce with previous block
     if (insertAt > 0 && fl[insertAt - 1].offset + fl[insertAt - 1].size === fl[insertAt].offset) {
-      fl[insertAt - 1].size += fl[insertAt].size;
-      fl.splice(insertAt, 1);
+      insertAt--;
+      fl[insertAt].size += fl[insertAt + 1].size;
+      fl.splice(insertAt + 1, 1);
     }
     slab.usedBytes = Math.max(0, slab.usedBytes - byteLen);
     // Sanity guard against negative overlap
     if (end < byteOffset) slab.usedBytes = Math.max(0, slab.usedBytes);
+    return fl[insertAt].size;
   }
 }
 
@@ -549,47 +556,111 @@ export class OutOfCoreDagStreamer {
   }
 
   /**
+   * Unpinned resident pages without resident children (`residentChildren === 0`) in ascending `lastTouchTick` order.
+   * The caller evicts each page it takes; a parent joins the order once its last child is evicted.
+   */
+  *_evictionOrder() {
+    const isLeaf = (rec) => rec.resident && !rec.pinned && rec.residentChildren === 0;
+    // Most commits need one eviction, which a plain scan finds fastest
+    let oldest = null;
+    for (const rec of this._slotToPage.values()) {
+      if (isLeaf(rec) && !(oldest && rec.lastTouchTick >= oldest.lastTouchTick)) oldest = rec;
+    }
+    if (!oldest) return;
+    yield oldest;
+
+    // The others come from a min-heap of `lastTouchTick * maxPages + globalSlot`, so their number costs no more scans
+    const heap = [];
+    const keyOf = (rec) => rec.lastTouchTick * this.maxPages + rec.globalSlot;
+    const siftDown = (i) => {
+      const key = heap[i];
+      for (let c = 2 * i + 1; c < heap.length; c = 2 * i + 1) {
+        if (c + 1 < heap.length && heap[c + 1] < heap[c]) c++;
+        if (heap[c] >= key) break;
+        heap[i] = heap[c];
+        i = c;
+      }
+      heap[i] = key;
+    };
+    for (const rec of this._slotToPage.values()) if (isLeaf(rec)) heap.push(keyOf(rec));
+    for (let i = (heap.length >> 1) - 1; i >= 0; i--) siftDown(i);
+    while (heap.length > 0) {
+      const rec = this._slotToPage.get(heap[0] % this.maxPages);
+      yield rec;
+      const parent = this._slotToPage.get(rec.parentGlobalSlot);
+      const last = parent && isLeaf(parent) ? keyOf(parent) : heap.pop();
+      if (heap.length > 0) {
+        heap[0] = last;
+        siftDown(0);
+      }
+    }
+  }
+
+  /** Evict one resident page. Returns the size of the free block this leaves in its slab. */
+  _evictPage(rec) {
+    const blockBytes = this.allocator.free(rec.alloc.slabIdx, rec.alloc.byteOffset, rec.alloc.byteLen);
+    rec.alloc = null;
+    rec.resident = false;
+    const parent = this._slotToPage.get(rec.parentGlobalSlot);
+    if (parent) parent.residentChildren = Math.max(0, parent.residentChildren - 1);
+    packGpuPageEntry(this.pageTableU32, rec.globalSlot * DAG_PAGE_ENTRY_WORDS, { resident: false });
+    this.pageTableDirty = true;
+    this.stats.residentPages = Math.max(0, this.stats.residentPages - 1);
+    this.stats.evictions++;
+    return blockBytes;
+  }
+
+  /**
    * Hierarchy-safe LRU eviction: ONLY evicts unpinned leaf pages (`residentChildren === 0`)
    * in ascending `lastTouchTick` order, preserving the Ancestor Residency Invariant!
+   * Stops once `bytesNeeded` bytes are free; `0` evicts one page.
    */
   evictLru(bytesNeeded = 0) {
+    const goal = bytesNeeded === 0 ? 1 : bytesNeeded;
     let freedBytes = 0;
-    while (freedBytes < bytesNeeded || (bytesNeeded === 0 && freedBytes === 0)) {
-      let victim = null;
-      let oldestTick = Infinity;
-      for (const rec of this._slotToPage.values()) {
-        if (!rec.resident || rec.pinned || rec.residentChildren > 0) continue;
-        if (rec.lastTouchTick < oldestTick) {
-          oldestTick = rec.lastTouchTick;
-          victim = rec;
-        }
-      }
-      if (!victim) break;
-
-      if (victim.alloc) {
-        this.allocator.free(victim.alloc.slabIdx, victim.alloc.byteOffset, victim.alloc.byteLen);
-        freedBytes += victim.alloc.byteLen;
-        victim.alloc = null;
-      }
-      victim.resident = false;
-      if (victim.parentGlobalSlot !== DAG_NO_FINER_PAGE) {
-        const parent = this._slotToPage.get(victim.parentGlobalSlot);
-        if (parent) parent.residentChildren = Math.max(0, parent.residentChildren - 1);
-      }
-      packGpuPageEntry(this.pageTableU32, victim.globalSlot * DAG_PAGE_ENTRY_WORDS, { resident: false });
-      this.pageTableDirty = true;
-      this.stats.residentPages = Math.max(0, this.stats.residentPages - 1);
-      this.stats.evictions++;
-      if (bytesNeeded === 0) break;
+    if (!(goal > 0)) return freedBytes;
+    for (const rec of this._evictionOrder()) {
+      freedBytes += rec.alloc.byteLen;
+      this._evictPage(rec);
+      if (freedBytes >= goal) break;
     }
     return freedBytes;
+  }
+
+  /** Whether evicting pages can leave a contiguous block for a child of `parent`, which itself stays resident. */
+  _canEvictToFit(byteLen, parent) {
+    const kept = new Set(); // pinned pages, `parent` and their ancestors stay
+    const keep = (rec) => {
+      for (let r = rec; r?.resident && !kept.has(r); r = this._slotToPage.get(r.parentGlobalSlot)) kept.add(r);
+    };
+    keep(parent);
+    for (const rec of this._slotToPage.values()) {
+      if (rec.pinned) keep(rec);
+      // Usual case: one evictable page is as large as the incoming one
+      else if (rec.resident && rec.residentChildren === 0 && rec !== parent && rec.alloc.byteLen >= byteLen) return true;
+    }
+    // Otherwise look for a wide enough gap between the kept pages, with both slabs laid end to end
+    const { slabs, slabBytes } = this.allocator;
+    const size = this.allocator._align(byteLen);
+    const starts = new Float64Array(kept.size + slabs.length + 1);
+    const ends = new Float64Array(starts.length);
+    let n = 0;
+    for (; n <= slabs.length; n++) starts[n] = ends[n] = n * slabBytes; // no gap reaches across a slab border
+    for (const { alloc } of kept) {
+      starts[n] = alloc.slabIdx * slabBytes + alloc.byteOffset;
+      ends[n] = starts[n] + alloc.byteLen;
+      n++;
+    }
+    starts.sort();
+    ends.sort();
+    return starts.some((start, i) => i > 0 && start - ends[i - 1] >= size);
   }
 
   /**
    * Commit a decoded page payload into slab `0` or `1`, enforcing:
    *  1. Ancestor Residency Invariant (parent page MUST already be resident!)
    *  2. Per-frame GPU DMA upload budget (`maxUploadBytesPerFrame`)
-   *  3. Automatic hierarchy-safe LRU eviction when both slabs are full
+   *  3. Automatic hierarchy-safe LRU eviction until a contiguous block is free (none if the page can never fit)
    */
   commitLoadedPage(assetId, localPageId, payload, subOffsets = {}) {
     const rec = this.getPageRecord(assetId, localPageId);
@@ -621,9 +692,13 @@ export class OutOfCoreDagStreamer {
     }
 
     let alloc = this.allocator.alloc(byteLen);
-    if (!alloc) {
-      this.evictLru(byteLen);
-      alloc = this.allocator.alloc(byteLen);
+    if (!alloc && this._canEvictToFit(byteLen, parent)) {
+      if (parent) parent.residentChildren++; // the incoming child already holds its parent
+      for (const victim of this._evictionOrder()) {
+        if (this._evictPage(victim) >= byteLen) alloc = this.allocator.alloc(byteLen);
+        if (alloc) break;
+      }
+      if (parent) parent.residentChildren--;
     }
     if (!alloc) {
       return { ok: false, reason: 'out-of-slab-memory' };

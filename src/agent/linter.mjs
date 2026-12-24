@@ -5,7 +5,7 @@
 
 import {
   COMPACT_SCATTER_BYTES, computeBounds, didYouMean, entryTransform, findMaterial, LIGHT_SETTINGS, MAX_CLUSTER_LIGHTS, normalizeEnvironment, normalizeTransform, parseColorLinear,
-  sourceTag as makeSourceTag, transformBounds,
+  packCompactScatter, sourceTag as makeSourceTag, transformBounds,
 } from '../core/index.mjs';
 import { overlapSlack } from '../constraints/boxes.mjs';
 import { createSurfaces, groundUnder } from '../constraints/contact.mjs';
@@ -592,6 +592,26 @@ function checkPackedScatterGrounding(view, count, bounds, ground, floatThreshold
   reportFloatingSummary(floatingCount, count, highestGap, owner, lint);
 }
 
+/**
+ * A plain scene with its JSON scatter records packed. Whatever draws or stores a scene leaves out a layer that is not packed,
+ * so records that cannot be are an error. Only those after the first `count`, which no check looks at, are left out instead.
+ */
+export function packJsonScatterLayers(doc) {
+  if (!doc || isIRDocument(doc) || !Array.isArray(doc.scatterLayers)) return doc;
+  if (!doc.scatterLayers.some((l) => isObject(l) && Array.isArray(l.records))) return doc;
+  return {
+    ...doc,
+    scatterLayers: doc.scatterLayers.map((l, i) => {
+      if (!isObject(l) || !Array.isArray(l.records)) return l;
+      const bad = l.records.findIndex((r) => !isVec3(r?.pos));
+      const count = Number.isInteger(l.count) && l.count >= 0 ? l.count : l.records.length;
+      if (bad !== -1 && bad < count) throw new TypeError(`Scatter layer "${l.id ?? i}" has no usable pos in record ${bad}. Give every record pos: [x, y, z] with finite numbers`);
+      const records = bad === -1 ? l.records : l.records.filter((r) => isVec3(r?.pos));
+      return { ...l, records: packCompactScatter(records), count: l.count ?? records.length };
+    }),
+  };
+}
+
 /** Returns the layers that can be drawn. */
 function checkScatterLayers({ scene }, ground, lint) {
   const { floatThreshold = 0.08, checkGrounding } = lint.opts;
@@ -645,18 +665,7 @@ function checkScatterLayers({ scene }, ground, lint) {
     if (!isDrawable(found)) return false;
     if (checkGrounding !== false && raw.floatingAllowed !== true && count > 0) {
       const bounds = raw.mesh.bounds ?? computeBounds(raw.mesh.positions);
-      let floatingCount = 0;
-      let highestGap = -Infinity;
-      for (let i = 0; i < count; i++) {
-        const { pos, scale = 1, quat = null } = data[i];
-        const box = transformBounds(bounds, normalizeTransform({ pos, scale, quat }).matrix);
-        const gap = box.min[1] - ground(box).y;
-        if (gap > floatThreshold) {
-          floatingCount++;
-          if (gap > highestGap) highestGap = gap;
-        }
-      }
-      reportFloatingSummary(floatingCount, count, highestGap, { id, sourceTag }, lint);
+      checkPackedScatterGrounding(toScatterView(packCompactScatter(data.slice(0, count))), count, bounds, ground, floatThreshold, { id, sourceTag }, lint);
     }
     return true;
   });
@@ -799,7 +808,7 @@ function checkFraming({ scene, camera, objects }, scatterLayers, lint) {
   const size = (value, fallback) => Math.max(32, Math.min(512, value ?? fallback));
   let coverage;
   try {
-    const image = renderSoftware({ ...scene, objects: drawable.map((o) => o.source), scatterLayers }, camera, {
+    const image = renderSoftware(packJsonScatterLayers({ ...scene, objects: drawable.map((o) => o.source), scatterLayers }), camera, {
       width: size(opts.renderWidth, 160), height: size(opts.renderHeight, 120), aov: 'pickId',
     });
     coverage = analyzeCoverage(image.pickIds, image.idMap, { width: image.width, height: image.height });

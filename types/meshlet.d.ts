@@ -77,6 +77,10 @@ export interface DagPageStreamer {
   };
   pollGpuRequestsAsync(device: unknown, queue: unknown, gpuRequestBuffer: unknown, frameIndex?: number): Promise<unknown>;
   resolveVisiblePage(pageId: number): number;
+  /**
+   * Wait until no page is pending or in flight. Rejects as soon as a page fails, while the other pages of its batch go
+   * on; call it again to wait for those. A failed page can be requested again; `getStats()` has `lastError` and `fetchErrorCount`.
+   */
   flushPending(): Promise<void>;
   evictToBudget(): number;
   getStats(): Record<string, unknown>;
@@ -415,7 +419,11 @@ export declare function evaluateMeshletCutCPU(
   opts?: MeshletCutOptions,
 ): MeshletCutResult;
 
-/** Attach one or more `MeshletAsset` hierarchies to a Gelatin viewer or WebGPU renderer via compute culling + `drawIndirect`. */
+/**
+ * Attach one or more `MeshletAsset` hierarchies to a Gelatin viewer or WebGPU renderer via compute culling + `drawIndirect`.
+ * A `defineMaterial()` material is drawn with the uniform values it has now; a later `setUniform()` does not reach the
+ * meshlets and warns once.
+ */
 export declare function attachMeshletRuntime(
   renderer: ViewerHandle | WebGpuCinemaRenderer,
   opts: MeshletAttachOptions,

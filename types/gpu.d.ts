@@ -942,6 +942,7 @@ export type UniformValue = number | readonly number[] | boolean;
  * `ref` for an object: its id, its name, or its pick id as a number. A number is never a place in a list.
  * `ref` for a material: the id of an object or scatter layer, which changes that one alone and gives it a copy of a shared
  * material; or a material's id, name, or the index `addMaterial` returned, which changes everything that wears it.
+ * `setUniform()` does not reach meshlets that are attached already: they keep the values from `attachMeshletRuntime()`.
  */
 export interface SceneEdits {
   updateMaterial(ref: string | number, patch: Partial<MaterialInput>): boolean;

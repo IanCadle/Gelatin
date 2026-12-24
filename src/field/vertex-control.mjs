@@ -45,7 +45,7 @@ import {
 import { FIELD_JS_RUNTIME } from './emit-js.mjs';
 import {
   BL_OPS, addBandLimitHelpers, emitBandLimitCall, emitFwExpr, emitScalarFw, emitLostVarExpr,
-  normDpVec, maxCompCpu, zeroFwCpu, evalNodeFwCpu, evalNodeLvCpu, applyLostBumpRoughnessCpu,
+  normDpVec, maxCompCpu, zeroFwCpu, evalNodeFwCpu, evalNodeLvCpu, applyLostBumpRoughnessCpu, intervalMath, planHeightRange,
 } from './band-limit.mjs';
 
 export const MAX_LOOP_ITERATIONS = 256;
@@ -820,39 +820,23 @@ function ivBin(a, b, fn) {
   return out;
 }
 
-function ivAddPair(a, b) { return [a[0] + b[0], a[1] + b[1]]; }
-function ivSubPair(a, b) { return [a[0] - b[1], a[1] - b[0]]; }
-function ivMulPair(a, b) {
-  if (!Number.isFinite(a[0]) || !Number.isFinite(a[1]) || !Number.isFinite(b[0]) || !Number.isFinite(b[1])) {
-    if ((a[0] === 0 && a[1] === 0) || (b[0] === 0 && b[1] === 0)) return [0, 0];
-    return [-Infinity, Infinity];
-  }
-  const p0 = a[0] * b[0], p1 = a[0] * b[1], p2 = a[1] * b[0], p3 = a[1] * b[1];
-  return [Math.min(p0, p1, p2, p3), Math.max(p0, p1, p2, p3)];
-}
-function ivDivPair(a, b) {
-  if (!Number.isFinite(a[0]) || !Number.isFinite(a[1]) || !Number.isFinite(b[0]) || !Number.isFinite(b[1])) {
-    return [-Infinity, Infinity];
-  }
-  if (b[0] <= 0 && b[1] >= 0) return [-Infinity, Infinity];
-  return ivMulPair(a, [1 / b[1], 1 / b[0]]);
-}
-function ivJoin(a, b) {
-  return a.map((ia, i) => [Math.min(ia[0], b[i][0]), Math.max(ia[1], b[i][1])]);
-}
+const ivFinite = (...ends) => ends.every((x) => typeof x !== 'number' || Number.isFinite(x));
+const ivDiv = (math) => (a, b) => (ivFinite(...a, ...b) ? math.div(a, b) : [-Infinity, Infinity]);
 
-function evalExprInterval(expr, varIntervals, loopIntervals, memo = new Map(), useUniformDefaults = false) {
+// `math` does the arithmetic (see intervalMath); one that knows the uniforms bounds a relief height, one that does not a displacement.
+function evalExprInterval(expr, varIntervals, loopIntervals, memo, math) {
   const key = expr.key;
   const hit = memo.get(key);
   if (hit) return hit;
-  const res = evalExprIntervalUncached(expr, varIntervals, loopIntervals, memo, useUniformDefaults);
+  const res = evalExprIntervalUncached(expr, varIntervals, loopIntervals, memo, math);
   memo.set(key, res);
   return res;
 }
 
-function evalExprIntervalUncached(expr, varIntervals, loopIntervals, memo, useUniformDefaults = false) {
+function evalExprIntervalUncached(expr, varIntervals, loopIntervals, memo, math) {
   const w = TYPE_WIDTH[expr.type] ?? 1;
-  const ev = (x) => evalExprInterval(x, varIntervals, loopIntervals, memo, useUniformDefaults);
+  const ev = (x) => evalExprInterval(x, varIntervals, loopIntervals, memo, math);
+  const pairs = (fn) => ivBin(ev(expr.args[0]), ev(expr.args[1]), fn);
   const fill = (lo, hi, n = w) => Array.from({ length: n }, () => [lo, hi]);
   switch (expr.op) {
     case 'const': return expr.type === 'bool' ? [[0, 1]] : ivConst(expr.value, w);
@@ -871,6 +855,7 @@ function evalExprIntervalUncached(expr, varIntervals, loopIntervals, memo, useUn
     }
     case 'uniform': {
       const u = expr.value;
+      if (math.uniform) return math.uniform(u, w, expr.type);
       if (u && u.min !== undefined && u.max !== undefined) {
         const toArr = (v) => (Array.isArray(v) ? v : Array.from({ length: w }, () => Number(v)));
         const mins = toArr(u.min), maxs = toArr(u.max);
@@ -878,18 +863,15 @@ function evalExprIntervalUncached(expr, varIntervals, loopIntervals, memo, useUn
           return Array.from({ length: w }, (_, k) => [Math.min(mins[k], maxs[k]), Math.max(mins[k], maxs[k])]);
         }
       }
-      if (u && (u.isDynamic === false || useUniformDefaults)) return ivConst(u.defaultValue, w);
+      if (u && u.isDynamic === false) return ivConst(u.defaultValue, w);
       return ivUnbounded(w);
     }
     case 'splat': { const s = ev(expr.args[0])[0]; return fill(s[0], s[1]); }
     case 'construct': return expr.args.flatMap(ev);
     case 'swizzle': { const src = ev(expr.args[0]); return Array.from(expr.value, (ch) => [...src[SWIZ_IDX[ch]]]); }
-    case 'add': return ivBin(ev(expr.args[0]), ev(expr.args[1]), ivAddPair);
-    case 'sub': return ivBin(ev(expr.args[0]), ev(expr.args[1]), ivSubPair);
-    case 'mul': return ivBin(ev(expr.args[0]), ev(expr.args[1]), ivMulPair);
-    case 'div': return ivBin(ev(expr.args[0]), ev(expr.args[1]), ivDivPair);
-    case 'neg': return ev(expr.args[0]).map(([lo, hi]) => [-hi, -lo]);
-    case 'abs': return ev(expr.args[0]).map(([lo, hi]) => (lo >= 0 ? [lo, hi] : hi <= 0 ? [-hi, -lo] : [0, Math.max(-lo, hi)]));
+    case 'add': case 'sub': case 'mul': case 'min': case 'max': return pairs(math[expr.op]);
+    case 'div': return pairs(ivDiv(math));
+    case 'neg': case 'abs': return ev(expr.args[0]).map(math[expr.op]);
     case 'sin': case 'cos': case 'sign': case 'normalize': return fill(-1, 1);
     case 'fract': case 'saturate': case 'smoothstep': case 'step':
     case 'noise2D': case 'noise3D': case 'fbm': case 'fbm2D': case 'ridged': case 'ridged2D':
@@ -897,55 +879,47 @@ function evalExprIntervalUncached(expr, varIntervals, loopIntervals, memo, useUn
     case 'texSample': case 'texLoad': return fill(0, 1);
     case 'clamp': {
       const ix = ev(expr.args[0]), ilo = ev(expr.args[1]), ihi = ev(expr.args[2]);
-      return ix.map((x, i) => [Math.max(x[0], ilo[Math.min(i, ilo.length - 1)][0]), Math.min(x[1], ihi[Math.min(i, ihi.length - 1)][1])]);
+      return ix.map((x, i) => math.clamp(x, ilo[Math.min(i, ilo.length - 1)], ihi[Math.min(i, ihi.length - 1)]));
     }
-    case 'min': return ivBin(ev(expr.args[0]), ev(expr.args[1]), (a, b) => [Math.min(a[0], b[0]), Math.min(a[1], b[1])]);
-    case 'max': return ivBin(ev(expr.args[0]), ev(expr.args[1]), (a, b) => [Math.max(a[0], b[0]), Math.max(a[1], b[1])]);
-    case 'mix': return ivJoin(ev(expr.args[0]), ev(expr.args[1]));
-    case 'select': return ivJoin(ev(expr.args[1]), ev(expr.args[2]));
-    case 'pow': return ivBin(ev(expr.args[0]), ev(expr.args[1]), (a, b) => {
-      if (a[0] > 0 && Number.isFinite(a[1]) && Number.isFinite(b[0]) && Number.isFinite(b[1])) {
-        const vs = [a[0] ** b[0], a[0] ** b[1], a[1] ** b[0], a[1] ** b[1]];
-        return [Math.min(...vs), Math.max(...vs)];
-      }
-      return [-Infinity, Infinity];
-    });
+    case 'mix': return pairs(math.join);
+    case 'select': return ivBin(ev(expr.args[1]), ev(expr.args[2]), math.join);
+    case 'pow': return pairs((a, b) => (a[0] !== 0 && ivFinite(...a, ...b) ? math.pow(a, b) : [-Infinity, Infinity]));
     default: return ivUnbounded(w);
   }
 }
 
-function evalBlockIntervals(block, varIntervals, loopIntervals, useUniformDefaults = false) {
+function evalBlockIntervals(block, varIntervals, loopIntervals, math) {
   for (const st of block.statements) {
     if (st.kind === 'varDecl') {
-      varIntervals.set(st.varId, evalExprInterval(st.init, varIntervals, loopIntervals, new Map(), useUniformDefaults));
+      varIntervals.set(st.varId, evalExprInterval(st.init, varIntervals, loopIntervals, new Map(), math));
     } else if (st.kind === 'varAssign') {
       const prev = varIntervals.get(st.varId) ?? ivUnbounded(TYPE_WIDTH[st.type] ?? 1);
-      const rhs = evalExprInterval(st.expr, varIntervals, loopIntervals, new Map(), useUniformDefaults);
+      const rhs = evalExprInterval(st.expr, varIntervals, loopIntervals, new Map(), math);
       let next;
       if (st.op === '=') next = rhs;
-      else next = ivBin(prev, rhs, st.op === '+=' ? ivAddPair : st.op === '-=' ? ivSubPair : st.op === '*=' ? ivMulPair : ivDivPair);
+      else next = ivBin(prev, rhs, st.op === '+=' ? math.add : st.op === '-=' ? math.sub : st.op === '*=' ? math.mul : ivDiv(math));
       varIntervals.set(st.varId, next);
     } else if (st.kind === 'if') {
       const cloneM = (m) => new Map(Array.from(m.entries(), ([k, v]) => [k, v.map((r) => [...r])]));
       const before = cloneM(varIntervals), branchMaps = [];
-      for (const br of st.branches) { const bm = cloneM(before); evalBlockIntervals(br.body, bm, loopIntervals, useUniformDefaults); branchMaps.push(bm); }
-      if (st.elseBody) { const em = cloneM(before); evalBlockIntervals(st.elseBody, em, loopIntervals, useUniformDefaults); branchMaps.push(em); }
+      for (const br of st.branches) { const bm = cloneM(before); evalBlockIntervals(br.body, bm, loopIntervals, math); branchMaps.push(bm); }
+      if (st.elseBody) { const em = cloneM(before); evalBlockIntervals(st.elseBody, em, loopIntervals, math); branchMaps.push(em); }
       else branchMaps.push(before);
       for (const k of varIntervals.keys()) {
         let acc = branchMaps[0].get(k);
         for (let bi = 1; bi < branchMaps.length; bi++) {
           const cur = branchMaps[bi].get(k);
-          if (acc && cur) acc = ivJoin(acc, cur);
+          if (acc && cur) acc = ivBin(acc, cur, math.join);
         }
         if (acc) varIntervals.set(k, acc);
       }
     } else if (st.kind === 'loop') {
       const count = st.isConstCount ? st.constCount : st.maxIterations;
       if (st.isConstCount && count <= 32) {
-        for (let iter = 0; iter < count; iter++) { loopIntervals.set(st.indexName, [[iter, iter]]); evalBlockIntervals(st.body, varIntervals, loopIntervals, useUniformDefaults); }
+        for (let iter = 0; iter < count; iter++) { loopIntervals.set(st.indexName, [[iter, iter]]); evalBlockIntervals(st.body, varIntervals, loopIntervals, math); }
       } else {
         loopIntervals.set(st.indexName, [[0, Math.max(0, count - 1)]]);
-        for (let pass = 0; pass < Math.min(count, 8); pass++) evalBlockIntervals(st.body, varIntervals, loopIntervals, useUniformDefaults);
+        for (let pass = 0; pass < Math.min(count, 8); pass++) evalBlockIntervals(st.body, varIntervals, loopIntervals, math);
       }
       loopIntervals.delete(st.indexName);
     }
@@ -955,8 +929,9 @@ function evalBlockIntervals(block, varIntervals, loopIntervals, useUniformDefaul
 function deriveMaxDisplacement(rootBlock, posOffsetExpr) {
   const varIv = new Map();
   const loopIv = new Map();
-  evalBlockIntervals(rootBlock, varIv, loopIv);
-  const iv = evalExprInterval(posOffsetExpr, varIv, loopIv);
+  const math = intervalMath();
+  evalBlockIntervals(rootBlock, varIv, loopIv, math);
+  const iv = evalExprInterval(posOffsetExpr, varIv, loopIv, new Map(), math);
   const maxComp = iv.map(([lo, hi]) => Math.max(Math.abs(lo), Math.abs(hi)));
   if (maxComp.every((v) => Number.isFinite(v))) {
     return {
@@ -2229,19 +2204,14 @@ export function compileVertexField(builderFn, opts = {}) {
   }
 
   // Derive height interval when opt-in `relief: 'pom'` is enabled on a surface with non-constant `height`
-  let hasPom = false;
-  let heightRange = null;
-  if (relief === 'pom' && surfaceChannels.height && surfaceChannels.height.op !== 'const') {
-    const hVarIv = new Map();
-    const hLoopIv = new Map();
-    evalBlockIntervals(scope.rootBlock, hVarIv, hLoopIv, true);
-    const [hLo, hHi] = evalExprInterval(surfaceChannels.height, hVarIv, hLoopIv, new Map(), true)[0] ?? [0, 1];
-    const [rMin, rMax] = Number.isFinite(hLo) && Number.isFinite(hHi) ? [hLo, hHi] : [0, 1];
-    if (rMax > rMin + 1e-6) {
-      hasPom = true;
-      heightRange = [rMin, rMax];
-    }
-  }
+  const pomRange = relief === 'pom' && surfaceChannels.height && surfaceChannels.height.op !== 'const'
+    ? planHeightRange((math) => {
+      const hVarIv = new Map(), hLoopIv = new Map();
+      evalBlockIntervals(scope.rootBlock, hVarIv, hLoopIv, math);
+      return evalExprInterval(surfaceChannels.height, hVarIv, hLoopIv, new Map(), math)[0] ?? [0, 1];
+    })
+    : null;
+  const hasPom = Boolean(pomRange?.hasPom);
   const hasImplicitSurfTex = hasPom && allTexSamples.some((n) => n.op === 'texSample' && surfTexKeys.has(n.key) && n.value.levelIdx < 0 && n.value.gradIdx < 0);
   const hasSurfDerivOp = hasPom && (hoistableDerivNodes.size > 0 || zeroedDerivKeys.size > 0 || (() => {
     let found = false;
@@ -2598,7 +2568,9 @@ export function compileVertexField(builderFn, opts = {}) {
     hasSurfaceStage: hasSurfaceChannels,
     hasControlFlow,
     hasPom,
-    heightRange,
+    heightRange: hasPom ? pomRange.heightRange : null,
+    heightRangeAt: hasPom ? pomRange.at : null,
+    _pomRange: pomRange,
     displacementSpace,
     maxDisplacement,
     maxDisplacementSource,

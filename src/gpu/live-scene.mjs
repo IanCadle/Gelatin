@@ -140,10 +140,14 @@ export class LiveScene {
   openGeometry(e) {
     const m = e.source, b = computeBounds(m.positions);
     e.bounds = { center: b.center, half: b.size.map((s) => s / 2), radius: b.radius };
-    e.targets = m.morphTargets ?? [];
+    e.targets = m.morphTargets ?? []; e.hasJoints = Boolean(m.joints);
     e.deforms = Boolean(m.joints || m.skinOffsets || e.targets.length || m.morphOffsets);
-    // All meshes share one buffer on the graphics card, so a wrong index would draw a corner of another mesh.
-    const n = e.vertices = m.vertexCount ?? Math.floor(m.positions.length / 3), ix = m.indices, count = m.indexCount ?? ix?.length ?? 0;
+    e.vertices = m.vertexCount ?? Math.floor(m.positions.length / 3);
+    this.checkIndices(e);
+  }
+  /** All meshes share one buffer on the graphics card, so a wrong index would draw a corner of another mesh. */
+  checkIndices({ source: m, vertices: n }) {
+    const ix = m.indices, count = m.indexCount ?? ix?.length ?? 0;
     let top = 0;
     for (let k = 0; k < count; k++) if (ix[k] > top) top = ix[k];
     if (top >= n && count) refuse(`A mesh with ${n} vertices uses vertex ${top}, so parts of it are drawn wrong. Indices go from 0 to ${n - 1}.`);
@@ -517,14 +521,14 @@ export class LiveScene {
   move(r, tm) {
     if (!tm || typeof tm !== 'object') return refuse(`The transform of "${r.id}" needs { pos, rot, quat, scale } or 16 numbers.`);
     if (moveRecordFast(r, tm)) {
-      subs(r, (s) => { s.center = r.center; s.radius = r.radius; this.movedFast(s); });
+      subs(r, (s) => this.movedFast(s));
       this.movedFast(r);
       if (r.visible && r.castShadow) { const c = r.center, q = r.radius; this.growShadowBox(c[0] - q, c[1] - q, c[2] - q, c[0] + q, c[1] + q, c[2] + q, r.layerMask); }
       return true;
     }
     const was = r.mirrored;
     try { moveRecord(r, tm); } catch (e) { return refuse(`${e.message} The object was not moved.`); }
-    subs(r, (s) => { s.mirrored = r.mirrored; s.center = r.center; s.radius = r.radius; this.moved(s, r.mirrored !== was); });
+    subs(r, (s) => { s.mirrored = r.mirrored; this.moved(s, r.mirrored !== was); });
     this.moved(r, r.mirrored !== was);
     if (r.visible && r.castShadow) { this.boundsDirty = true; this.movedCaster(r.layerMask); }
     return true;
@@ -533,7 +537,7 @@ export class LiveScene {
   /** Fast numeric position-only update (`updateTransformXYZ` / `updatePositions`). */
   movePosOnly(r, x, y, z) {
     if (!moveRecordPosOnly(r, x, y, z)) return refuse(`The transform of "${r.id}" needs finite [x, y, z] numbers.`);
-    subs(r, (s) => { s.center = r.center; s.radius = r.radius; this.movedFast(s); });
+    subs(r, (s) => this.movedFast(s));
     this.movedFast(r);
     if (r.visible && r.castShadow) { const c = r.center, q = r.radius; this.growShadowBox(c[0] - q, c[1] - q, c[2] - q, c[0] + q, c[1] + q, c[2] + q, r.layerMask); }
     return true;
@@ -599,7 +603,7 @@ export class LiveScene {
     }
     for (const x of again ? this.records : [r]) if (x.mesh === r.mesh) {
       this.deform(x); placeRecord(x); this.remeshed(x);
-      subs(x, (s) => { s.mesh = x.mesh; s.sliceMesh = null; s.center = x.center; s.radius = x.radius; });
+      subs(x, (s) => { s.mesh = x.mesh; });
     }
     if (again) for (const s of this.scatter) if (s.mesh === old) this.rescattered(s);
     this.listsDirty = true;

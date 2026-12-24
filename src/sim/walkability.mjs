@@ -6,7 +6,7 @@ import { buildTrimeshBVH, closestPoint } from './bvh.mjs';
 import { createCharacterController } from './character.mjs';
 import { checkNumber, checkVector, idSet } from './checks.mjs';
 import { createFixedLoop } from './loop.mjs';
-import { abs, hypot, max, min } from './math.mjs';
+import { abs, cos, hypot, max, min } from './math.mjs';
 import { createSpatialWorld } from './spatial-world.mjs';
 
 /** Bake a scene object's full affine world transform (including non-uniform/mirrored scale) into world positions. */
@@ -137,10 +137,14 @@ export function verifyWalkability(worldOrScene, opts = {}) {
   const loop = createFixedLoop({ fixedDt, maxSubSteps: 1 });
   const maxTicks = Math.ceil(maxSeconds / fixedDt);
   const stuckWindowTicks = Math.max(20, Math.round(0.75 / fixedDt));
+  // Stuck is less than a tenth of the wished travel in that window: slopes and grazed walls slow a walker, but not that much.
+  const stuckDistance = min(0.04, speed * stuckWindowTicks * fixedDt * 0.1);
   const sampleIntervalTicks = Math.max(1, Math.round(0.15 / fixedDt));
 
   const pathSamples = [[start[0], start[1], start[2]]];
-  const recentHits = new Set();
+  let recentHits = new Set();
+  const trail = []; // where the walker was in the last 0.1 s; single ticks say little, a wedged walker jitters
+  const trailTicks = Math.max(1, Math.round(0.1 * max(1, 1 / speed) / fixedDt));
   let targetIdx = 0;
   let reached = false;
   let stuckAt = null;
@@ -195,6 +199,7 @@ export function verifyWalkability(worldOrScene, opts = {}) {
       anchorPos = [...pos];
       anchorTick = tick;
       recentHits.clear();
+      trail.length = 0;
       continue;
     }
 
@@ -209,6 +214,7 @@ export function verifyWalkability(worldOrScene, opts = {}) {
       stepRes = controller.move([wishX, 0, wishZ], dt);
     });
     elapsedTicks++;
+    if (trail.push(horizDist) > trailTicks) trail.shift();
 
     if (stepRes) {
       if (stepRes.steppedUp) steppedUpCount++;
@@ -225,14 +231,14 @@ export function verifyWalkability(worldOrScene, opts = {}) {
       // Check stall window.
       if (tick - anchorTick >= stuckWindowTicks) {
         const moved = hypot(stepRes.position[0] - anchorPos[0], stepRes.position[2] - anchorPos[2]);
-        if (moved < 0.04) {
+        if (moved < stuckDistance) {
           stuckAt = [...stepRes.position];
           pathSamples.push([...stepRes.position]);
           break;
         }
         anchorPos = [...stepRes.position];
         anchorTick = tick;
-        recentHits.clear();
+        recentHits = new Set(stepRes.hitBodies);
       }
     }
   }
@@ -246,7 +252,10 @@ export function verifyWalkability(worldOrScene, opts = {}) {
   const remediations = [];
 
   if (!reached) {
-    if (!stuckAt) stuckAt = [...finalPos];
+    // Out of time while still under way: the floor, a ramp or something further ahead does not block it, only a wall it touches.
+    const pressed = trail.length > 0 && trail[0] - distanceRemaining < speed * trail.length * fixedDt * 0.1;
+    const timedOut = !stuckAt && !pressed;
+    stuckAt ??= [...finalPos];
     const goal = targets[Math.min(targetIdx, targets.length - 1)];
     const hdx = goal[0] - stuckAt[0];
     const hdz = goal[2] - stuckAt[2];
@@ -267,7 +276,7 @@ export function verifyWalkability(worldOrScene, opts = {}) {
     let midHit = null;
     for (const [label, hOff] of probeHeights) {
       const rHit = world.raycast([stuckAt[0], stuckAt[1] + hOff, stuckAt[2]], [dirX, 0, dirZ], radius + 1.0, qOpts);
-      if (rHit.hit && rHit.bodyId != null) {
+      if (rHit.hit && rHit.bodyId != null && (!timedOut || (recentHits.has(rHit.bodyId) && rHit.normal[1] < cos((maxSlopeDeg * Math.PI) / 180)))) {
         blockingSet.add(rHit.bodyId);
         if (label === 'head') headHit = rHit;
         if (label === 'step') stepHit = rHit;
@@ -294,7 +303,7 @@ export function verifyWalkability(worldOrScene, opts = {}) {
       );
     }
     // Include bodies struck during the stall if no direct ray hit caught them (e.g. grazed edge / steep floor).
-    if (blockingSet.size === 0) {
+    if (!timedOut && blockingSet.size === 0) {
       for (const id of recentHits) {
         const st = world.getBodyState(id);
         if (!st || st.id !== 'floor') blockingSet.add(id);

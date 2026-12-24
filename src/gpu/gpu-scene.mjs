@@ -173,7 +173,14 @@ function packVertices(m, count, data = new Float32Array(count * VERTEX_STRIDE_FL
 }
 
 const DEFAULT_PICK_MASKS = /* @__PURE__ */ new Uint32Array([1]);
-const makeSliceMesh = (e, s, c) => Object.create(e, { firstIndex: { get() { return e.firstIndex + s; }, enumerable: true }, count: { value: c, enumerable: true } });
+/** The part of a mesh that material groups draw. Groups with the same range share one and its list of edges; the last of its `users` takes it along, see `dropSlice()`. */
+const sliceOf = (e, s, c) => {
+  const key = `${s}:${c}`;
+  if (!(e.slices ??= new Map()).has(key)) e.slices.set(key, Object.create(e, { firstIndex: { get() { return e.firstIndex + s; }, enumerable: true }, count: { value: c, enumerable: true }, sliceStart: { value: s }, users: { value: 0, writable: true }, wireCount: { value: 0, writable: true } }));
+  const x = e.slices.get(key);
+  x.users++;
+  return x;
+};
 // Layers are loaded and retired together. The layer at byte zero owns the
 // shared uniform allocation so disposal, reload and telemetry count it once.
 const scatterBuffers = (s) => {
@@ -311,7 +318,6 @@ export class GpuScene extends LiveScene {
     const m = e.source, pos = m.positions, ix = m.indices;
     e.morphAt = e.morphRoom = 0;
     const vc = e.vertices = m.vertexCount ?? Math.floor(pos.length / 3), ic = e.count = m.indexCount ?? ix?.length ?? vc;
-    if (m.tangents?.length >= vc * 4) this.traits |= traitBits({ KHR_EXT: true });
     e.baseVertex = this.reserve(this.verts, vc, (size) => {
       const oldSz = this.verts.size;
       this.vertexBuffer = this.grown(this.vertexBuffer, size * VERTEX_STRIDE_BYTES, this.vertexUsage, 'scene-vertices');
@@ -340,11 +346,22 @@ export class GpuScene extends LiveScene {
       this.put(this.indexBuffer16, e.firstIndex * 2, this._packIndices16(ix, ic, icPad));
     } else this._allocU32(e, ix, ic);
     this.put(this.vertexBuffer, e.baseVertex * VERTEX_STRIDE_BYTES, packVertices(m, vc));
-    this.put(this.extraBuffer, e.baseVertex * EXTRA_BYTES, packExtras(m, vc));
+    e.plain = false; e.lastIndices = undefined; this.putExtras(e);
     if (m.surfaceMasks?.length) this.put(this.ensureSurfaceMasksBuffer(), e.baseVertex * 4, packSurfaceMasks(m, vc));
     else if (this.surfaceMasksBuffer) this.put(this.surfaceMasksBuffer, e.baseVertex * 4, new Uint32Array(vc).fill(MASK_NEUTRAL_U32));
     if (e.deforms) this.uploadSkin(e);
   }
+
+  /** Upload the extras of `count` vertices from `start` on. A mesh that has none, and had none before (`plain`), needs no upload. */
+  putExtras(e, out, start = 0, count = e.vertices) {
+    const m = e.source, plain = !(m.colors || m.uvs1 || m.uvs || m.tangents);
+    if (m.tangents?.length >= e.vertices * 4) this.traits |= traitBits({ KHR_EXT: true });
+    if (!plain || !e.plain) this.put(this.extraBuffer, (e.baseVertex + start) * EXTRA_BYTES, packExtras(m, count, out, start));
+    e.plain = plain;
+  }
+
+  /** Every part of a mesh that has a list of edges in `indexBuffer`: the whole, and what its material groups draw. */
+  wired(e) { return [e, ...(e.slices?.values() ?? [])].filter((x) => x.wireCount > 0); }
 
   _allocU32(e, ix, ic) {
     e.indexFormat = 'uint32'; e.indexAlloc = ic;
@@ -355,7 +372,8 @@ export class GpuScene extends LiveScene {
   _promoteToU32Indices(e) {
     if (e.indexFormat !== 'uint16') return;
     this.indices16.release(e.firstIndex, e.indexAlloc ?? ((e.count + 1) & ~1));
-    this._allocU32(e, e.source.indices, e.count);
+    this._allocU32(e, e.source.indices, e.count); e.lastIndices = undefined;
+    for (const s of this._allScatter) if (s.mesh === e) this.rescattered(s);
     this.bundlesDirty = true;
   }
 
@@ -380,11 +398,11 @@ export class GpuScene extends LiveScene {
 
   /** O(1) in-place queue.writeBuffer mesh update delegated to lazy `renderer-ops.mjs` (P-22, zero `/gpu` bloat). */
   updateGeometryInPlace(r, source) {
-    return opsMod ? opsMod.runUpdateGeometryInPlace(this, r, source, packVertices, packExtras, placeRecord, packSurfaceMasks) : false;
+    return opsMod ? opsMod.runUpdateGeometryInPlace(this, r, source, placeRecord, packSurfaceMasks) : false;
   }
 
   /** In-place partial/full vertex slab streaming (`0` index writes, `0` bind-group rebuilds, `0` `bundlesDirty`). */
-  updateVerticesInPlace(ref, patch, opts = null) { return primMod ? primMod.streamVertices(this, ref, patch, opts, packVertices, packExtras, packSurfaceMasks) : false; }
+  updateVerticesInPlace(ref, patch, opts = null) { return primMod ? primMod.streamVertices(this, ref, patch, opts, packVertices, packSurfaceMasks) : false; }
 
   _writeSkinInPlace(e) {
     const { joints: j, weights: w } = e.source, vc = e.vertices;
@@ -417,7 +435,9 @@ export class GpuScene extends LiveScene {
     this.verts.release(e.baseVertex, e.vertices);
     if (e.indexFormat === 'uint16') this.indices16.release(e.firstIndex, e.indexAlloc ?? ((e.count + 1) & ~1));
     else this.indices.release(e.firstIndex, e.count);
-    if (e.wireCount > 0) { this.indices.release(e.wireFirstIndex, e.wireCount); e.wireCount = 0; }
+    // A mesh that is read again keeps its edges until the new ones are found: a frame may be under way. One without users gives
+    // them back, here and nowhere else. Its `wireCount` stays, because a frame under way draws it once more.
+    if (e.users > 0) e.wireStale = true; else if (e.wireCount > 0) this.indices.release(e.wireFirstIndex, e.wireCount);
     for (const k of ['prevPosBuf', '_csrSkinBuf', '_csrMorphBuf']) if (e[k]) { e[k].destroy(); e[k] = null; }
     this.morphs.release(e.morphAt, e.morphRoom);
   }
@@ -705,7 +725,7 @@ export class GpuScene extends LiveScene {
   removed(r) {
     if (this._dirtyPosPlans.size) this.flushPendingPositions();
     this.freeMorph(r);
-    if (r.subRecords) return false;
+    if (r.subRecords) { for (const s of r.subRecords) this.dropSlice(s); return false; }
     const g = r.group;
     if (this.listsDirty || !this.lists || !g || g.single || g.dead || g.sk || !g.items || r.slot < 0 || r.groupIndex < 0) return false;
     const idx = r.groupIndex;
@@ -941,7 +961,15 @@ export class GpuScene extends LiveScene {
       this.instances.touch(r.slot);
     }
   }
-  remeshed(r) { r.group = null; this.bundlesDirty = true; this.cullDirty = true; this._layoutVer++; }
+  /** A material group stops drawing its part of a mesh. The last one to do so gives the edges back. */
+  dropSlice(sub) {
+    const x = sub.sliceMesh;
+    sub.sliceMesh = sub.group = null;
+    if (!x || --x.users > 0) return;
+    this.indices.release(x.wireFirstIndex, x.wireCount);
+    Object.getPrototypeOf(x).slices.delete(`${x.sliceStart}:${x.count}`);
+  }
+  remeshed(r) { r.group = null; for (const s of r.subRecords ?? []) this.dropSlice(s); this.bundlesDirty = true; this.cullDirty = true; this._layoutVer++; }
   rescattered(s) { this.scatterVersion++; if (s) this.writeScatterDraw(s); }
 
   writeTransform(r) {
@@ -1088,7 +1116,7 @@ export class GpuScene extends LiveScene {
     if ((isLine || isPoint) && (kind === 'glass' || kind === 'water')) refuse(`"${r.id}": lines and points are always drawn solid.`);
     if (isLine || (!isPoint && !isSprite && l.wireframe)) {
       g.pipe = isLine ? line : (sk ? 'pSLine' : 'pWire'); g.wireframe = !isLine; g.pick = g.pipe; g.list = depthTest ? 'lines' : 'overlay'; key = `${g.pipe}:${m.slot}`;
-      if (mesh.indexFormat === 'uint16') this._promoteToU32Indices(mesh);
+      if (mesh.indexFormat === 'uint16') this._promoteToU32Indices(r.mesh);
       this.hasLines = true; const lp = this.onLinesNeeded?.(); if (lp) this.waits.add(lp);
     } else if (isPoint || isSprite) {
       g.pipe = isSprite ? 'pSprite' : 'pPoint'; g.isSprite = isSprite; g.pick = g.pipe; g.list = depthTest ? 'points' : 'overlay';
@@ -1138,7 +1166,7 @@ export class GpuScene extends LiveScene {
       const ord = this.hasRenderOrder ? `o${ro}` : '', lay = this.hasCustomLayers ? `l${lm}` : '';
       key = `${r.mesh.id}${sl} ${key}${stateKeyOf(m)} ${g.shadow} ${g.pick}${ord}${lay}`;
       const known = this.groups.get(key);
-      if (known?.uniforms === g.uniforms && known) return (r.group = known);
+      if (known && known.uniforms === g.uniforms && known.mesh === mesh) return (r.group = known);
       if (known) known.dead = true;
       this.groups.set(key, g);
     }
@@ -1227,7 +1255,7 @@ export class GpuScene extends LiveScene {
         r.slot = -1; r.groupIndex = -1; r._fastBit = 0;
         for (const sub of r.subRecords) {
           sub.mesh = r.mesh; sub.skin = r.skin; sub.morphSlot = r.morphSlot; sub.skinGroup = r.skinGroup;
-          sub.sliceMesh ??= makeSliceMesh(r.mesh, sub.sliceStart, sub.sliceCount);
+          sub.sliceMesh ??= sliceOf(r.mesh, sub.sliceStart, sub.sliceCount);
           visit(sub);
         }
       } else visit(r);

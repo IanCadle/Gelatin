@@ -39,12 +39,12 @@ for (const [name, entry, limit] of [
   ['@gelatin/engine', 'index', 206], // Stage 4 combined budget (4.2-4.7, measured 204.22 KB + ~1.8 KB per Section 1.6)
   ['@gelatin/engine/viewer', 'viewer/index', 24],
   ['@gelatin/engine/gpu', 'gpu/index', 89], // Stage 4 combined GPU budget (4.2-4.7, measured 87.28 KB + ~1.7 KB per Section 1.6)
-  ['@gelatin/engine/gltf', 'gltf/index', 55], // v4.0: HDR KTX2, meshopt COLOR, variants, animation_pointer, node_visibility (BasisU/Zstd lazy)
+  ['@gelatin/engine/gltf', 'gltf/index', 57], // raised 55 -> 57 KB (measured 55.36 KB + ~1.6 KB) for the exporter fixes of v1.9.0; v4.0: HDR KTX2, meshopt COLOR, variants, animation_pointer, node_visibility (BasisU/Zstd lazy)
   ['@gelatin/engine/anim', 'anim/index', 28], // v4.0: inertialization, additive layers, bone masks, root motion, DQS, FABRIK
   ['@gelatin/engine/fx', 'fx/index', 24], // v4.0: analytical curl + compaction + depth fade + Sabine/Eyring room reverb + HRTF budget + occlusion
   ['@gelatin/engine/meshlet', 'meshlet/public', 60], // Stage 6.6 G-buffer MRT meshlet support (measured ~58.02 KB + ~2 KB per Section 1.6)
-  ['@gelatin/engine/world', 'world/index', 58], // v1.4 + ray-scene parity: raised 55 -> 58 KB (measured 56.26 KB + ~1.7 KB) for DDGI HDRI/lamps/multi-bounce + ray-scene parity (vertex colour, albedo texture & cutout sampling, scatter tints)
-  ['@gelatin/engine/sim', 'sim/index', 48], // v4.0: 16-bin SAH BVH, GJK-Ray, DynamicAABBTree, verifyWalkability, XPBD drapeCloth/dropToRest
+  ['@gelatin/engine/world', 'world/index', 61], // raised 58 -> 61 KB (measured 59.59 KB + ~1.4 KB): the shared colour reader now reads DDGI lamp colours; v1.4 + ray-scene parity: raised 55 -> 58 KB (measured 56.26 KB + ~1.7 KB) for DDGI HDRI/lamps/multi-bounce + ray-scene parity (vertex colour, albedo texture & cutout sampling, scatter tints)
+  ['@gelatin/engine/sim', 'sim/index', 50], // raised 48 -> 50 KB (measured 48.49 KB + ~1.5 KB) for the resting-contact, slope and teleport fixes of v1.9.0; v4.0: 16-bin SAH BVH, GJK-Ray, DynamicAABBTree, verifyWalkability, XPBD drapeCloth/dropToRest
   ['@gelatin/engine/bake', 'bake/public', 125], // v4.0 + 7.6 + 7.8 + 4.5: raised 122 -> 125 KB (measured 122.69 KB + ~2.3 KB) for Section 10 baked-lighting RGB9E5/SkyVis16 codec & sun-layer switching (heavy baker & visitor loadSceneSnapshot codec are lazy-loaded!)
   ['@gelatin/engine/react', 'react/index', 5], // v4.0: SSR-safe React 18/19 StrictMode adapter (zero runtime react dep)
 ]) row(name, await measure(`export * from './src/${entry}.mjs';`), limit);

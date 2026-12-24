@@ -2,6 +2,7 @@
 // (`noise`, `fbm`, `ridged`, `voronoi`, `checker`) + lost-bump-to-roughness variance transfer.
 // Zero `fwidth`/`dpdx`/`dpdy` inside field graphs or loops; preserves exact analytical AD height gradients.
 
+import { warnOnce } from '../core/index.mjs';
 import { fmtFloat, TYPE_WIDTH } from './ast.mjs';
 
 export const BL_OPS = /* @__PURE__ */ new Set([
@@ -1088,17 +1089,127 @@ export function collectExprDeps(root) {
 const SW_IV = { x: 0, y: 1, z: 2, w: 3, r: 0, g: 1, b: 2, a: 3 };
 const IV_W = { f32: 1, vec2: 2, vec3: 3, vec4: 4, bool: 1, i32: 1 };
 
-export function deriveHeightRange(expr) {
-  if (!expr) return [0, 0];
+const isNum = (...ends) => ends.every((x) => typeof x === 'number');
+const UNBOUNDED = /* @__PURE__ */ Object.freeze([-Infinity, Infinity]);
+const RANGE_TOO_LONG = /* @__PURE__ */ Symbol('range too long');
+const MAX_RANGE_LOCALS = 512;
+
+/**
+ * Interval arithmetic that can follow live uniforms. An end of an interval is a number, or the text of a shader value;
+ * `locals` collects the code of such values, which reads the same in WGSL and GLSL. `uniform(value, width, type)` gives
+ * the interval of each component of a uniform. Infinity is 1e30 in a shader; a root or power, which would make an
+ * ordinary number of that, has to keep it.
+ */
+export function intervalMath(uniform = null) {
+  const locals = [], names = new Map();
+  const text = (x) => (isNum(x) ? fmtFloat(Math.max(-1e30, Math.min(1e30, x))) : x);
+  const local = (code) => {
+    if (!names.has(code)) {
+      if (locals.length === MAX_RANGE_LOCALS) throw RANGE_TOO_LONG;
+      names.set(code, `r${locals.push(code) - 1}`);
+    }
+    return names.get(code);
+  };
+  const add = (a, b) => (isNum(a, b) ? a + b : a === 0 ? b : b === 0 ? a : local(`${text(a)} + ${text(b)}`));
+  const mul = (a, b) => (a === 0 || b === 0 ? 0 : isNum(a, b) ? a * b : a === 1 ? b : b === 1 ? a : local(`${text(a)} * ${text(b)}`));
+  const min = (a, b) => (isNum(a, b) ? Math.min(a, b) : a === b ? a : local(`min(${text(a)}, ${text(b)})`));
+  const max = (a, b) => (isNum(a, b) ? Math.max(a, b) : a === b ? a : local(`max(${text(a)}, ${text(b)})`));
+  const corners = (a, b, fn) => {
+    const p = [...new Set([fn(a[0], b[0]), fn(a[0], b[1]), fn(a[1], b[0]), fn(a[1], b[1])])];
+    return [p.reduce((x, y) => min(x, y)), p.reduce((x, y) => max(x, y))];
+  };
+  /** Without bounds while `bad`, a shader value, is 1. */
+  const unless = (bad, [lo, hi]) => [add(lo, mul(-1e30, local(bad))), add(hi, mul(1e30, local(bad)))];
+  const single = (a) => a[0] === a[1];
+  const mulPair = (a, b) => {
+    if (isNum(...a, ...b) && ![...a, ...b].every(Number.isFinite)) return [a, b].some(([lo, hi]) => lo === 0 && hi === 0) ? [0, 0] : UNBOUNDED;
+    return corners(a, b, mul);
+  };
+  /** A power whose base may be 0, which gives 0 or, for a negative exponent, infinity. */
+  const power = (x, y) => local(`min(pow(max(${x}, 1e-30), ${y}), 1e30) * max(step(1e-30, ${x}), step(${y}, 0.0)) + 1e30 * step(${x}, 0.0) * step(${y}, -1e-30)`);
+  const each = (a, number, code) => a.map((x) => (isNum(x) ? number(x) : local(code(x))));
+  return {
+    locals, uniform, text,
+    add: (a, b) => [add(a[0], b[0]), add(a[1], b[1])],
+    sub: (a, b) => [add(a[0], mul(b[1], -1)), add(a[1], mul(b[0], -1))],
+    mul: mulPair,
+    div(a, b) {
+      if (isNum(...b)) return b[0] > 0 || b[1] < 0 ? mulPair(a, [1 / b[1], 1 / b[0]]) : UNBOUNDED;
+      const inverse = [b[1], b[0]].map((x) => local(`sign(${text(x)}) / max(abs(${text(x)}), 1e-30)`));
+      return single(b) ? mulPair(a, inverse) : unless(`1.0 - step(1e-30, ${text(b[0])} * ${text(b[1])})`, mulPair(a, inverse));
+    },
+    neg: (a) => [mul(a[1], -1), mul(a[0], -1)],
+    abs: (a) => (single(a) ? each(a, Math.abs, (x) => `abs(${x})`) : [max(max(a[0], mul(a[1], -1)), 0), max(mul(a[0], -1), a[1])]),
+    sqrt: (a) => each(a, (x) => Math.sqrt(Math.max(0, x)), (x) => `sqrt(max(${x}, 0.0)) + 1e30 * step(1e20, ${x})`),
+    min: (a, b) => [min(a[0], b[0]), min(a[1], b[1])],
+    max: (a, b) => [max(a[0], b[0]), max(a[1], b[1])],
+    join: (a, b) => [min(a[0], b[0]), max(a[1], b[1])],
+    clamp: (x, lo, hi) => [min(max(x[0], lo[0]), hi[0]), min(max(x[1], lo[1]), hi[1])],
+    pow(a, b) {
+      if (isNum(a[0]) && !(a[0] >= 0)) return UNBOUNDED;
+      if ([...a, ...b].some((x) => isNum(x) && !Number.isFinite(x))) return UNBOUNDED;
+      const p = corners(a, b, (x, y) => (isNum(x, y) ? x ** y : power(text(x), text(y))));
+      const ends = [a, b].flatMap((r) => (single(r) ? [] : r)).filter((x) => !isNum(x)).map((x) => local(`abs(${x})`));
+      const kept = ends.length ? unless(`step(1e20, ${ends.reduce(max)})`, p) : p;
+      return isNum(a[0]) ? kept : unless(`1.0 - step(0.0, ${a[0]})`, kept);
+    },
+  };
+}
+
+/**
+ * What `relief: 'pom'` needs to know about a height. `evaluate(math)` gives its interval; it runs with the values of the
+ * uniforms for `at(values)` and `heightRange` (the declared ones), and with the live ones for the shader code. There,
+ * G4_POM_MIN and G4_POM_MAX hold the range. When it depends on uniforms, `g4_pom_range(u)` gives it for the live ones:
+ * in GLSL the two names already stand for that, in WGSL the caller declares them again from it.
+ */
+export function planHeightRange(evaluate) {
+  const at = (values) => {
+    const [lo, hi] = evaluate(intervalMath((u, w) => {
+      const v = values?.[u.name] ?? u.defaultValue;
+      return Array.from({ length: w }, (_, k) => {
+        const x = Number(typeof v === 'object' ? v[k] : v) || 0;
+        return [x, x];
+      });
+    }));
+    if (!Number.isFinite(lo) || !Number.isFinite(hi)) return [0, 1];
+    return hi > lo + 1e-6 ? [lo, hi] : [lo, lo];
+  };
+  const heightRange = at();
+  const math = intervalMath((u, w, type) => Array.from({ length: w }, (_, k) => {
+    const name = `u.u_${u.name}`, end = type === 'bool' ? `f32(${name})` : w > 1 ? `${name}.${'xyzw'[k]}` : name;
+    return [end, end];
+  }));
+  let [lo, hi] = heightRange;
+  try {
+    [lo, hi] = evaluate(math);
+  } catch (err) {
+    if (err !== RANGE_TOO_LONG) throw err;
+    warnOnce(`relief: 'pom': the height uses uniforms in a loop that is too long to follow, so its depth stays at the range [${heightRange.join(', ')}] of their declared values. Multiply the height by the uniform after the loop.`);
+  }
+  const live = !isNum(lo, hi);
+  const code = (wgsl) => {
+    const fixed = ['MIN', 'MAX'].map((end, i) => `const ${wgsl ? '' : 'float '}G4_POM_${end}${wgsl ? ': f32' : ''} = ${fmtFloat(heightRange[i])};`).join('\n');
+    if (!live) return fixed;
+    const lines = [
+      ...math.locals.map((v, i) => `r${i} = ${wgsl ? v : v.replaceAll('f32(', 'float(')}`),
+      `lo = clamp(${math.text(lo)}, -1e30, 1e30)`, `hi = clamp(${math.text(hi)}, -1e30, 1e30)`,
+    ].map((v) => `  ${wgsl ? 'let' : 'float'} ${v};\n`).join('');
+    // Without bounds it is [0, 1]. A choice, not a blend: 1e30 and 1 do not add up in 32 bits.
+    const range = (head, result) => `${head} {\n${lines}  return ${result};\n}`;
+    return wgsl
+      ? `${fixed}\n${range('fn g4_pom_range(u: G4FieldUniforms) -> vec2<f32>', 'select(vec2<f32>(lo, hi), vec2<f32>(0.0, 1.0), hi - lo >= 1e6)')}`
+      : `${range('vec2 g4_pom_range(G4FieldUniforms u)', 'hi - lo >= 1e6 ? vec2(0.0, 1.0) : vec2(lo, hi)')}\n#define G4_POM_MIN g4_pom_range(g4u).x\n#define G4_POM_MAX g4_pom_range(g4u).y`;
+  };
+  return { hasPom: live ? lo !== hi : heightRange[1] > heightRange[0], heightRange, at, wgsl: () => code(true), glsl: () => code(false) };
+}
+
+/** The height range of a graph without statements; see `planHeightRange`. */
+export const deriveHeightRange = (expr) => planHeightRange((math) => heightInterval(expr, math));
+
+function heightInterval(expr, math) {
   const memo = new Map();
   const fill = (lo, hi, w) => Array.from({ length: w }, () => [lo, hi]);
   const bin = (a, b, fn) => a.map((x, i) => fn(x, b[Math.min(i, b.length - 1)]));
-  const addP = (a, b) => [a[0] + b[0], a[1] + b[1]];
-  const subP = (a, b) => [a[0] - b[1], a[1] - b[0]];
-  const mulP = (a, b) => {
-    const p = [a[0] * b[0], a[0] * b[1], a[1] * b[0], a[1] * b[1]];
-    return p.every(Number.isFinite) ? [Math.min(...p), Math.max(...p)] : [-Infinity, Infinity];
-  };
   const ev = (n) => {
     const hit = memo.get(n.key);
     if (hit) return hit;
@@ -1112,59 +1223,29 @@ export function deriveHeightRange(expr) {
           : fill(Number(v) || 0, Number(v) || 0, w);
         break;
       }
-      case 'uniform': {
-        const u = n.value;
-        if (u && u.min !== undefined && u.max !== undefined) {
-          const toArr = (v) => (Array.isArray(v) ? v : Array.from({ length: w }, () => Number(v)));
-          const mins = toArr(u.min), maxs = toArr(u.max);
-          if (mins.every(Number.isFinite) && maxs.every(Number.isFinite)) {
-            res = Array.from({ length: w }, (_, k) => [Math.min(mins[k], maxs[k]), Math.max(mins[k], maxs[k])]);
-            break;
-          }
-        }
-        const d = u?.defaultValue;
-        res = Array.isArray(d)
-          ? d.slice(0, w).map((x) => [Number(x) || 0, Number(x) || 0])
-          : fill(Number(d) || 0, Number(d) || 0, w);
-        break;
-      }
+      case 'uniform': res = math.uniform(n.value, w, n.type); break;
       case 'splat': { const s = ev(n.args[0])[0]; res = fill(s[0], s[1], w); break; }
       case 'construct': res = n.args.flatMap(ev); break;
-      case 'swizzle': { const s = ev(n.args[0]); res = Array.from(n.value, (c) => [...(s[SW_IV[c]] ?? [-Infinity, Infinity])]); break; }
-      case 'add': res = bin(ev(n.args[0]), ev(n.args[1]), addP); break;
-      case 'sub': res = bin(ev(n.args[0]), ev(n.args[1]), subP); break;
-      case 'mul': res = bin(ev(n.args[0]), ev(n.args[1]), mulP); break;
-      case 'div': res = bin(ev(n.args[0]), ev(n.args[1]), (a, b) => (b[0] > 0 || b[1] < 0 ? mulP(a, [1 / b[1], 1 / b[0]]) : [-Infinity, Infinity])); break;
-      case 'neg': res = ev(n.args[0]).map(([lo, hi]) => [-hi, -lo]); break;
-      case 'abs': res = ev(n.args[0]).map(([lo, hi]) => (lo >= 0 ? [lo, hi] : hi <= 0 ? [-hi, -lo] : [0, Math.max(-lo, hi)])); break;
-      case 'sqrt': res = ev(n.args[0]).map(([lo, hi]) => (hi >= 0 ? [Math.sqrt(Math.max(0, lo)), Math.sqrt(hi)] : [0, 0])); break;
+      case 'swizzle': { const s = ev(n.args[0]); res = Array.from(n.value, (c) => [...(s[SW_IV[c]] ?? UNBOUNDED)]); break; }
+      case 'add': case 'sub': case 'mul': case 'div': case 'min': case 'max': case 'pow':
+        res = bin(ev(n.args[0]), ev(n.args[1]), math[n.op]); break;
+      case 'neg': case 'abs': case 'sqrt': res = ev(n.args[0]).map(math[n.op]); break;
       case 'sin': case 'cos': case 'sign': case 'normalize': res = fill(-1, 1, w); break;
       case 'fract': case 'saturate': case 'smoothstep': case 'step':
       case 'noise2D': case 'noise3D': case 'fbm': case 'fbm2D': case 'ridged': case 'ridged2D':
       case 'voronoi': case 'voronoi2D': case 'voronoi2Ext': case 'voronoi3Ext': case 'checker':
       case 'texSample': case 'texLoad': res = fill(0, 1, w); break;
-      case 'min': res = bin(ev(n.args[0]), ev(n.args[1]), (a, b) => [Math.min(a[0], b[0]), Math.min(a[1], b[1])]); break;
-      case 'max': res = bin(ev(n.args[0]), ev(n.args[1]), (a, b) => [Math.max(a[0], b[0]), Math.max(a[1], b[1])]); break;
       case 'clamp': {
         const x = ev(n.args[0]), lo = ev(n.args[1]), hi = ev(n.args[2]);
-        res = x.map((r, i) => [Math.max(r[0], lo[Math.min(i, lo.length - 1)][0]), Math.min(r[1], hi[Math.min(i, hi.length - 1)][1])]);
+        res = x.map((r, i) => math.clamp(r, lo[Math.min(i, lo.length - 1)], hi[Math.min(i, hi.length - 1)]));
         break;
       }
-      case 'mix': res = bin(ev(n.args[0]), ev(n.args[1]), (a, b) => [Math.min(a[0], b[0]), Math.max(a[1], b[1])]); break;
-      case 'select': res = bin(ev(n.args[1]), ev(n.args[2]), (a, b) => [Math.min(a[0], b[0]), Math.max(a[1], b[1])]); break;
-      case 'pow': res = bin(ev(n.args[0]), ev(n.args[1]), (a, b) => {
-        if (a[0] >= 0 && Number.isFinite(a[1]) && Number.isFinite(b[0]) && Number.isFinite(b[1])) {
-          const vs = [a[0] ** b[0], a[0] ** b[1], a[1] ** b[0], a[1] ** b[1]].filter(Number.isFinite);
-          if (vs.length === 4) return [Math.min(...vs), Math.max(...vs)];
-        }
-        return [-Infinity, Infinity];
-      }); break;
+      case 'mix': res = bin(ev(n.args[0]), ev(n.args[1]), math.join); break;
+      case 'select': res = bin(ev(n.args[1]), ev(n.args[2]), math.join); break;
       default: res = fill(-Infinity, Infinity, w);
     }
     memo.set(n.key, res);
     return res;
   };
-  const [lo, hi] = ev(expr)[0] ?? [0, 1];
-  if (!Number.isFinite(lo) || !Number.isFinite(hi)) return [0, 1];
-  return hi > lo + 1e-6 ? [lo, hi] : [lo, lo];
+  return ev(expr)[0] ?? [0, 1];
 }
